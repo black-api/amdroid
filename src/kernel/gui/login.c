@@ -103,6 +103,7 @@ int gui_login(void){
     if(!fb_ready()) return -1;
     u32 sw = fb_width(), sh = fb_height();
     wall_init(sw, sh);
+    osk_init(sw, sh);
     mouse_init();
 
     const char *names[MAX_ACCOUNTS];
@@ -121,6 +122,7 @@ int gui_login(void){
     if(n == 1 && auth_login(names[0], "") == 0){ mouse_disable(); return 0; }
 
     int sel = 0, hover = -1, mx = (int)sw / 2, my = (int)sh / 2;
+    int held = 0;
     int redraw = 1;                         /* the screen is drawn when something on it changed */
     u8 shown_min = 255;
     int pw_mode = 0, pw_len = 0;
@@ -131,19 +133,30 @@ int gui_login(void){
         mouse_event_t ev;
         if(mouse_poll(&ev)){
             redraw = 1;
-            mx = mx + ev.dx < 0 ? 0 : (mx + ev.dx >= (int)sw ? (int)sw - 1 : mx + ev.dx);
-            my = my + ev.dy < 0 ? 0 : (my + ev.dy >= (int)sh ? (int)sh - 1 : my + ev.dy);
-            if(ev.pressed & 1){
-                rect_t card = card_rect(sw, sh, n, pw_mode);
-                for(int i = 0; i < n; i++)
-                    if(ui_contains(account_row(card, i), mx, my)){
-                        sel = i;
-                        pw_mode = 1;
-                        pw_len = 0; pw[0] = 0;
-                        msg[0] = 0;
-                    }
+            if(ev.abs){
+                mx = (int)((long)ev.ax * (long)(sw - 1) / 32767);
+                my = (int)((long)ev.ay * (long)(sh - 1) / 32767);
+            } else {
+                mx = mx + ev.dx < 0 ? 0 : (mx + ev.dx >= (int)sw ? (int)sw - 1 : mx + ev.dx);
+                my = my + ev.dy < 0 ? 0 : (my + ev.dy >= (int)sh ? (int)sh - 1 : my + ev.dy);
             }
+            if(ev.pressed & 1){
+                if(!osk_press(mx, my)){
+                    rect_t card = card_rect(sw, sh, n, pw_mode);
+                    for(int i = 0; i < n; i++)
+                        if(ui_contains(account_row(card, i), mx, my)){
+                            sel = i;
+                            pw_mode = 1;
+                            pw_len = 0; pw[0] = 0;
+                            msg[0] = 0;
+                            osk_show(1);                 /* a finger needs keys for the password */
+                        }
+                }
+            }
+            held = ev.btns;
         }
+        osk_update(mx, my);
+        if(!(held & 1)) osk_release();
         rect_t card = card_rect(sw, sh, n, pw_mode);
         hover = -1;
         for(int i = 0; i < n; i++)
@@ -155,12 +168,12 @@ int gui_login(void){
             if(!pw_mode){
                 if(c == KEY_UP && sel > 0) sel--;
                 else if(c == KEY_DOWN && sel < n - 1) sel++;
-                else if(c == '\n' || c == ' '){ pw_mode = 1; pw_len = 0; pw[0] = 0; msg[0] = 0; }
+                else if(c == '\n' || c == ' '){ pw_mode = 1; pw_len = 0; pw[0] = 0; msg[0] = 0; osk_show(1); }
             } else {
-                if(c == 27){ pw_mode = 0; pw_len = 0; pw[0] = 0; msg[0] = 0; }
+                if(c == 27){ pw_mode = 0; pw_len = 0; pw[0] = 0; msg[0] = 0; osk_show(0); }
                 else if(c == '\b'){ if(pw_len) pw[--pw_len] = 0; }
                 else if(c == '\n'){
-                    if(auth_login(names[sel], pw) == 0) result = 0;
+                    if(auth_login(names[sel], pw) == 0){ result = 0; osk_show(0); }
                     else {
                         ui_copy(msg, "Wrong password. Try again.", sizeof msg);
                         pw_len = 0; pw[0] = 0;
@@ -176,6 +189,7 @@ int gui_login(void){
         if(t.min != shown_min){ shown_min = t.min; redraw = 1; }      /* the clock */
         if(redraw){
             draw_screen(sw, sh, names, uids, n, sel, hover, pw_mode, pw_len, msg);
+            osk_draw();
             ui_cursor(mx, my);
             fb_swap();
             redraw = 0;

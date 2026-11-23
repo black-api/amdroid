@@ -1,11 +1,27 @@
 /* Network: the address details of the network card, and a ping test to the gateway. */
 #include "amdroid/ui.h"
 #include "amdroid/net.h"
+#include "amdroid/wireless.h"
 
 static char ping_result[48] = "";
 static int ping_ok = 0;
 
 static rect_t ping_btn(rect_t b){ return (rect_t){ b.x, b.y + 5 * 40 + 20, 260, 44 }; }
+
+/* Wi-Fi and Bluetooth: what was found, and that it has no driver yet */
+static void wireless_rows(rect_t b, u32 y){
+    const char *w = wireless_wifi(), *t = wireless_bt();
+    char line[96];
+    ui_text(b.x, y, "Wi-Fi", C_MUTED, UI_SCALE);
+    if(w[0]){ ui_copy(line, w, sizeof line); ui_cat(line, " - no driver yet"); }
+    else ui_copy(line, "No Wi-Fi card found", sizeof line);
+    ui_text(b.x + 200, y, line, w[0] ? C_WARN : C_DIM, 1);
+    y += 40;
+    ui_text(b.x, y, "Bluetooth", C_MUTED, UI_SCALE);
+    if(t[0]){ ui_copy(line, t, sizeof line); ui_cat(line, " - no driver yet"); }
+    else ui_copy(line, "No Bluetooth adapter found", sizeof line);
+    ui_text(b.x + 200, y, line, t[0] ? C_WARN : C_DIM, 1);
+}
 
 static void ping_gateway(void){
     u32 ip = 0, gw = 0; u8 mac[6];
@@ -37,7 +53,8 @@ static void row(rect_t b, int i, const char *label, const char *value, u32 col){
 static void n_draw(rect_t b, int focused){
     (void)focused;
     if(!net_up()){
-        ui_text(b.x, b.y, "No network card found.", C_WARN, UI_SCALE);
+        ui_text(b.x, b.y, "No wired network connection.", C_WARN, UI_SCALE);
+        wireless_rows(b, b.y + 60);
         return;
     }
     u32 ip = 0, gw = 0; u8 mac[6];
@@ -66,6 +83,7 @@ static void n_draw(rect_t b, int focused){
     ui_text(pb.x + (pb.w - ui_text_w("Ping gateway", UI_SCALE)) / 2, pb.y + (pb.h - UI_CH) / 2, "Ping gateway", C_BAR, UI_SCALE);
     if(ping_result[0])
         ui_text(pb.x + pb.w + 20, pb.y + (pb.h - UI_CH) / 2, ping_result, ping_ok ? C_GOOD : C_WARN, UI_SCALE);
+    wireless_rows(b, pb.y + pb.h + 30);
 }
 
 static void n_click(rect_t b, int x, int y){

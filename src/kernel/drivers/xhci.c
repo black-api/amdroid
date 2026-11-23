@@ -4,6 +4,7 @@
  * keyboards: the keyboard's interrupt endpoint is polled and its key reports
  * are turned into characters for the keyboard input queue. */
 #include "amdroid/pci.h"
+#include "amdroid/wireless.h"
 #include "amdroid/vmm.h"
 #include "amdroid/pmm.h"
 #include "amdroid/keyboard.h"
@@ -57,8 +58,9 @@ typedef struct {
     u8 *hreport;
     u8 *dev_ctx;
     trb_t *ep0;  int ep0_i, ep0_cycle;
-    int kbd;                /* this slot is a HID keyboard or mouse */
-    int hid_kind;           /* 1 keyboard, 2 mouse */
+    int kbd;                /* this slot is a HID keyboard, mouse or tablet */
+    int hid_kind;           /* 1 keyboard, 2 mouse, 3 absolute tablet */
+    int hid_report_id;      /* reports start with a report ID byte */
     int kbd_dci;            /* its interrupt IN endpoint's device context index */
     trb_t *kring; int k_i, k_cycle;
     u8 *report;             /* 8-byte boot report buffer */
@@ -151,6 +153,13 @@ static void handle_event(trb_t *e){
                 if(slots[slot].hid_kind == 2){
                     /* boot mouse: buttons, dx, dy (dy is down-positive) */
                     mouse_inject((signed char)r[1], (signed char)r[2], r[0] & 7);
+                } else if(slots[slot].hid_kind == 3){
+                    /* tablet: buttons, then X and Y as 16-bit little-endian
+                       positions over the whole screen */
+                    int o = slots[slot].hid_report_id ? 1 : 0;
+                    int x = r[o + 1] | (r[o + 2] << 8);
+                    int y = r[o + 3] | (r[o + 4] << 8);
+                    mouse_abs_inject(x, y, r[o] & 7);
                 } else {
                     extern void usb_keyboard_report(const u8 *r, u8 *prev);
                     usb_keyboard_report(r, slots[slot].prev);
@@ -270,17 +279,41 @@ static int configure_hid(int slot, u8 ep_addr, u8 mps, u8 bint){
     return command((u64)(unsigned long)in_ctx, 0, (TRB_CONFIGURE_EP << 10) | ((u32)slot << 24), 0);
 }
 
+/* A HID interface with protocol 0 may be an absolute tablet. Reads its report
+   descriptor and looks for absolute X/Y axes (usage page 1, usages 0x30/0x31,
+   logical maximum 32767), which is the shape QEMU's usb-tablet has. */
+static int tablet_probe(int slot, int iface){
+    static u8 rd[256];
+    u8 setup[8] = { 0x81, 6, 0, 0x22, (u8)iface, 0, 0, 1 };
+    if(control_xfer(slot, setup, 1, rd, sizeof rd) != 0) return 0;
+    int page = 0, axes = 0, report_id = 0;
+    for(int i = 0; i + 2 < (int)sizeof rd; i++){
+        if(rd[i] == 0x05) page = rd[i + 1];
+        else if(rd[i] == 0x85) report_id = 1;
+        else if(page == 1 && rd[i] == 0x09 && (rd[i + 1] == 0x30 || rd[i + 1] == 0x31)) axes++;
+        if(rd[i] == 0x26 && rd[i + 1] == 0xFF && rd[i + 2] == 0x7F && axes >= 2){
+            slots[slot].hid_report_id = report_id;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void keyboard_start(int slot, int kind){
     dev_t_ *d = &slots[slot];
-    /* boot protocol, so every report has the fixed boot format */
-    u8 setup[8] = { 0x21, 0x0B, 0, 0, (u8)d->iface, 0, 0, 0 };
-    control_xfer(slot, setup, 0, 0, 0);
+    /* boot protocol, so every report has the fixed boot format; a tablet has
+       no boot protocol and always sends its own absolute reports */
+    if(kind != 3){
+        u8 setup[8] = { 0x21, 0x0B, 0, 0, (u8)d->iface, 0, 0, 0 };
+        control_xfer(slot, setup, 0, 0, 0);
+    }
     ring_push(d->kring, &d->k_i, &d->k_cycle, (u64)(unsigned long)d->report, 8,
               (TRB_NORMAL << 10) | (1u << 5));
     db[slot] = (u32)d->kbd_dci;
     d->kbd = 1;
     d->hid_kind = kind;
-    console_printf("[usb] %s ready (slot %d)\n", kind == 2 ? "mouse" : "keyboard", slot);
+    console_printf("[usb] %s ready (slot %d)\n",
+                   kind == 3 ? "tablet (absolute pointer)" : kind == 2 ? "mouse" : "keyboard", slot);
 }
 
 static void hub_service(int hub_slot, int p);
@@ -307,6 +340,7 @@ static void enumerate(int port, u32 route, int speed, int tt_slot, int tt_port, 
     if(get_descriptor(slot, 1, 0, dd, 18) != 0){ console_printf("[usb] port %d: no device descriptor\n", port + 1); return; }
     console_printf("[usb] port %d%s: device %04x:%04x class %02x\n", port + 1,
                    depth ? " (behind a hub)" : "", dd[8] | (dd[9] << 8), dd[10] | (dd[11] << 8), dd[4]);
+    if(dd[4] == 0xE0) wireless_note_usb((u16)(dd[8] | (dd[9] << 8)), (u16)(dd[10] | (dd[11] << 8)));  /* a Bluetooth adapter */
     u8 cfg[256];
     if(get_descriptor(slot, 2, 0, cfg, 9) != 0) return;
     u16 total = (u16)(cfg[2] | (cfg[3] << 8));
@@ -322,10 +356,16 @@ static void enumerate(int port, u32 route, int speed, int tt_slot, int tt_port, 
         if(len < 2) break;
         if(type == 4){
             if(cfg[i + 5] == 8 && cfg[i + 6] == 6 && cfg[i + 7] == 0x50){ msd_iface = cfg[i + 2]; }
+            if(cfg[i + 5] == 0xE0 && cfg[i + 6] == 1 && cfg[i + 7] == 1)      /* Bluetooth interface */
+                wireless_note_usb((u16)(dd[8] | (dd[9] << 8)), (u16)(dd[10] | (dd[11] << 8)));
             if(cfg[i + 5] == 9){ hub_iface = cfg[i + 2]; }
             else if(cfg[i + 5] == 3 && cfg[i + 6] == 1 && (cfg[i + 7] == 1 || cfg[i + 7] == 2)){
                 iface = cfg[i + 2];
                 kind = cfg[i + 7] == 1 ? 1 : 2;
+            }
+            else if(cfg[i + 5] == 3 && cfg[i + 6] == 0 && cfg[i + 7] == 0){
+                iface = cfg[i + 2];          /* maybe a tablet: see tablet_probe */
+                kind = 3;
             }
         } else if(type == 5){
             if(msd_iface >= 0 && (cfg[i + 3] & 3) == 2){                 /* bulk */
@@ -420,6 +460,7 @@ static void enumerate(int port, u32 route, int speed, int tt_slot, int tt_port, 
     }
     if(iface < 0 || ep_addr < 0) return;
     d->iface = iface;
+    if(kind == 3 && !tablet_probe(slot, iface)) return;   /* not an absolute pointer */
     if(configure_hid(slot, (u8)ep_addr, (u8)mps, (u8)interval) != 1) return;
     u8 setcfg[8] = { 0x00, 9, (u8)cfg_value, 0, 0, 0, 0, 0 };
     if(control_xfer(slot, setcfg, 0, 0, 0) != 0) return;

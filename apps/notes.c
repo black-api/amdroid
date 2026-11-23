@@ -114,6 +114,7 @@ static void n_open(void){
 }
 static void n_close(void){
     if(dirty) save();
+    ui_keyboard_show(0);
 }
 
 static void draw_preview(rect_t b){
@@ -186,6 +187,7 @@ static void n_click(rect_t b, int x, int y){
     }
     else if(ui_contains(save_btn(b), x, y)) save();
     else if(ui_contains(view_btn(b), x, y)){ preview = !preview; pscroll = 0; }
+    else if(!preview) ui_keyboard_show(1);          /* the text area: a finger needs keys */
 }
 
 static int n_key(int c){

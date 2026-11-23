@@ -81,7 +81,14 @@ typedef struct {
     int glass;               /* on / off */
     int glass_blur;          /* 0 soft, 1 medium, 2 strong */
     int glass_tint;          /* 0 clear, 1 frosted, 2 dark */
+    /* Taskbar: the built-in apps pinned to it (1 << app index); others show only while open */
+    int tb_pins;
 } ui_prefs_t;
+int  ui_pinned(int a);                       /* app a has a fixed place on the taskbar */
+void ui_pin(int a, int on);
+void ui_keyboard_show(int on);               /* on-screen keyboard, for touch devices */
+int  ui_portrait(void);                      /* the phone boot: framebuffer taller than wide */
+int  ui_keyboard_visible(void);
 extern ui_prefs_t ui_prefs;
 void ui_prefs_changed(void);
 int  ui_mouse_held(void);                    /* the mouse buttons now down (bit 0 = left) */
@@ -176,11 +183,19 @@ typedef struct app {
     void (*move)(rect_t body, int x, int y);  /* the pointer moved, for the focused window; (-1, -1) when it left */
     void (*tick)(void);                       /* every timer tick while the app is open, even minimized (optional) */
     void (*scroll)(rect_t body, int x, int y, int dz);   /* the wheel over the window: dz > 0 is down (optional) */
+    void (*scroll_px)(rect_t body, int x, int y, int dy); /* a finger dragged over the window: dy px of
+                                                           * scrolling, down positive (optional; without it the
+                                                           * GUI turns the drag into wheel steps) */
 } app_t;
 
 /* The apps, in the order of their keys (1, 2, 3, ...). NULL-terminated. */
-#define UI_MAX_APPS 12
+#define UI_MAX_APPS 16
 extern const app_t *const ui_apps[UI_MAX_APPS + 1];
+/* Installed (.adp) apps run in windows of their own: these slots of ui_apps, after the
+ * built-in apps and a NULL (so ui_app_count() and the lists of apps do not include them). */
+#define UI_FIRST_WIN 12
+#define UI_NWIN      4
+int appwin_launch(const char *id);          /* opens an installed app in a window; 0 on success */
 int ui_app_count(void);
 
 /* ---- how the screen is doing, over the last second (for the Tasks app) ---- */

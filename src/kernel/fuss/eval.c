@@ -205,16 +205,26 @@ static Val fz_eval_node(Node *n, Val *loc);
 /* Call frames live on a fixed value stack, so calls do not allocate. */
 #define FZ_STACK_VALS (1 << 18)
 #define FZ_MAX_DEPTH 500
-static Val fz_stack[FZ_STACK_VALS];
+static Val fz_stack_main[FZ_STACK_VALS];
+static Val *fz_stack = fz_stack_main;        /* a windowed program has a smaller one of its own */
+static int fz_stack_cap = FZ_STACK_VALS, fz_max_depth = FZ_MAX_DEPTH;
 static int fz_sp, fz_depth;
+static char *fz_cstack_top;                  /* a windowed program's own C stack, or NULL */
 
 #ifdef FZ_HOST_TEST
 extern void *__libc_stack_end;       /* host test build: the real stack top */
-#define FZ_STACK_TOP ((char*)__libc_stack_end)
+#define FZ_STACK_TOP (fz_cstack_top ? fz_cstack_top : (char*)__libc_stack_end)
 #else
 extern char stack_top[];             /* top of the kernel stack (boot.asm) */
-#define FZ_STACK_TOP stack_top
+#define FZ_STACK_TOP (fz_cstack_top ? fz_cstack_top : stack_top)
 #endif
+
+void fz_eval_swap(fz_state_t *st, int save){
+#define SW(field, var) do { if(save) st->field = var; else var = st->field; } while(0)
+    SW(retval, fz_retval); SW(stack, fz_stack); SW(stack_cap, fz_stack_cap); SW(sp, fz_sp);
+    SW(depth, fz_depth); SW(max_depth, fz_max_depth); SW(cstack_top, fz_cstack_top);
+#undef SW
+}
 
 /* Collects garbage. Roots: live call frames, the globals, and the C stack
    (which holds temporaries). The marker and the spilled registers sit in
@@ -236,8 +246,9 @@ void fz_eval_reset(void){ fz_sp = 0; fz_depth = 0; }
    stored in the first slots of the new frame (parameters come first). */
 static Val call_user(Node *call, Node *fn, Val *loc){
     int nl = fn->nlocals > 0 ? fn->nlocals : 1;
-    if(fz_depth >= FZ_MAX_DEPTH) fz_die("recursion too deep (more than %d calls)", FZ_MAX_DEPTH);
-    if(fz_sp + nl > FZ_STACK_VALS) fz_die("out of value stack");
+    if(fz_depth >= fz_max_depth) fz_die("recursion too deep (more than %d calls)", fz_max_depth);
+    if(fz_sp + nl > fz_stack_cap) fz_die("out of value stack");
+    FZ_TICK();
     Val *frame = &fz_stack[fz_sp];
     fz_sp += nl;
     fz_depth++;
@@ -396,6 +407,7 @@ static int exec(Node *n, Val *loc){
         }
         case N_WHILE:
             while(1){
+                FZ_TICK();
                 Val c = EVAL(n->l, loc);
                 if(!fz_truthy(c)) break;
                 int r = exec(n->r, loc);
@@ -408,6 +420,7 @@ static int exec(Node *n, Val *loc){
                 double lo = kfloor(fz_numof(fz_eval_node(n->kids[0], loc)));
                 double hi = kfloor(fz_numof(fz_eval_node(n->kids[1], loc)));
                 for(double i = lo; i < hi; i += 1){
+                    FZ_TICK();
                     var_set(n, loc, fz_num(i));
                     int r = exec(n->r, loc);
                     if(r == X_BREAK) break;
@@ -417,6 +430,7 @@ static int exec(Node *n, Val *loc){
                 Val a = fz_eval_node(n->l, loc);
                 if(a.t != V_ARR) fz_die("for..in expects an array (or range())");
                 for(int i = 0; i < a.a->len; i++){
+                    FZ_TICK();
                     var_set(n, loc, a.a->items[i]);
                     int r = exec(n->r, loc);
                     if(r == X_BREAK) break;

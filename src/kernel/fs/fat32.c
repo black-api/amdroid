@@ -4,16 +4,25 @@
 #include "amdroid/heap.h"
 #include "amdroid/types.h"
 #include "amdroid/usb.h"
+#include "amdroid/blk.h"
 #include <string.h>
 
-/* The volume the driver works on: the boot ATA disk, or a USB disk after
-   fat32_mount_usb(). Every disk access goes through these two helpers. */
+/* The volume the driver works on: the FAT32 volume blk_find_fat32() chose (an IDE, SATA or
+   NVMe disk, maybe a partition of it), or a USB disk after fat32_mount_usb(). Every disk
+   access goes through these helpers; LBAs are relative to the volume. */
 static int on_usb;
+static blkdev_t *vol_dev;
+static u64 vol_start;
 static int vol_read(u32 lba, u32 n, void *buf){
-    return on_usb ? usb_disk_read(lba, n, buf) : ata_read_sectors(lba, (u8)n, buf);
+    if(on_usb) return usb_disk_read(lba, n, buf);
+    return vol_dev ? vol_dev->read(vol_dev->ctx, vol_start + lba, n, buf) : -1;
 }
 static int vol_write(u32 lba, u32 n, const void *buf){
-    return on_usb ? usb_disk_write(lba, n, buf) : ata_write_sectors(lba, (u8)n, buf);
+    if(on_usb) return usb_disk_write(lba, n, buf);
+    return vol_dev ? vol_dev->write(vol_dev->ctx, vol_start + lba, n, buf) : -1;
+}
+static void vol_flush(void){
+    if(!on_usb && vol_dev && vol_dev->flush) vol_dev->flush(vol_dev->ctx);
 }
 
 static u8 sector_buf[512];
@@ -56,7 +65,10 @@ static int mount_volume(void){
 
 int fat32_init(void){
     on_usb = 0;
-    if(ata_init()!=0) return -1;
+    char label[12];
+    if(blk_find_fat32(&vol_dev, &vol_start, label) != 0){ vol_dev = 0; return -1; }
+    console_printf("[fat32] using %s%s, volume \"%s\" at sector %u\n", vol_dev->name,
+                   vol_start ? " (partition)" : "", label, (u32)vol_start);
     return mount_volume();
 }
 
@@ -372,7 +384,7 @@ static int write_entry(const void *data, u32 size, const u8 n83[11]){
     kfree(cbuf);
 
     /* the data is on the medium before the directory entry says it is there */
-    if(!on_usb) ata_flush();
+    vol_flush();
 
     struct dirloc loc = dir_has_found ? dir_found : dir_free;
     u8 e[32];
@@ -389,7 +401,7 @@ static int write_entry(const void *data, u32 size, const u8 n83[11]){
     }
     if(old_first) fat_free_chain(old_first);
     fsinfo_invalidate();
-    if(!on_usb) ata_flush();
+    vol_flush();
     return 0;
 }
 
@@ -622,7 +634,7 @@ int fat32_mkdir(const char *path){
     *(u16*)(e + 26) = (u16)(nc & 0xFFFF);
     if(dir_entry_write(&dir_free, e) != 0){ fat_free_chain(nc); return -1; }
     fsinfo_invalidate();
-    if(!on_usb) ata_flush();
+    vol_flush();
     return 0;
 }
 
