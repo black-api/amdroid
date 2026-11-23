@@ -7,10 +7,38 @@
 void gui_damage(int x, int y, int w, int h);
 void gui_damage_all(void);
 
+/* ---- osk.c: the touch keyboard ---- */
+void osk_init(u32 w, u32 h);
+void osk_show(int on);
+int  osk_visible(void);
+int  osk_contains(int x, int y);
+void osk_draw(void);
+void osk_damage(void);
+int  osk_press(int x, int y);                 /* 1 when the press was on the keyboard */
+void osk_update(int x, int y);
+void osk_release(void);
+
+/* ---- phone.c: home screen and shell gestures (the touch build) ---- */
+#define PHONE_STATUS_H 40
+#define PHONE_BAR_H    56
+#ifdef PHONE
+void ph_init(u32 w, u32 h);
+void ph_damage(void);
+void ph_tick(void);
+void ph_draw_home(int sel);
+void ph_draw_dock(void);
+void ph_draw_status(void);
+void ph_draw_app_bar(int a);
+int  ph_press(int x, int y, u64 now, int top_app);
+int  ph_update(int x, int y, int down, u64 now, int top_app); /* 0 none, 1 home, 2 notifications, 3 back, 4 scroll, 100+app */
+void close_all_home(void);
+#endif
+
 /* ---- prefs.c ---- */
 void prefs_load(void);
 void prefs_tick(u64 now);
-void prefs_touch(void);                       /* saved soon, without repainting everything */
+void prefs_touch(void);
+void prefs_flush(void);                       /* write the settings now (before power off) */                       /* saved soon, without repainting everything */
 
 /* ---- wallpaper.c ---- */
 void wall_init(u32 w, u32 h);

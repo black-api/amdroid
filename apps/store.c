@@ -1095,13 +1095,7 @@ static void get_app(int i){
 }
 
 static void launch(const char *id){
-    char path[64];
-    if(pkg_entry_path(id, path, sizeof path) != 0){ say("Cannot find the app's program", C_WARN); return; }
-    mouse_event_t ev;
-    while(mouse_poll(&ev)) { }
-    fuss_run_file(path);
-    while(mouse_poll(&ev)) { }
-    gui_damage_all();
+    if(appwin_launch(id) != 0) say("Cannot start the app", C_WARN);   /* it opens in its own window */
 }
 
 static void remove_app(const char *id, const char *name){
@@ -1384,6 +1378,13 @@ static void s_scroll(rect_t b, int x, int y, int dz){
     scroll_tgt = clampi(scroll_tgt + dz * 90, 0, scroll_max);
 }
 
+/* A finger: the list follows it pixel for pixel. */
+static void s_scroll_px(rect_t b, int x, int y, int dy){
+    (void)b; (void)x; (void)y;
+    if(phase == PH_SPLASH || sheet) return;
+    scroll_tgt = clampi(scroll_tgt + dy, 0, scroll_max);
+}
+
 const app_t app_store = {
     .name = "App Store",
     .icon = UI_ICO_STORE,
@@ -1395,4 +1396,5 @@ const app_t app_store = {
     .move = s_move,
     .tick = s_tick,
     .scroll = s_scroll,
+    .scroll_px = s_scroll_px,
 };

@@ -10,5 +10,6 @@
 #define SEL_TSS   0x28
 
 void gdt_init(void);
+void gdt_load_ap(void);              /* the same GDT on another CPU core */
 void gdt_set_rsp0(u64 rsp0);   /* kernel stack used when an interrupt arrives from user mode */
 #endif

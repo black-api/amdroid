@@ -46,7 +46,7 @@ void ui_redraw_rect(rect_t r){ win_mark_dirty_rect(cur_app, r); }
 
 void ui_msg_set(const char *s){ ui_notify(-1, s, ""); }
 int ui_app_index(const struct app *app){
-    for(int i = 0; i < UI_MAX_APPS && ui_apps[i]; i++) if(ui_apps[i] == app) return i;
+    for(int i = 0; i < UI_MAX_APPS; i++) if(ui_apps[i] && ui_apps[i] == app) return i;
     return -1;
 }
 
@@ -372,6 +372,15 @@ int ui_list_rows(rect_t b){
     return n < 1 ? 1 : n;
 }
 rect_t ui_button(rect_t b, u32 w){ return (rect_t){ b.x + b.w - w, b.y, w, UI_BTN_H }; }
+
+/* The phone build (PHONE) or a portrait framebuffer: enables the phone-shaped layout. */
+int ui_portrait(void){
+#ifdef PHONE
+    return 1;
+#else
+    return (int)fb_width() < (int)fb_height();
+#endif
+}
 
 /* ---- app registry access ---- */
 int ui_app_count(void){

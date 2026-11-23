@@ -19,6 +19,13 @@ GFX_W := $(word 1,$(subst x, ,$(GFXMODE)))
 GFX_H := $(word 2,$(subst x, ,$(GFXMODE)))
 CFLAGS += -DFB_W=$(GFX_W) -DFB_H=$(GFX_H)
 
+# PHONE=1: the phone build. QEMU's std VGA does not actually take a 600x800 mode
+# (the framebuffer stays 800x600), so the phone build runs at 800x600 but enables
+# the phone-shaped layout (full-width windows, full-width Start menu, OSK).
+ifdef PHONE
+CFLAGS += -DPHONE
+endif
+
 # make PERF_LOG=1: the GUI writes its redraw counts and times to the serial port every second.
 ifdef PERF_LOG
 CFLAGS += -DGUI_PERF_LOG
@@ -65,6 +72,7 @@ C_SRCS = \
  src/kernel/fuss/lib.c \
  src/kernel/fuss/run.c \
  src/kernel/fuss/gc.c \
+ src/kernel/fuss/task.c \
  src/kernel/gdt.c \
  src/kernel/memory/vm.c \
  src/kernel/userdemo.c \
@@ -80,8 +88,14 @@ C_SRCS = \
  src/kernel/drivers/virtio_net.c \
  src/kernel/drivers/rtl8169.c \
  src/kernel/drivers/rtl8139.c \
+ src/kernel/drivers/blk.c \
+ src/kernel/acpi.c \
+ src/kernel/smp.c \
+ src/kernel/drivers/ahci.c \
+ src/kernel/drivers/nvme.c \
  src/kernel/drivers/xhci.c \
  src/kernel/net/nic.c \
+ src/kernel/net/wireless.c \
  src/kernel/net/net.c \
  src/kernel/crypto/sha256.c \
  src/kernel/web/image.c \
@@ -93,6 +107,7 @@ C_SRCS = \
 ASM_SRCS = \
  src/boot/boot.asm \
  src/boot/isr_stubs.asm \
+ src/boot/ap.asm \
  src/user/hello.asm \
  src/user/busy.asm \
  src/user/husser/husser_blob.asm \
@@ -279,6 +294,25 @@ $(ISO): $(KERNEL) grub.cfg
 	sed 's/^set gfxpayload=.*/set gfxpayload=$(GFXMODE)/' grub.cfg > out/iso/boot/grub/grub.cfg
 	grub-mkrescue -o $(ISO) out/iso 2>/dev/null
 
+# The two shipped boots.
+#   amdroid-desktop.iso — the normal desktop (800x600).
+#   amdroid-touch.iso   — the phone build: portrait boot (600x800) with the phone
+#                         layout (full-width windows and the Start menu).
+amdroid-desktop.iso:
+	$(MAKE) out/amdroid.iso GFXMODE=800x600x32
+	cp out/amdroid.iso out/amdroid-desktop.iso
+
+amdroid-touch.iso:
+	$(MAKE) out/amdroid.iso GFXMODE=600x800x32 PHONE=1
+	cp out/amdroid.iso out/amdroid-touch.iso
+
+# QEMU's std VGA does not display a 600x800 mode; the Bochs display device does.
+# `make run-touch` opens the phone build in a real portrait window.
+run-touch: amdroid-touch.iso
+	qemu-system-x86_64 $(QEMU_ACCEL) $(QEMU_DISPLAY) -vga none \
+	  -device bochs-display,xres=600,yres=800,xmax=600,ymax=800 \
+	  -cdrom out/amdroid-touch.iso -serial stdio -m $(MEM) $(QEMU_AUDIO)
+
 clean:
 	rm -f $(OBJS) $(OBJS:.o=.d) $(KERNEL) $(ISO) $(FLAGS_STAMP)
 	rm -rf out/iso out/husser out/user/husser.elf out/user/husser.bin out/user/husser_defs.inc
@@ -342,6 +376,28 @@ run-disk: $(ISO) disk.img
 		-drive file=disk.img,format=raw,if=ide,index=0,media=disk \
 		-boot d -serial stdio -m $(MEM) $(QEMU_AUDIO)
 
+# ---- run the OS on a phone (Termux + QEMU, screen over VNC) ----
+# `make run-vnc` serves the desktop on vnc://127.0.0.1:5901 instead of opening a window.
+# `make phone-bundle` packs the ISO with tools/phone/ for adb push to the phone.
+VNC_DISPLAY ?= 1
+run-vnc: $(ISO)
+	qemu-system-x86_64 $(QEMU_ACCEL) -m $(MEM) -smp 1 -cdrom $(ISO) -boot d -vga std \
+		-display vnc=127.0.0.1:$(VNC_DISPLAY) -serial file:out/qemu-serial.log -monitor none \
+		-device qemu-xhci -device usb-tablet \
+		-netdev user,id=n0 -device e1000,netdev=n0
+
+# The phone as the emulator's screen over USB: QEMU runs here, the phone's browser
+# shows the screen and sends touches/keys through `adb reverse` (no app to install).
+usb-display: $(ISO)
+	sh tools/phone/usb-display.sh
+
+phone-bundle: $(ISO)
+	rm -rf out/phone
+	mkdir -p out/phone/amdroid
+	cp $(ISO) tools/phone/run.sh tools/phone/setup.sh tools/phone/README.md out/phone/amdroid/
+	tar -C out/phone -czf out/amdroid-phone.tar.gz amdroid
+	@echo "out/amdroid-phone.tar.gz -> adb push to the phone, then read amdroid/README.md"
+
 # Why the VM is fast or slow on this machine, and where to fix it: `make kvm`
 kvm:
 	@if [ "$(KVM_OK)" = 1 ]; then \
@@ -356,7 +412,7 @@ kvm:
 		lsmod 2>/dev/null | grep -qE '^kvm_(intel|amd)' && echo "  the kvm module is loaded but /dev/kvm is missing or not writable - check its permissions"; \
 	fi; :
 
-.PHONY: all clean run run-hd run-disk disk pkgs store-server userprogs kvm mediatest FORCE
+.PHONY: all clean run run-hd run-disk run-vnc usb-display phone-bundle disk pkgs store-server userprogs kvm mediatest FORCE
 
 # Header dependencies (written by -MMD): a changed header rebuilds the files that use it.
 -include $(OBJS:.o=.d) $(HUSSER_OBJS:.o=.d)

@@ -45,6 +45,8 @@ static void *isr_table[48] = {
     isr_40,isr_41,isr_42,isr_43,isr_44,isr_45,isr_46,isr_47,
 };
 
+void idt_load(void){ __asm__ volatile("lidt %0"::"m"(idtp)); }   /* another CPU core */
+
 void idt_set_gate(u8 n, u64 handler, u16 sel, u8 flags){
     idt[n].offset_low = handler & 0xFFFF;
     idt[n].selector = sel;

@@ -16,8 +16,9 @@
 
 typedef struct Blk { u32 size; u32 flags; struct Blk *next; } Blk;   /* next: free list only */
 
-static unsigned char *arena_lo, *arena_hi;
+static unsigned char *arena_mem, *arena_lo, *arena_hi;   /* arena_mem: what kmalloc gave */
 static Blk *freelist;
+static u32 arena_want;           /* 0: the default size; a windowed program asks for less */
 
 static Blk **blkindex;          /* all blocks, in address order (collection only) */
 static size_t nblk;
@@ -28,14 +29,16 @@ static void arena_init(void){
     /* Prefer a big arena, but fall back to smaller blocks: the kernel heap is
      * much fuller when a program is launched from the GUI (the framebuffer
      * back-buffer alone is several MB) than from the empty-heap text shell. */
-    u32 want = FZ_ARENA_BYTES;
+    u32 want = arena_want ? arena_want : FZ_ARENA_BYTES;
+    u32 floor = want < (2u << 20) ? want : (2u << 20);
     unsigned char *mem = NULL;
-    while(want >= (2u << 20)){                 /* down to 2 MB */
+    while(want >= floor){                      /* down to 2 MB (or the size asked for) */
         mem = kmalloc(want + 16);
         if(mem) break;
         want /= 2;
     }
     if(!mem) fz_die("out of memory (interpreter arena)");
+    arena_mem = mem;
     arena_lo = (unsigned char*)(((unsigned long)mem + 15) & ~15ul);
     arena_hi = arena_lo + want;
     Blk *b = (Blk*)arena_lo;
@@ -170,4 +173,26 @@ void fz_gc_sweep(void){
         }
         b = nb;
     }
+}
+
+/* ---------- one program's heap, for programs running in windows ---------- */
+void fz_gc_swap(fz_state_t *st, int save){
+    if(save){
+        st->arena_mem = arena_mem; st->arena_lo = arena_lo; st->arena_hi = arena_hi;
+        st->freelist = freelist; st->blkindex = blkindex; st->nblk = nblk;
+        st->mstack = mstack; st->nmstack = nmstack; st->capmstack = capmstack; st->arena_want = arena_want;
+    } else {
+        arena_mem = st->arena_mem; arena_lo = st->arena_lo; arena_hi = st->arena_hi;
+        freelist = st->freelist; blkindex = st->blkindex; nblk = st->nblk;
+        mstack = st->mstack; nmstack = st->nmstack; capmstack = st->capmstack; arena_want = st->arena_want;
+    }
+}
+
+void fz_gc_release(fz_state_t *st){
+    if(st->arena_mem) kfree(st->arena_mem);
+    if(st->blkindex) kfree(st->blkindex);
+    if(st->mstack) kfree(st->mstack);
+    st->arena_mem = st->arena_lo = st->arena_hi = 0;
+    st->freelist = st->blkindex = st->mstack = 0;
+    st->nblk = st->nmstack = st->capmstack = 0;
 }

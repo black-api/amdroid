@@ -351,6 +351,13 @@ static void s_scroll(rect_t b, int x, int y, int dz){
     clamp_scroll(pane_of(b));
 }
 
+/* A finger: the pane follows it pixel for pixel. */
+static void s_scroll_px(rect_t b, int x, int y, int dy){
+    (void)x; (void)y;
+    scroll += dy;
+    clamp_scroll(pane_of(b));
+}
+
 static int s_key(int c){
     if(c == KEY_DOWN){ if(page < P_N - 1){ page++; scroll = 0; } return 1; }
     if(c == KEY_UP){ if(page > 0){ page--; scroll = 0; } return 1; }
@@ -371,4 +378,5 @@ const app_t app_settings = {
     .click = s_click,
     .move = s_move,
     .scroll = s_scroll,
+    .scroll_px = s_scroll_px,
 };

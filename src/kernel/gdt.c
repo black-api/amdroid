@@ -60,3 +60,24 @@ void gdt_init(void){
 }
 
 void gdt_set_rsp0(u64 rsp0){ tss.rsp0 = rsp0; }
+
+/* Another CPU core: the same GDT and segments. No task register: the cores other than the
+ * first never run user code, and no interrupt uses an IST stack. */
+void gdt_load_ap(void){
+    struct gdt_ptr p = { sizeof(gdt) - 1, (u64)gdt };
+    __asm__ volatile("lgdt %0" :: "m"(p));
+    __asm__ volatile(
+        "pushq %0\n"
+        "leaq 1f(%%rip), %%rax\n"
+        "pushq %%rax\n"
+        "lretq\n"
+        "1:\n"
+        "movw %1, %%ax\n"
+        "movw %%ax, %%ds\n"
+        "movw %%ax, %%es\n"
+        "movw %%ax, %%ss\n"
+        "xorw %%ax, %%ax\n"
+        "movw %%ax, %%fs\n"
+        "movw %%ax, %%gs\n"
+        :: "i"(SEL_KCODE), "i"(SEL_KDATA) : "rax", "memory");
+}

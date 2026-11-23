@@ -29,6 +29,7 @@ score = 0
 best = 0
 dead = false
 paused = false
+started = false      # the snake waits for the first arrow key
 step = 9
 last = ticks()
 running = true
@@ -69,6 +70,7 @@ while running {
     k = poll_key()
     while k != none {
         if k == 27 or k == 113 { running = false }
+        if k >= 129 and k <= 132 { started = true }
         if k == 129 and dy == 0 { ndx = 0
             ndy = 0 - 1 }
         if k == 130 and dy == 0 { ndx = 0
@@ -87,13 +89,14 @@ while running {
             score = 0
             step = 9
             dead = false
+            started = false
         }
         k = poll_key()
     }
     if poll_click() == 1 { running = false }
 
     now = ticks()
-    if not dead and not paused and now - last >= step {
+    if started and not dead and not paused and now - last >= step {
         last = now
         dx = ndx
         dy = ndy
@@ -146,6 +149,7 @@ while running {
     fb_text(ox, 72, "Score " + str(score) + "    Best " + str(best), white, bg)
     fb_text(ox + cols * cell - 320, 72, "Arrows steer  P pause  Esc quit", muted, bg)
     if dead { fb_text(ox + floor(cols * cell / 2) - 140, oy + floor(rows * cell / 2), "Game over - Space to play again", white, board) }
+    if not started and not dead { fb_text(ox + floor(cols * cell / 2) - 112, oy + floor(rows * cell / 2) + 40, "Press an arrow key to start", white, board) }
     if paused and not dead { fb_text(ox + floor(cols * cell / 2) - 28, oy + floor(rows * cell / 2), "Paused", white, board) }
     fb_present()
     sleep_ms(10)

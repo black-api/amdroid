@@ -1373,6 +1373,7 @@ static void b_close(void){
     scroll = 0;
     status[0] = 0;
     last_hx = -1; last_hy = -1;
+    ui_keyboard_show(0);
 }
 
 /* Polls the shared region: the subresources Husser wants fetched, and the
@@ -1767,20 +1768,25 @@ static void b_click(rect_t b, int x, int y){
     }
     if(ui_contains(addr_box(b), x, y)){
         if(!editing){ editing = 1; addr_len = 0; addr[0] = 0; }    /* start fresh, like selecting all */
+        ui_keyboard_show(1);
         return;
     }
-    if(editing){ editing = 0; ui_copy(addr, cur_url, sizeof addr); addr_len = (int)ui_len(addr); }
+    if(editing){ editing = 0; ui_copy(addr, cur_url, sizeof addr); addr_len = (int)ui_len(addr); ui_keyboard_show(0); }
 
     rect_t area = area_of(b);
     if(!have_page || !ui_contains(area, x, y)) return;
     husser_click(x - (int)area.x, y - (int)area.y);
     /* the click runs inside Husser; a link it wants followed comes back via nav_seq */
+    {
+        const volatile husser_shm_t *h = husser_header();
+        if(h) ui_keyboard_show(h->input_focus);      /* an input on the page took (or lost) focus */
+    }
 }
 
 static int b_key(int c){
     if(editing){
-        if(c == 27){ editing = 0; ui_copy(addr, cur_url, sizeof addr); addr_len = (int)ui_len(addr); return 1; }
-        if(c == '\n'){ editing = 0; if(addr_len) go(addr, 1, -1); return 1; }
+        if(c == 27){ editing = 0; ui_copy(addr, cur_url, sizeof addr); addr_len = (int)ui_len(addr); ui_keyboard_show(0); return 1; }
+        if(c == '\n'){ editing = 0; if(addr_len) go(addr, 1, -1); ui_keyboard_show(0); return 1; }
         if(c == '\b'){ if(addr_len) addr[--addr_len] = 0; return 1; }
         if(c >= 32 && c <= 126 && addr_len < URL_MAX - 1){ addr[addr_len++] = (char)c; addr[addr_len] = 0; return 1; }
         return 1;
@@ -1821,6 +1827,7 @@ static int b_key(int c){
     if(c >= 32 && c <= 126){
         editing = 1; addr_len = 0; addr[0] = 0;
         addr[addr_len++] = (char)c; addr[addr_len] = 0;
+        ui_keyboard_show(1);
         return 1;
     }
     return 0;
@@ -1829,6 +1836,12 @@ static int b_key(int c){
 static void b_scroll(rect_t b, int x, int y, int dz){
     (void)b; (void)x; (void)y;
     scroll_to(scroll + dz * 2 * SCROLL_STEP);
+}
+
+/* A finger: the page follows it pixel for pixel. */
+static void b_scroll_px(rect_t b, int x, int y, int dy){
+    (void)b; (void)x; (void)y;
+    scroll_to(scroll + dy);
 }
 
 const app_t app_browser = {
@@ -1841,4 +1854,5 @@ const app_t app_browser = {
     .move = b_move,
     .tick = b_tick,
     .scroll = b_scroll,
+    .scroll_px = b_scroll_px,
 };

@@ -9,6 +9,7 @@
 #include "amdroid/types.h"
 #include "amdroid/timer.h"
 #include "amdroid/pmm.h"
+#include "amdroid/smp.h"
 #include "amdroid/keyboard.h"
 #include "amdroid/fuss.h"
 
@@ -44,7 +45,7 @@ static int hist_n = 0;
 static int hist_idx = 0;       /* while browsing: index into hist, hist_n = the live line */
 
 static const char *cmd_names[] = {
-    "help", "ls", "cat", "echo", "pwd", "free", "uptime", "clear", "uname", "reboot",
+    "help", "ls", "cat", "echo", "pwd", "free", "uptime", "clear", "uname", "reboot", "shutdown",
     "diskls", "diskcat", "fuss", "gui", "userdemo", "run", "ps", "kill", "date", "hussertest", 0
 };
 
@@ -347,9 +348,12 @@ static void cmd_help(void){
     console_puts("  echo <text> - print text\n");
     console_puts("  pwd         - print working dir\n");
     console_puts("  free        - memory info\n");
+    console_puts("  memtest     - write and check every free page of RAM\n");
+    console_puts("  cpus        - CPU cores, and a quick parallel speed test\n");
     console_puts("  uptime      - ticks\n");
     console_puts("  clear       - clear screen\n");
     console_puts("  reboot      - reboot\n");
+    console_puts("  shutdown    - power off (ACPI)\n");
     console_puts("  uname       - OS info\n");
     console_puts("  diskls      - list FAT32 root\n");
     console_puts("  diskcat <f> - read FAT32 file\n");
@@ -545,6 +549,52 @@ int shell_run(void){
         else if(strcmp(cmd,"ask")==0) cmd_ask(arg);
         else if(strcmp(cmd,"echo")==0) console_printf("%s\n", arg);
         else if(strcmp(cmd,"pwd")==0) console_puts("/\n");
+        else if(strcmp(cmd,"cpus")==0){
+            /* how many cores run, and the same sum done on one core and then on all of them */
+            extern u64 sched_tsc(void);
+            static u64 sums[64];
+            struct { u64 n; } job = { 400000000ULL };
+            void part(void *arg, int p, int np){
+                u64 n = ((u64 *)arg)[0], lo = n * (u64)p / (u64)np, hi = n * (u64)(p + 1) / (u64)np, s = 0;
+                for(u64 i = lo; i < hi; i++) s += i * i ^ (i >> 3);
+                sums[p] = s;
+            }
+            u64 t0 = timer_ticks();
+            part(&job, 0, 1);
+            u64 one = sums[0];
+            u64 t1 = timer_ticks();
+            smp_parallel(part, &job);
+            u64 t2 = timer_ticks();
+            u64 all = 0;
+            for(int i = 0; i < smp_cpus(); i++) all += sums[i];
+            console_printf("%d CPU core(s). One core: %u ms, all cores: %u ms (%s)\n", smp_cpus(),
+                           (u32)((t1 - t0) * 10), (u32)((t2 - t1) * 10), all == one ? "same result" : "RESULTS DIFFER");
+        }
+        else if(strcmp(cmd,"memtest")==0){
+            /* takes every free page, writes a pattern into each, reads it back, gives them back */
+            /* "memtest 64": every page is taken, every 64th written and checked (quicker) */
+            static void *pages[1 << 22];              /* up to 16 GB of pages */
+            u64 n = 0, bad = 0, top = 0, tested = 0, step = 1;
+            if(arg && *arg >= '1' && *arg <= '9'){ step = 0; for(const char *c = arg; *c >= '0' && *c <= '9'; c++) step = step * 10 + (u64)(*c - '0'); }
+            void *p;
+            while(n < (1 << 22) && (p = pmm_alloc_page())){
+                u64 a = (u64)(unsigned long)p;
+                if(a > top) top = a;
+                if(n % step == 0){ u64 *w = p; for(int i = 0; i < 512; i++) w[i] = a ^ ((u64)i * 0x9E3779B97F4A7C15ULL); }
+                pages[n++] = p;
+            }
+            for(u64 k = 0; k < n; k++){
+                if(k % step == 0){
+                    u64 *w = pages[k], a = (u64)(unsigned long)pages[k];
+                    tested++;
+                    for(int i = 0; i < 512; i++) if(w[i] != (a ^ ((u64)i * 0x9E3779B97F4A7C15ULL))){ bad++; break; }
+                }
+                pmm_free_page(pages[k]);
+            }
+            console_printf("memtest: %llu MB free taken, %llu MB written and checked, highest page at %llu MB, %llu bad pages\n",
+                           (unsigned long long)(n * 4096 / (1024 * 1024)), (unsigned long long)(tested * 4096 / (1024 * 1024)),
+                           (unsigned long long)(top / (1024 * 1024)), (unsigned long long)bad);
+        }
         else if(strcmp(cmd,"free")==0) console_printf("total pages: %llu free: %llu\n",
             (unsigned long long)pmm_total_pages(), (unsigned long long)pmm_free_pages());
         else if(strcmp(cmd,"uptime")==0) console_printf("ticks: %llu\n", (unsigned long long)timer_ticks());
@@ -592,6 +642,9 @@ int shell_run(void){
             else console_puts("beep\n");
         }
         else if(strcmp(cmd,"ifconfig")==0){
+            extern const char *wireless_wifi(void); extern const char *wireless_bt(void);
+            if(wireless_wifi()[0]) console_printf("wifi: %s (no driver yet)\n", wireless_wifi());
+            if(wireless_bt()[0]) console_printf("bluetooth: %s (no driver yet)\n", wireless_bt());
             if(!net_up()) console_puts("no network card\n");
             else {
                 u32 ip, gw; u8 mac[6];
@@ -919,7 +972,15 @@ int shell_run(void){
             int vt = gui_run();
             if(vt != 2) keyboard_request_vt(vt);   /* hand the switch back to the VT loop */
         }
-        else if(strcmp(cmd,"reboot")==0){ /* triple fault / reboot via keyboard controller */
+        else if(strcmp(cmd,"shutdown")==0 || strcmp(cmd,"poweroff")==0){
+            extern void acpi_poweroff(void);
+            console_puts("powering off...\n");
+            acpi_poweroff();
+            console_puts("ACPI power off is not available on this machine\n");
+        }
+        else if(strcmp(cmd,"reboot")==0){ /* ACPI reset register, then the fallbacks */
+            extern void acpi_reboot(void);
+            acpi_reboot();
             __asm__ volatile("cli");
             /* pulse reset */
             unsigned char good=0x02;

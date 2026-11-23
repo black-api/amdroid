@@ -19,6 +19,10 @@
 #include "amdroid/auth.h"
 #include "amdroid/ext2.h"
 #include "amdroid/pci.h"
+#include "amdroid/blk.h"
+#include "amdroid/acpi.h"
+#include "amdroid/smp.h"
+#include "amdroid/wireless.h"
 #include "amdroid/nic.h"
 #include "amdroid/net.h"
 #include "amdroid/vmm.h"
@@ -28,6 +32,7 @@ void shell_login(void);
 
 /* multiboot2 tag parsing for framebuffer */
 static void *fb_addr = NULL;
+static const void *mb_rsdp = NULL;     /* GRUB's copy of the ACPI RSDP (tag 14 or 15) */
 static u32 fb_pitch = 0, fb_w=0, fb_h=0, fb_bpp=0;
 
 static void parse_mb2(u32 magic, u32 mbi){
@@ -40,6 +45,7 @@ static void parse_mb2(u32 magic, u32 mbi){
         u32 type = *(u32*)p;
         u32 size = *(u32*)(p+4);
         if(size==0) break;
+        if((type == 14 || type == 15) && (!mb_rsdp || type == 15)) mb_rsdp = p + 8;   /* ACPI 1.0 / 2.0+ RSDP */
         if(type==8){ /* framebuffer tag */
             fb_addr = (void*)(u64)*(u64*)(p+8);
             fb_pitch = *(u32*)(p+16);
@@ -77,6 +83,11 @@ void kernel_main(u32 magic, u32 mbi){
     /* vfs */
     vfs_init();
     console_puts("[vfs] ready\n");
+    acpi_init(mb_rsdp);               /* power off / reset / power button, and the CPU list */
+    smp_init();                       /* the other CPU cores, waiting for parallel jobs */
+    pci_init();                       /* before the disks: SATA and NVMe controllers are PCI devices */
+    blk_init();
+    wireless_scan_pci();
     if(fat32_init()==0) console_puts("[fat32] mounted\n");
     else console_puts("[fat32] no disk\n");
 
@@ -115,7 +126,6 @@ void kernel_main(u32 magic, u32 mbi){
     console_puts("\nType 'help' for commands.\n");
 
     if(ext2_mount() == 0) console_puts("[ext2] mounted on the secondary disk\n");
-    pci_init();
     extern int xhci_init(void);
     xhci_init();
     if(nic_init() == 0){
