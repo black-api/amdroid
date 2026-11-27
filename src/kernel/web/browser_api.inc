@@ -108,9 +108,19 @@ static const char browser_api_js[] =
 "      var a = wl.slice(); for(var i = 0; i < a.length; i++){ try { a[i].call(w, e); } catch(x){ console.error(x); } }\n"
 "      if(typeof w.onmessage === 'function') w.onmessage(e); }, 0); };\n"
 "  if(d) d.addEventListener = w.addEventListener; })();\n"
-/* observers: they never fire (no layout events yet) */
+/* observers: Mutation/Resize/Performance never fire; IntersectionObserver reports each
+ * target as visible once, so pages that lazy-load images and content on intersection
+ * (YouTube thumbnails, infinite feeds) actually load them. */
 "function Obs(){ this.observe = noop; this.unobserve = noop; this.disconnect = noop; this.takeRecords = function(){ return []; }; }\n"
-"def('MutationObserver', Obs); def('ResizeObserver', Obs); def('IntersectionObserver', Obs); def('PerformanceObserver', Obs);\n"
+"def('MutationObserver', Obs); def('ResizeObserver', Obs); def('PerformanceObserver', Obs);\n"
+"function IObs(cb){ var els = [], self = this;\n"
+"  function rct(el){ try { return el.getBoundingClientRect(); } catch(e){ return {top:0, left:0, bottom:100, right:100, width:100, height:100, x:0, y:0}; } }\n"
+"  this.observe = function(el){ if(els.indexOf(el) >= 0) return; els.push(el);\n"
+"    setTimeout(function(){ try { cb([{target: el, isIntersecting: true, intersectionRatio: 1, boundingClientRect: rct(el), intersectionRect: rct(el), rootBounds: null, time: 0}], self); } catch(x){ console.error(x); } }, 0); };\n"
+"  this.unobserve = function(el){ var i = els.indexOf(el); if(i >= 0) els.splice(i, 1); };\n"
+"  this.disconnect = function(){ els = []; }; this.takeRecords = function(){ return []; };\n"
+"  this.root = null; this.rootMargin = '0px'; this.thresholds = [0]; }\n"
+"def('IntersectionObserver', IObs);\n"
 "w.PerformanceObserver.supportedEntryTypes = [];\n"
 /* network: not available to scripts yet; fail asynchronously like an offline browser */
 "def('XMLHttpRequest', function(){ var x = this; x.readyState = 0; x.status = 0; x.responseText = ''; x.response = null;\n"
