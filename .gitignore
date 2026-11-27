@@ -30,3 +30,4 @@ ThimbleLM/needle/*.log
 # stray screenshots
 /s0.png
 /s1.png
+out/quickjs/
