@@ -594,8 +594,18 @@ static void ld_finish(void){
         cat_n(status, u.host, sizeof status);
         return;
     }
-    /* the page's real address after the proxy followed redirects */
-    if(header("x-final-url:", val, sizeof val) && starts(val, "https://")) ui_copy(ld_url, val, URL_MAX);
+    /* the page's real address after the proxy followed redirects; keep any #fragment the
+     * user asked for (the proxy drops it) so client-side hashes like #full survive */
+    if(header("x-final-url:", val, sizeof val) && starts(val, "https://")){
+        char frag[128] = "";
+        for(const char *q = ld_url; *q; q++) if(*q == '#'){ ui_copy(frag, q, sizeof frag); break; }
+        ui_copy(ld_url, val, URL_MAX);
+        if(frag[0]){
+            int has = 0;
+            for(const char *q = ld_url; *q; q++) if(*q == '#'){ has = 1; break; }
+            if(!has) cat_n(ld_url, frag, URL_MAX);
+        }
+    }
 
     u32 blen = ld_len - ld_hdr;
     const char *body = (const char *)ld_buf + ld_hdr;
