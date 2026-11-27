@@ -35,10 +35,36 @@ endif
 GUI_SRCS = $(wildcard src/kernel/gui/*.c) $(wildcard apps/*.c)
 
 # The Husser renderer: the web engine (HTML, CSS, layout, images) and the JavaScript
-# interpreter, built for ring 3 as a blob that the kernel embeds and starts as a process.
-HUSSER_ENGINE = src/kernel/web/html.c src/kernel/web/css.c src/kernel/web/layout.c src/kernel/web/jsdom.c src/kernel/web/image.c src/kernel/web/svg.c src/kernel/web/webp.c src/kernel/js/js.c src/kernel/js/regex.c
+# engine, built for ring 3 as a blob that the kernel embeds and starts as a process.
+#
+# JS_ENGINE picks the JavaScript backend:
+#   qjs    (default) the vendored quickjs-ng port (jsdom_qjs.c + out/quickjs sources)
+#   legacy           the hand-written interpreter (jsdom.c + src/kernel/js/js.c, regex.c)
+JS_ENGINE ?= qjs
+
+QJS_DIR  = out/quickjs/src/quickjs-0.18.0
+QJS_DONE = out/quickjs/.done
+QJS_CORE = quickjs libregexp libunicode dtoa
+QJS_OBJS = $(addprefix out/husser/qjs/,$(addsuffix .o,$(QJS_CORE)))
+# The vendored engine compiles freestanding against the shim in shim/qjs (which must win
+# over include/), with CONFIG_ATOMICS off (no threads) and NDEBUG (no asserts/dumps).
+QJS_CFLAGS = -std=gnu11 -ffreestanding -O2 -fno-stack-protector -fno-pie -mno-red-zone -m64 -w \
+             -DNDEBUG -D__STDC_NO_ATOMICS__=1 -D_GNU_SOURCE \
+             -Wno-error=implicit-function-declaration -Wno-error=implicit-int \
+             -Isrc/user/husser/shim/qjs -Isrc/user/husser/shim -Iinclude -I$(QJS_DIR) -MMD -MP
+
+HUSSER_WEB = src/kernel/web/html.c src/kernel/web/css.c src/kernel/web/layout.c src/kernel/web/image.c src/kernel/web/svg.c src/kernel/web/webp.c
+
+ifeq ($(JS_ENGINE),legacy)
+HUSSER_ENGINE     = $(HUSSER_WEB) src/kernel/web/jsdom.c src/kernel/js/js.c src/kernel/js/regex.c
+HUSSER_EXTRA_OBJS =
+else
+HUSSER_ENGINE     = $(HUSSER_WEB) src/kernel/web/jsdom_qjs.c
+HUSSER_EXTRA_OBJS = $(QJS_OBJS) out/husser/qjs_shim.o
+endif
+
 HUSSER_SRCS = src/user/husser/husser.c src/user/husser/heap_shim.c src/user/husser/painter.c $(HUSSER_ENGINE) src/lib/string.c src/lib/klib.c src/lib/kmath.c
-HUSSER_OBJS = $(addprefix out/husser/,$(notdir $(HUSSER_SRCS:.c=.o)))
+HUSSER_OBJS = $(addprefix out/husser/,$(notdir $(HUSSER_SRCS:.c=.o))) $(HUSSER_EXTRA_OBJS)
 HUSSER_CFLAGS = -std=gnu11 -ffreestanding -O2 -fno-stack-protector -fno-pie -mno-red-zone -m64 -w -Isrc/user/husser/shim -Iinclude -MMD -MP
 
 C_SRCS = \
@@ -151,6 +177,21 @@ vpath %.c src/kernel/web src/kernel/js src/lib src/user/husser
 out/husser/%.o: %.c
 	@mkdir -p out/husser
 	$(CC) $(HUSSER_CFLAGS) -c $< -o $@
+
+# quickjs-ng is vendored (downloaded + checksummed) by tools/quickjs/fetch.sh.
+$(QJS_DONE):
+	bash tools/quickjs/fetch.sh
+
+# The vendored core sources, compiled freestanding against the qjs shim.
+out/husser/qjs/%.o: $(QJS_DIR)/%.c $(QJS_DONE)
+	@mkdir -p out/husser/qjs
+	$(CC) $(QJS_CFLAGS) -c $< -o $@
+
+# The QuickJS DOM backend and libc gap-fill also use the qjs shim (shim/qjs first).
+out/husser/jsdom_qjs.o: HUSSER_CFLAGS := $(QJS_CFLAGS)
+out/husser/jsdom_qjs.o: $(QJS_DONE)
+out/husser/qjs_shim.o:  HUSSER_CFLAGS := $(QJS_CFLAGS)
+out/husser/qjs_shim.o:  $(QJS_DONE)
 
 out/user/husser.elf: $(HUSSER_OBJS) src/user/husser/linker.ld
 	@mkdir -p out/user
