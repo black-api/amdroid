@@ -34,7 +34,7 @@ static const key_t numbers[4][12] = {
     { K("-",'-'), K("/",'/'), K(":",':'), K(";",';'), K("(", '('), K(")",')'),
       K("$",'$'), K("&",'&'), K("@",'@'), K("\"",'"') },
     { KW("abc",K_LETS,16), K("?",'?'), K("!",'!'), K("'",'\''), K("+",'+'), K("_",'_'),
-      K("*",'*'), KW("DEL",K_BKSP,16) },
+      K("*",'*'), K("#",'#'), KW("DEL",K_BKSP,16) },
     { KW("abc",K_LETS,16), K(",",','), KW("SPACE",' ',42), K(".",'.'), KW("OK",K_ENTER,16) }
 };
 
@@ -50,7 +50,7 @@ static int px = 0, py = 0, pw = 0, ph = 0;
 static int hover = -1, pressed = -1;
 
 static const key_t *layout(void){ return nums ? numbers[0] : letters[0]; }
-static int row_n(int row){ return nums ? (row == 2 ? 8 : row == 0 || row == 1 ? 10 : 5)
+static int row_n(int row){ return nums ? (row == 2 ? 9 : row == 0 || row == 1 ? 10 : 5)
                                        : (row == 0 ? 10 : row == 1 ? 9 : row == 2 ? 9 : 5); }
 
 /* Layout depends on the screen, so work it out from the current width each draw/press. */
