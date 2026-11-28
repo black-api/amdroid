@@ -75,6 +75,7 @@ static void a_tick(void){                 /* the uptime counts seconds */
 
 const app_t app_about = {
     .name = "About",
+    .home = UI_HOME_HIDDEN,        /* lives inside Settings, not on the home grid */
     .icon = UI_ICO_ABOUT,
     .open = NULL,
     .close = NULL,

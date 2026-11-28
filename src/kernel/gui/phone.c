@@ -12,6 +12,7 @@
 #include "amdroid/fb.h"
 #include "amdroid/net.h"
 #include "amdroid/heap.h"
+#include "amdroid/timer.h"
 #include "gui_internal.h"
 
 #define STATUS_H  40
@@ -36,8 +37,12 @@ int ph_recents_active(void){ return recents; }
 /* The open apps as big portrait cards in a horizontal carousel: the current card is centred,
  * its neighbours peek at the edges, and a sideways swipe moves between them. */
 static int rec_cur = 0;                              /* which open app (0-based) is centred */
-static int rec_scroll = 0, rec_tgt = 0;              /* horizontal carousel scroll (px), eased toward target */
+static int rec_scroll = 0, rec_tgt = 0, rec_from = 0;/* horizontal carousel scroll (px): eased from rec_from to rec_tgt */
 static int rec_anim = 0;                             /* 0..256 open progress, for the slide-up on open */
+static u64 rec_t0 = 0, rec_open_t0 = 0;              /* animation start ticks (time-based, refresh-independent) */
+static int rec_opening = 0;                          /* waiting for the first frame to warm previews before the slide clock starts */
+#define REC_SCROLL_DUR 22                            /* carousel glide: ~220 ms at the 100 Hz tick */
+#define REC_OPEN_DUR   24                            /* slide-up on open: ~240 ms */
 static int recent_count(void){
     int n = 0; for(int a = 0; a < UI_MAX_APPS; a++) if(ui_apps[a] && win_is_open(a)) n++; return n;
 }
@@ -156,9 +161,26 @@ void ph_draw_recents(void){
                  k == rec_cur ? ui_accent() : 0x44525B);
     const char *hint = "tap to open   -   swipe up to close";
     ui_text((sw - ui_text_w(hint, 1)) / 2, (u32)(sh - 18), hint, C_MUTED, 1);
+
+    /* previews are now cached: start the slide-up clock so the whole 240 ms plays from the bottom */
+    if(rec_opening){ rec_open_t0 = timer_ticks(); rec_opening = 0; }
 }
 
-static int rows(void){ int n = ui_app_count(); return (n + GRID_COLS - 1) / GRID_COLS; }
+/* Which apps show on the home grid: normal apps always; dev apps only in Developer Mode; Terminal
+ * (root) only when rooted + unlocked; the Settings-moved ones (Network, About) never. */
+static int app_home_visible(int a){
+    if(a < 0 || a >= ui_app_count() || !ui_apps[a]) return 0;
+    switch(ui_apps[a]->home){
+        case UI_HOME_NORMAL: return 1;
+        case UI_HOME_DEV:    return ui_prefs.dev_mode;
+        case UI_HOME_ROOT:   return ui_prefs.dev_mode && ui_prefs.dev_root && ui_prefs.dev_unlock;
+        default:             return 0;            /* UI_HOME_HIDDEN */
+    }
+}
+static int ph_nhome(void){ int n = 0; for(int a = 0; a < ui_app_count(); a++) if(app_home_visible(a)) n++; return n; }
+static int ph_homeapp(int k){ for(int a = 0, i = 0; a < ui_app_count(); a++){ if(!app_home_visible(a)) continue; if(i++ == k) return a; } return -1; }
+
+static int rows(void){ int n = ph_nhome(); return (n + GRID_COLS - 1) / GRID_COLS; }
 static void clamp_scroll(void){
     int used = rows() * CELL_H;
     int room = (int)sh - GRID_Y - DOCK_H - NAV_H - 8;
@@ -192,13 +214,14 @@ int ph_hit(int x, int y){
     int n = ui_app_count() < 5 ? ui_app_count() : 5;
     for(int i = 0; i < n; i++) if(ui_contains(dock_icon(i, n), x, y)) return i;
     /* Only the icon tile and its label are tappable; the rest of a grid cell is blank. */
-    for(int a = 0; a < ui_app_count(); a++){
-        rect_t c = grid_cell(a);
+    int nh = ph_nhome();
+    for(int k = 0; k < nh; k++){
+        rect_t c = grid_cell(k);
         int size = 64;
         u32 ix = c.x + (c.w - size) / 2, iy = c.y + 10;
         rect_t tile = { ix, iy, size, size };
         rect_t label = { c.x, iy + size + 6, c.w, 28 };
-        if(ui_contains(tile, x, y) || ui_contains(label, x, y)) return a;
+        if(ui_contains(tile, x, y) || ui_contains(label, x, y)) return ph_homeapp(k);
     }
     return PH_NONE;
 }
@@ -237,13 +260,13 @@ int ph_update(int x, int y, int down, u64 now, int top_app){
                 win_close_app(recent_press_app);            /* flick a card up: close it, stay in the overview */
                 int m = recent_count();
                 if(m == 0) recents = 0; else if(rec_cur > m - 1) rec_cur = m - 1;
-                rec_tgt = rec_cur * rec_step();
+                rec_from = rec_scroll; rec_tgt = rec_cur * rec_step(); rec_t0 = now;
             }
             else if(swiping && adx > 36 && adx >= ady){
                 int m = recent_count();                     /* swipe sideways: next / previous card */
                 rec_cur += dx < 0 ? 1 : -1;
                 if(rec_cur < 0) rec_cur = 0; else if(rec_cur > m - 1) rec_cur = m - 1;
-                rec_tgt = rec_cur * rec_step();             /* ph_tick eases rec_scroll here for a smooth slide */
+                rec_from = rec_scroll; rec_tgt = rec_cur * rec_step(); rec_t0 = now;   /* ph_tick glides it */
             }
             else if(dy > 60 && ady > adx) recents = 0;       /* swipe down: leave the overview */
             else if(!swiping){
@@ -254,8 +277,10 @@ int ph_update(int x, int y, int down, u64 now, int top_app){
         }
         else if(py >= (int)sh - NAV_H - 28 && dy < -50){
             recents = 1; rec_cur = 0;               /* swipe up from the pill: open the app overview */
-            rec_scroll = rec_tgt = 0;
-            rec_anim = ui_anim_on ? 0 : 256;        /* start the slide-up */
+            rec_scroll = rec_from = rec_tgt = 0;
+            rec_anim = ui_anim_on ? 0 : 256;        /* slide starts at the bottom */
+            rec_opening = ui_anim_on;               /* the slide clock starts after the first frame warms the previews */
+            rec_t0 = rec_open_t0 = now;
             rec_gen++;                              /* refresh every preview for this session */
             action = PH_A_SCROLL; gui_damage_all();
         }
@@ -280,17 +305,27 @@ void ph_tick(void){
         scroll += d > 12 ? 12 : d < -12 ? -12 : d;
         home_dirty = 1;
     }
-    /* the app overview: ease the carousel scroll and the slide-up open animation (ease-out) */
+    /* the app overview: time-based ease-out, so it looks the same at any refresh rate */
     if(recents){
-        if(rec_scroll != rec_tgt){
-            int d = rec_tgt - rec_scroll;
-            if(d > -6 && d < 6) rec_scroll = rec_tgt; else rec_scroll += d / 4;
-            home_dirty = 1;
-        }
-        if(rec_anim < 256){
-            int d = 256 - rec_anim;
-            if(d < 8) rec_anim = 256; else rec_anim += d / 4;
-            home_dirty = 1;
+        if(!ui_anim_on){
+            if(rec_scroll != rec_tgt){ rec_scroll = rec_tgt; home_dirty = 1; }
+            if(rec_anim != 256){ rec_anim = 256; home_dirty = 1; }
+        } else {
+            u64 now = timer_ticks();
+            if(rec_scroll != rec_tgt){
+                u64 el = now >= rec_t0 ? now - rec_t0 : REC_SCROLL_DUR;
+                if(el >= REC_SCROLL_DUR) rec_scroll = rec_tgt;
+                else rec_scroll = rec_from + (rec_tgt - rec_from) * ui_ease((int)(el * 255 / REC_SCROLL_DUR)) / 255;
+                home_dirty = 1;
+            }
+            if(rec_anim < 256){
+                if(rec_opening){ home_dirty = 1; }   /* first frame still warming previews; hold at the bottom */
+                else {
+                    u64 el = now >= rec_open_t0 ? now - rec_open_t0 : REC_OPEN_DUR;
+                    rec_anim = el >= REC_OPEN_DUR ? 256 : ui_ease((int)(el * 255 / REC_OPEN_DUR)) * 256 / 255;
+                    home_dirty = 1;
+                }
+            }
         }
     } else if(rec_anim){ rec_anim = 0; }
 }
@@ -315,7 +350,8 @@ static void icon_tile(int a, rect_t c, int selected){
 }
 
 void ph_draw_home(int sel){
-    for(int a = 0; a < ui_app_count(); a++) icon_tile(a, grid_cell(a), a == sel);
+    int nh = ph_nhome();
+    for(int k = 0; k < nh; k++){ int a = ph_homeapp(k); icon_tile(a, grid_cell(k), a == sel); }
     if(scroll_max){
         int y = (int)sh - DOCK_H - NAV_H - 4;
         ui_fill((rect_t){ sw / 2 - 30, y, 60, 2 }, 0x44525B);

@@ -654,6 +654,7 @@ static void t_scroll(rect_t b, int x, int y, int dz){
 
 const app_t app_tasks = {
     .name = "Tasks",
+    .home = UI_HOME_DEV,           /* only on the home grid in Developer Mode */
     .icon = UI_ICO_TASKS,
     .open = t_open,
     .close = NULL,

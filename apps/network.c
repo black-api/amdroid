@@ -92,6 +92,7 @@ static void n_click(rect_t b, int x, int y){
 
 const app_t app_network = {
     .name = "Network",
+    .home = UI_HOME_HIDDEN,        /* lives inside Settings, not on the home grid */
     .icon = UI_ICO_NET,
     .open = NULL,
     .close = NULL,

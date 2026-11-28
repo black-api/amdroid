@@ -85,6 +85,9 @@ typedef struct {
     int tb_pins;
     /* On-screen keyboard colour theme (0..UI_KBD_THEMES-1) */
     int kbd_theme;
+    /* Developer mode (Android-style): dev_mode unlocked by tapping the build number 7x; root and
+     * unlock are the toggles inside Developer options. Terminal needs all three; Tasks needs dev_mode. */
+    int dev_mode, dev_root, dev_unlock;
 } ui_prefs_t;
 #define UI_KBD_THEMES 4          /* Night, Light, Ocean, Rose (see osk.c) */
 int  ui_pinned(int a);                       /* app a has a fixed place on the taskbar */
@@ -189,7 +192,11 @@ typedef struct app {
     void (*scroll_px)(rect_t body, int x, int y, int dy); /* a finger dragged over the window: dy px of
                                                            * scrolling, down positive (optional; without it the
                                                            * GUI turns the drag into wheel steps) */
+    int  home;                                /* home-grid visibility: UI_HOME_* (0 = always) */
 } app_t;
+/* Which apps appear on the phone home grid. NORMAL: always. HIDDEN: never (moved into Settings).
+ * DEV: only in Developer Mode. ROOT: only when developer + rooted + unlocked (e.g. Terminal). */
+enum { UI_HOME_NORMAL = 0, UI_HOME_HIDDEN = 2, UI_HOME_DEV = 1, UI_HOME_ROOT = 3 };
 
 /* The apps, in the order of their keys (1, 2, 3, ...). NULL-terminated. */
 #define UI_MAX_APPS 16

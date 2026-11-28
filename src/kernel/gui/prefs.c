@@ -8,9 +8,10 @@
 #include "amdroid/reel.h"
 #include "amdroid/timer.h"
 
-#define PREFS_MAGIC 0x41445005          /* "ADP" + layout version 5 (adds kbd_theme) */
-#define PREFS_MAGIC_V4 0x41445004       /* version 4: the same without kbd_theme at the end */
-#define PREFS_MAGIC_V3 0x41445003       /* version 3: without tb_pins and kbd_theme */
+#define PREFS_MAGIC 0x41445006          /* "ADP" + layout version 6 (adds dev_mode/dev_root/dev_unlock) */
+#define PREFS_MAGIC_V5 0x41445005       /* version 5: without the dev_* fields */
+#define PREFS_MAGIC_V4 0x41445004       /* version 4: without kbd_theme and dev_* */
+#define PREFS_MAGIC_V3 0x41445003       /* version 3: without tb_pins, kbd_theme and dev_* */
 #define PREFS_FILE  "AMDROID.CFG"
 #define SAVE_DELAY  150                 /* 1.5 s after the last change */
 
@@ -51,6 +52,9 @@ static void sanitize(void){
     p->glass_blur = clampv(p->glass_blur, 0, 2);
     p->glass_tint = clampv(p->glass_tint, 0, 2);
     p->kbd_theme = clampv(p->kbd_theme, 0, UI_KBD_THEMES - 1);
+    p->dev_mode = p->dev_mode ? 1 : 0;
+    p->dev_root = p->dev_root ? 1 : 0;
+    p->dev_unlock = p->dev_unlock ? 1 : 0;
     p->wid_mask &= (1 << UI_NWIDGETS) - 1;
 }
 
@@ -66,17 +70,26 @@ void prefs_load(void){
     ui_prefs_t tmp;
     u32 size = 0;
     if(fat32_read_path(PREFS_FILE, &tmp, sizeof tmp, &size) == 0){
+        u32 devsz = 3 * (u32)sizeof tmp.dev_mode, kbdsz = (u32)sizeof tmp.kbd_theme, pinsz = (u32)sizeof tmp.tb_pins;
         if(size == sizeof tmp && tmp.magic == PREFS_MAGIC){ ui_prefs = tmp; sanitize(); }
-        else if(size == sizeof tmp - sizeof tmp.kbd_theme && tmp.magic == PREFS_MAGIC_V4){
-            tmp.magic = PREFS_MAGIC;      /* a v4 file: keep everything, the keyboard theme defaults */
-            tmp.kbd_theme = 0;
+        else if(size == sizeof tmp - devsz && tmp.magic == PREFS_MAGIC_V5){
+            tmp.magic = PREFS_MAGIC;      /* a v5 file: developer mode defaults to off */
+            tmp.dev_mode = tmp.dev_root = tmp.dev_unlock = 0;
             ui_prefs = tmp;
             sanitize();
         }
-        else if(size == sizeof tmp - sizeof tmp.kbd_theme - sizeof tmp.tb_pins && tmp.magic == PREFS_MAGIC_V3){
-            tmp.magic = PREFS_MAGIC;      /* an older file: keep everything, pins and theme get the defaults */
+        else if(size == sizeof tmp - devsz - kbdsz && tmp.magic == PREFS_MAGIC_V4){
+            tmp.magic = PREFS_MAGIC;      /* a v4 file: keyboard theme and dev mode default */
+            tmp.kbd_theme = 0;
+            tmp.dev_mode = tmp.dev_root = tmp.dev_unlock = 0;
+            ui_prefs = tmp;
+            sanitize();
+        }
+        else if(size == sizeof tmp - devsz - kbdsz - pinsz && tmp.magic == PREFS_MAGIC_V3){
+            tmp.magic = PREFS_MAGIC;      /* an older file: pins, theme and dev mode get the defaults */
             tmp.tb_pins = -1;
             tmp.kbd_theme = 0;
+            tmp.dev_mode = tmp.dev_root = tmp.dev_unlock = 0;
             ui_prefs = tmp;
             sanitize();
         }
