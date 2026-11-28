@@ -31,3 +31,7 @@ ThimbleLM/needle/*.log
 /s0.png
 /s1.png
 out/quickjs/
+
+# personal notes and local scratch (not part of the OS)
+/common-user-iq.md
+/scratchpad/
