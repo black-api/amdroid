@@ -11,6 +11,7 @@
 #include "amdroid/ui.h"
 #include "amdroid/fb.h"
 #include "amdroid/net.h"
+#include "amdroid/heap.h"
 #include "gui_internal.h"
 
 #define STATUS_H  40
@@ -21,14 +22,141 @@
 #define CELL_H    122
 #define DOCK_H    72
 
-enum { PH_NONE = -1, PH_BACK = -2, PH_NOTIF = -3 };
+enum { PH_NONE = -1, PH_BACK = -2, PH_NOTIF = -3, PH_KBD = -4 };
+static int recents = 0;                              /* the swipe-up app overview */
 static u32 sw = 0, sh = 0;
 static int scroll = 0, scroll_max = 0;
 static int scroll_tgt = 0;
-static int px = -1, py = -1, pending = PH_NONE, swiping = 0;
+static int px = -1, py = -1, pending = PH_NONE, swiping = 0, recent_press_app = -1;
 static int home_dirty = 1;
 
-void ph_init(u32 w, u32 h){ sw = w; sh = h; scroll = scroll_tgt = 0; home_dirty = 1; }
+void ph_init(u32 w, u32 h){ sw = w; sh = h; scroll = scroll_tgt = 0; home_dirty = 1; recents = 0; }
+int ph_recents_active(void){ return recents; }
+
+/* The open apps as big portrait cards in a horizontal carousel: the current card is centred,
+ * its neighbours peek at the edges, and a sideways swipe moves between them. */
+static int rec_cur = 0;                              /* which open app (0-based) is centred */
+static int rec_scroll = 0, rec_tgt = 0;              /* horizontal carousel scroll (px), eased toward target */
+static int rec_anim = 0;                             /* 0..256 open progress, for the slide-up on open */
+static int recent_count(void){
+    int n = 0; for(int a = 0; a < UI_MAX_APPS; a++) if(ui_apps[a] && win_is_open(a)) n++; return n;
+}
+static int recent_app_k(int k){                      /* the app index of the k-th open app, or -1 */
+    for(int a = 0, i = 0; a < UI_MAX_APPS; a++){ if(!ui_apps[a] || !win_is_open(a)) continue; if(i++ == k) return a; }
+    return -1;
+}
+static int rec_cardw(void){ int w = (int)sw * 76 / 100; return w < 240 ? 240 : w; }
+static int rec_top(void){ return STATUS_H + 60; }
+static int rec_cardh(void){ int h = (int)sh - rec_top() - 56; return h < 160 ? 160 : h; }
+static int rec_step(void){ return rec_cardw() + 20; }
+static int card_x(int k){ return (int)sw / 2 - rec_cardw() / 2 + k * rec_step() - rec_scroll; }  /* signed */
+static rect_t recent_card(int k){ return (rect_t){ (u32)card_x(k), (u32)rec_top(), (u32)rec_cardw(), (u32)rec_cardh() }; }
+static int recent_at(int x, int y){
+    int n = recent_count(), top = rec_top(), ch = rec_cardh(), cw = rec_cardw();
+    if(y < top || y >= top + ch) return -1;
+    for(int k = 0; k < n; k++){ int cx = card_x(k); if(x >= cx && x < cx + cw) return recent_app_k(k); }
+    return -1;
+}
+
+/* Per-app preview cache. Each open app is rendered once per overview session (keyed by rec_gen)
+ * into a buffer at the card-preview size, then just blitted every animation frame — so the
+ * carousel and the slide-up stay smooth without re-rendering a live app each frame. The app is
+ * drawn off-screen via fb_target; buffers are kernel-owned (allocated with heap_owner 0, before
+ * ui_app_enter) so closing an app never frees them. */
+static u32 *shot = 0;
+static u32  shot_cap = 0;                 /* scratch for the full-size app render (pixels) */
+static u32 *tcache[UI_MAX_APPS];          /* the downscaled preview, per app */
+static u32  tcw[UI_MAX_APPS], tch[UI_MAX_APPS];
+static int  tgen[UI_MAX_APPS];            /* which overview session the cached preview belongs to */
+static int  rec_gen = 1;                  /* bumped each time the overview opens, to refresh previews */
+
+static void ensure_thumb(int a, u32 pw, u32 ph){
+    if(a < 0 || a >= UI_MAX_APPS || !pw || !ph) return;
+    if(tcache[a] && tcw[a] == pw && tch[a] == ph && tgen[a] == rec_gen) return;    /* still valid */
+    if(!ui_apps[a] || !ui_apps[a]->draw) return;
+    rect_t b = win_body(a);
+    u32 bw = b.w, bh = b.h;
+    if(!bw || !bh) return;
+    if(bw * bh > shot_cap){ shot = kmalloc(bw * bh * 4); shot_cap = shot ? bw * bh : 0; }
+    if(!shot) return;
+    if(!tcache[a] || tcw[a] * tch[a] < pw * ph){ tcache[a] = kmalloc(pw * ph * 4); }
+    if(!tcache[a]){ tcw[a] = tch[a] = 0; return; }
+    tcw[a] = pw; tch[a] = ph; tgen[a] = rec_gen;
+
+    for(u32 i = 0; i < bw * bh; i++) shot[i] = 0x141B22;
+    fb_target(shot, bw, bh);
+    fb_set_clip(0, 0, bw, bh);
+    ui_app_enter(a);
+    ui_apps[a]->draw((rect_t){ 0, 0, bw, bh }, 0);
+    ui_app_leave();
+    fb_clear_clip();
+    fb_target_screen();
+
+    for(u32 i = 0; i < pw * ph; i++) tcache[a][i] = 0x141B22;
+    fb_target(tcache[a], pw, ph);
+    fb_set_clip(0, 0, pw, ph);
+    u32 full_dh = pw * bh / bw;                             /* fit to width, show the top rows */
+    if(full_dh <= ph) fb_blit_over_scaled(0, 0, pw, full_dh, bw, bh, shot);
+    else { u32 srows = ph * bw / pw; if(!srows) srows = 1; else if(srows > bh) srows = bh;
+           fb_blit_over_scaled(0, 0, pw, ph, bw, srows, shot); }
+    fb_clear_clip();
+    fb_target_screen();
+}
+
+/* Blit the cached preview of app a into dst (dst.x may be negative for a left-peeking card). */
+static void draw_thumb(int a, rect_t dst){
+    ensure_thumb(a, dst.w, dst.h);
+    if(a >= 0 && a < UI_MAX_APPS && tcache[a] && tgen[a] == rec_gen && tcw[a] == dst.w && tch[a] == dst.h)
+        fb_blit_over((i32)dst.x, (i32)dst.y, dst.w, dst.h, tcache[a]);
+}
+
+void ph_draw_recents(void){
+    if(!recents) return;
+    int n = recent_count();
+    if(rec_cur < 0) rec_cur = 0;
+    if(rec_cur > n - 1) rec_cur = n > 0 ? n - 1 : 0;
+
+    /* background: the frosted Glass look when Glass is on, otherwise a solid dark sheet */
+    if(!ui_glass_panel(0, STATUS_H, sw, sh - STATUS_H, 0))
+        ui_fill((rect_t){ 0, STATUS_H, sw, sh - STATUS_H }, 0x0B1219);
+    ui_text((sw - ui_text_w("Open apps", 2)) / 2, STATUS_H + 22, "Open apps", C_TEXT, 2);
+
+    if(!n){ ui_text((sw - ui_text_w("No open apps", 2)) / 2, sh / 2, "No open apps", C_MUTED, 2); return; }
+
+    int cw = rec_cardw(), ch = rec_cardh();
+    int top = rec_top() + (256 - rec_anim) * 120 / 256;        /* cards slide up into place on open */
+    for(int k = 0; k < n; k++){
+        int cx = card_x(k);
+        if(cx + cw <= 2 || cx >= (int)sw - 2) continue;            /* fully off screen */
+        int a = recent_app_k(k), center = (k == rec_cur);
+        u32 body = center ? 0x273440 : 0x1A2430;
+        int vx0 = cx < 0 ? 0 : cx, vx1 = cx + cw > (int)sw ? (int)sw : cx + cw;
+        /* card body: rounded when fully on screen, a clamped fill when it peeks off the left edge */
+        if(cx >= 0 && cx + cw <= (int)sw){
+            ui_rrect((u32)(cx + 3), (u32)(top + 5), (u32)cw, (u32)ch, 18, C_SHADOW);
+            ui_rrect((u32)cx, (u32)top, (u32)cw, (u32)ch, 18, body);
+        } else {
+            fb_fill_rect((u32)vx0, (u32)top, (u32)(vx1 - vx0), (u32)ch, body);
+        }
+        /* the live preview, clipped to the visible part of the card */
+        fb_set_clip((u32)vx0, (u32)(top + 40), (u32)(vx1 - vx0), (u32)(ch - 48));
+        draw_thumb(a, (rect_t){ (u32)(cx + 8), (u32)(top + 40), (u32)(cw - 16), (u32)(ch - 48) });
+        fb_clear_clip();
+        /* header + accent edge (only when the card's left edge is on screen) */
+        if(cx >= 0){
+            if(center) ui_fill((rect_t){ (u32)cx, (u32)top, (u32)cw, 3 }, ui_accent());
+            ui_icon_scaled(ui_apps[a]->icon, (u32)(cx + 12), (u32)(top + 8), 24, ui_accent());
+            ui_text((u32)(cx + 44), (u32)(top + 11), ui_apps[a]->name, center ? C_TEXT : C_MUTED, 2);
+        }
+    }
+    /* page dots + hint */
+    int dotw = n * 14, dy = (int)sh - 34;
+    for(int k = 0; k < n; k++)
+        ui_rrect((u32)((int)sw / 2 - dotw / 2 + k * 14), (u32)dy, k == rec_cur ? 12 : 6, 6, 3,
+                 k == rec_cur ? ui_accent() : 0x44525B);
+    const char *hint = "tap to open   -   swipe up to close";
+    ui_text((sw - ui_text_w(hint, 1)) / 2, (u32)(sh - 18), hint, C_MUTED, 1);
+}
 
 static int rows(void){ int n = ui_app_count(); return (n + GRID_COLS - 1) / GRID_COLS; }
 static void clamp_scroll(void){
@@ -54,25 +182,23 @@ static rect_t dock_icon(int i, int n){
     return (rect_t){ d.x + (u32)(i * step + (step - size) / 2), d.y + 12, size, size };
 }
 static rect_t back_btn(void){ return (rect_t){ 64, 44, 48, 44 }; }
+static rect_t kbd_btn(void){ return (rect_t){ sw - 94, STATUS_H + 6, 42, 44 }; }
 
 /* ---- hit testing: app index, or one of the shell actions ---- */
 int ph_hit(int x, int y){
     if(back_btn().x && ui_contains(back_btn(), x, y)) return PH_BACK;
+    if(ui_contains(kbd_btn(), x, y)) return PH_KBD;
     if(y < STATUS_H) return PH_NOTIF;
-    if(ui_contains(dock_rect(), x, y)){
-        int n = ui_app_count() < 5 ? ui_app_count() : 5;
-        for(int i = 0; i < n; i++) if(ui_contains(dock_icon(i, n), x, y)) return i;
-        int nearest = 0, best = 1 << 29;           /* anywhere on the dock picks an app */
-        for(int i = 0; i < n; i++){
-            rect_t t = dock_icon(i, n);
-            int d = (x > (int)t.x + (int)t.w/2 ? x - ((int)t.x + (int)t.w/2) : (int)t.x + (int)t.w/2 - x);
-            if(d < best){ best = d; nearest = i; }
-        }
-        return nearest;
-    }
+    int n = ui_app_count() < 5 ? ui_app_count() : 5;
+    for(int i = 0; i < n; i++) if(ui_contains(dock_icon(i, n), x, y)) return i;
+    /* Only the icon tile and its label are tappable; the rest of a grid cell is blank. */
     for(int a = 0; a < ui_app_count(); a++){
         rect_t c = grid_cell(a);
-        if(ui_contains(c, x, y)) return a;
+        int size = 64;
+        u32 ix = c.x + (c.w - size) / 2, iy = c.y + 10;
+        rect_t tile = { ix, iy, size, size };
+        rect_t label = { c.x, iy + size + 6, c.w, 28 };
+        if(ui_contains(tile, x, y) || ui_contains(label, x, y)) return a;
     }
     return PH_NONE;
 }
@@ -82,12 +208,12 @@ int ph_hit(int x, int y){
 int ph_press(int x, int y, u64 now, int top_app){
     (void)now;
     int h = ph_hit(x, y);
-    if(top_app >= 0) return h == PH_BACK;     /* only the back arrow belongs to the shell */
+    if(top_app >= 0) return h == PH_BACK || h == PH_KBD;     /* back and keyboard toggle belong to the shell */
     if(h == PH_BACK || h == PH_NOTIF || h >= 0) return 1;
     return y >= STATUS_H;                     /* empty home: consume it, nothing to do */
 }
 
-enum { PH_A_NONE = 0, PH_A_HOME, PH_A_NOTIF, PH_A_BACK, PH_A_SCROLL };
+enum { PH_A_NONE = 0, PH_A_HOME, PH_A_NOTIF, PH_A_BACK, PH_A_SCROLL, PH_A_KBD };
 
 /* Swipe up from the nav bar goes home; down from the status bar opens notifications;
  * swiping over the grid scrolls it. Returns the action to take. */
@@ -98,16 +224,44 @@ int ph_update(int x, int y, int down, u64 now, int top_app){
     static u64 last_t = 0;
     if(down && px >= 0 && now - last_t > 80){ px = py = -1; pending = PH_NONE; }
     if(down) last_t = now;
-    if(down && px < 0){ px = x; py = y; swiping = 0; pending = ph_hit(x, y); }
+    if(down && px < 0){ px = x; py = y; swiping = 0; pending = ph_hit(x, y); recent_press_app = recents ? recent_at(x, y) : -1; }
     if(down && px >= 0){
         int d = (x > px ? x - px : px - x) + (y > py ? y - py : py - y);
         if(d > 8) swiping = 1;
     }
     if(!down && px >= 0){
         int dx = x - px, dy = y - py;
-        if(py >= (int)sh - NAV_H - 28 && dy < -50) action = PH_A_HOME;
+        int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+        if(recents){
+            if(recent_press_app >= 0 && dy < -60 && ady > adx){
+                win_close_app(recent_press_app);            /* flick a card up: close it, stay in the overview */
+                int m = recent_count();
+                if(m == 0) recents = 0; else if(rec_cur > m - 1) rec_cur = m - 1;
+                rec_tgt = rec_cur * rec_step();
+            }
+            else if(swiping && adx > 36 && adx >= ady){
+                int m = recent_count();                     /* swipe sideways: next / previous card */
+                rec_cur += dx < 0 ? 1 : -1;
+                if(rec_cur < 0) rec_cur = 0; else if(rec_cur > m - 1) rec_cur = m - 1;
+                rec_tgt = rec_cur * rec_step();             /* ph_tick eases rec_scroll here for a smooth slide */
+            }
+            else if(dy > 60 && ady > adx) recents = 0;       /* swipe down: leave the overview */
+            else if(!swiping){
+                if(recent_press_app >= 0) win_focus(recent_press_app);   /* tap a card: open it */
+                recents = 0;
+            }
+            action = PH_A_SCROLL; gui_damage_all();
+        }
+        else if(py >= (int)sh - NAV_H - 28 && dy < -50){
+            recents = 1; rec_cur = 0;               /* swipe up from the pill: open the app overview */
+            rec_scroll = rec_tgt = 0;
+            rec_anim = ui_anim_on ? 0 : 256;        /* start the slide-up */
+            rec_gen++;                              /* refresh every preview for this session */
+            action = PH_A_SCROLL; gui_damage_all();
+        }
         else if(py < STATUS_H + 20 && dy > 50) action = PH_A_NOTIF;
         else if(pending == PH_BACK && !swiping) action = PH_A_BACK;
+        else if(pending == PH_KBD && !swiping && top_app >= 0) action = PH_A_KBD;
         else if(dy < -8 && dy > -300 && py > STATUS_H + 24 && py < (int)sh - DOCK_H){
             scroll_tgt += -dy; clamp_scroll(); action = PH_A_SCROLL;
         }
@@ -126,6 +280,19 @@ void ph_tick(void){
         scroll += d > 12 ? 12 : d < -12 ? -12 : d;
         home_dirty = 1;
     }
+    /* the app overview: ease the carousel scroll and the slide-up open animation (ease-out) */
+    if(recents){
+        if(rec_scroll != rec_tgt){
+            int d = rec_tgt - rec_scroll;
+            if(d > -6 && d < 6) rec_scroll = rec_tgt; else rec_scroll += d / 4;
+            home_dirty = 1;
+        }
+        if(rec_anim < 256){
+            int d = 256 - rec_anim;
+            if(d < 8) rec_anim = 256; else rec_anim += d / 4;
+            home_dirty = 1;
+        }
+    } else if(rec_anim){ rec_anim = 0; }
 }
 
 void ph_damage(void){ if(home_dirty){ gui_damage_all(); home_dirty = 0; } }
@@ -203,6 +370,10 @@ void ph_draw_app_bar(int a){
         ui_line(back_btn().x + 14, back_btn().y + 22, back_btn().x + 26, back_btn().y + 30, 3, C_TEXT);
         u32 tw = ui_text_w(ui_apps[a]->name, 2);
         ui_text((sw - tw) / 2, STATUS_H + 12, ui_apps[a]->name, C_TEXT, 2);
+        rect_t kb = kbd_btn();
+        int kon = osk_visible();
+        ui_rrect(kb.x + 2, kb.y + 10, kb.w - 4, kb.h - 20, 6, kon ? ui_accent() : 0x24303A);
+        ui_text(kb.x + 8, kb.y + 14, "KBD", kon ? 0x0B1014 : C_MUTED, 1);
         ui_icon(ui_apps[a]->icon, sw - 44, STATUS_H + 10, C_MUTED);
     }
     ui_rrect(sw / 2 - 36, sh - 6, 72, 4, 2, 0x77909E);

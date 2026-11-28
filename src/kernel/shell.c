@@ -30,6 +30,7 @@ int userdemo_run(void);
 #include "amdroid/sched.h"
 #include "amdroid/fbcon.h"
 #include "amdroid/fat32.h"
+#include "amdroid/pkg.h"
 #include <string.h>
 
 static char linebuf[256];
@@ -46,7 +47,7 @@ static int hist_idx = 0;       /* while browsing: index into hist, hist_n = the 
 
 static const char *cmd_names[] = {
     "help", "ls", "cat", "echo", "pwd", "free", "uptime", "clear", "uname", "reboot", "shutdown",
-    "diskls", "diskcat", "fuss", "gui", "userdemo", "run", "ps", "kill", "date", "hussertest", 0
+    "diskls", "diskcat", "fuss", "gui", "userdemo", "run", "ps", "kill", "date", "hussertest", "pkg", 0
 };
 
 /* Redraws the input line after the cursor's old place. Backspace moves the
@@ -374,6 +375,7 @@ static void cmd_help(void){
     console_puts("  fsck        - free clusters that no file uses (after a crash)\n");
     console_puts("  usbumount   - back to the boot disk\n");
     console_puts("  mkdir <path> - make a directory on the disk\n");
+    console_puts("  pkg [cmd]   - package manager: list, available, info, install, remove\n");
     console_puts("  install a.b.c.d port /path NAME - download a program to the disk (root)\n");
     console_puts("  ifconfig    - show the network interface\n");
     console_puts("  ping <ip>   - ICMP echo\n");
@@ -748,6 +750,87 @@ int shell_run(void){
                 if(!auth_may(p, 1)) console_puts("mkdir: permission denied\n");
                 else if(fat32_mkdir(p) != 0) console_puts("mkdir: cannot create (exists, bad name or disk full)\n");
                 else { auth_claim(p); console_puts("ok\n"); }
+            }
+        }
+        else if(strcmp(cmd,"pkg")==0){
+            /* pkg [list|available|install <file>|remove <id>|info <id>] */
+            char sub[16], p1[64];
+            const char *q = arg ? arg : "";
+            take_word(&q, sub, sizeof sub);
+            take_word(&q, p1, sizeof p1);
+            if(!sub[0] || strcmp(sub, "help") == 0){
+                console_puts("usage: pkg <command> [args]\n");
+                console_puts("  pkg list               - list installed packages\n");
+                console_puts("  pkg available          - list .adp packages on disk root\n");
+                console_puts("  pkg info <ID>          - show package details\n");
+                console_puts("  pkg install <FILE.ADP> - install package from disk\n");
+                console_puts("  pkg remove <ID>        - remove an installed package\n");
+            }
+            else if(strcmp(sub, "list") == 0){
+                pkg_meta_t list[PKG_MAX_APPS];
+                int n = pkg_list(list, PKG_MAX_APPS);
+                if(n == 0) console_puts("no packages installed\n");
+                else {
+                    console_printf("%-10s %-16s %-8s %s\n", "ID", "NAME", "VERSION", "AUTHOR");
+                    for(int i = 0; i < n; i++)
+                        console_printf("%-10s %-16s %-8s %s\n", list[i].id, list[i].name, list[i].version, list[i].author);
+                }
+            }
+            else if(strcmp(sub, "available") == 0){
+                char names[PKG_MAX_APPS][16];
+                int n = pkg_available(names, PKG_MAX_APPS);
+                if(n == 0) console_puts("no .adp files found on disk root\n");
+                else {
+                    console_puts("available packages on disk:\n");
+                    for(int i = 0; i < n; i++) console_printf("  %s\n", names[i]);
+                }
+            }
+            else if(strcmp(sub, "info") == 0){
+                if(!p1[0]) console_puts("usage: pkg info <ID>\n");
+                else {
+                    for(int i = 0; p1[i]; i++) if(p1[i] >= 'a' && p1[i] <= 'z') p1[i] = (char)(p1[i] - 32);
+                    pkg_meta_t list[PKG_MAX_APPS];
+                    int n = pkg_list(list, PKG_MAX_APPS);
+                    int found = -1;
+                    for(int i = 0; i < n; i++) if(strcmp(list[i].id, p1) == 0){ found = i; break; }
+                    if(found < 0) console_printf("pkg: '%s' is not installed\n", p1);
+                    else {
+                        console_printf("ID:          %s\n", list[found].id);
+                        console_printf("Name:        %s\n", list[found].name);
+                        console_printf("Version:     %s\n", list[found].version);
+                        console_printf("Author:      %s\n", list[found].author);
+                        console_printf("Entry:       %s\n", list[found].entry);
+                        console_printf("Requires:    %s\n", list[found].requires);
+                        console_printf("Permissions: %s\n", list[found].perms[0] ? list[found].perms : "(none)");
+                        console_printf("Description: %s\n", list[found].desc);
+                    }
+                }
+            }
+            else if(strcmp(sub, "install") == 0){
+                if(!p1[0]) console_puts("usage: pkg install <FILE.ADP>\n");
+                else {
+                    for(int i = 0; p1[i]; i++) if(p1[i] >= 'a' && p1[i] <= 'z') p1[i] = (char)(p1[i] - 32);
+                    pkg_meta_t out;
+                    char err[104] = "";
+                    console_printf("installing %s...\n", p1);
+                    if(pkg_install_file(p1, &out, err, sizeof err) != 0){
+                        console_printf("pkg: install failed: %s\n", err[0] ? err : "unknown error");
+                    } else {
+                        console_printf("installed %s (%s v%s) successfully\n", out.id, out.name, out.version);
+                    }
+                }
+            }
+            else if(strcmp(sub, "remove") == 0){
+                if(!p1[0]) console_puts("usage: pkg remove <ID>\n");
+                else {
+                    for(int i = 0; p1[i]; i++) if(p1[i] >= 'a' && p1[i] <= 'z') p1[i] = (char)(p1[i] - 32);
+                    if(!pkg_installed(p1)) console_printf("pkg: '%s' is not installed\n", p1);
+                    else if(pkg_remove(p1) != 0) console_printf("pkg: could not remove %s\n", p1);
+                    else console_printf("removed package %s\n", p1);
+                }
+            }
+            else {
+                console_printf("pkg: unknown subcommand '%s' (try 'pkg help')\n", sub);
             }
         }
         else if(strcmp(cmd,"install")==0){

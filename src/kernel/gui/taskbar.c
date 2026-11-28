@@ -196,7 +196,6 @@ const char *tb_menu_pkg(int id){
 }
 
 static const char *entry_name(int id){
-    if(id == UI_MAX_APPS) return "Terminal";
     if(id == UI_MAX_APPS + 1) return "Sign out";
     if(id == UI_MAX_APPS + 2) return "Restart";
     if(id == UI_MAX_APPS + 3) return "Shut down";
@@ -204,7 +203,6 @@ static const char *entry_name(int id){
     return ui_apps[id]->name;
 }
 static int menu_icon(int id){
-    if(id == UI_MAX_APPS) return UI_ICO_TERM;
     if(id >= MENU_FIRST_PKG) return g_pkgs[id - MENU_FIRST_PKG].icon;
     return ui_apps[id]->icon;
 }
@@ -226,7 +224,7 @@ static int found(int *ids){
     for(int a = 0; a < apps; a++) if(matches(entry_name(a))) ids[n++] = a;
     for(int k = 0; k < g_npkg; k++)
         if(matches(g_pkgs[k].name) || matches(g_pkgs[k].id)) ids[n++] = MENU_FIRST_PKG + k;
-    for(int id = UI_MAX_APPS; id <= MENU_LAST_FIXED; id++) if(matches(entry_name(id))) ids[n++] = id;
+    for(int id = UI_MAX_APPS + 1; id <= MENU_LAST_FIXED; id++) if(matches(entry_name(id))) ids[n++] = id;
     return n;
 }
 

@@ -19,7 +19,7 @@
 enum {
     T_NET, T_DND, T_ANIM, T_DOCK, T_WIDGETS, T_ISLAND,          /* 0..5: tiles */
     S_VOL = 10, S_BRI = 11,
-    ACC0 = 20, WALL = 24,
+    ACC0 = 20, WALL = 24, KBD_BTN = 25,
     APP0 = 30,                                                  /* 30..35: shortcuts */
     N_DND = 40, N_CLEAR = 41,
     N_ENTRY = 50,                                               /* 50..: visible rows */
@@ -33,16 +33,19 @@ static int which = PN_NONE;
 static u64 opened_at = 0;
 static int hover = -1, drag = -1;
 static int scroll = 0;                          /* Notification Center: rows scrolled away */
+/* A finger that went down on a notification row: decide tap vs scroll on release. */
+static int nc_press_y = -1, nc_press_scroll = 0, nc_press_row = -1, nc_dragging = 0;
 static u64 closed_at = ~0ull; static int closed_which = PN_NONE;
 
 int pn_which(void){ return which; }
 
-void pn_close(void){ which = PN_NONE; drag = -1; }
+void pn_close(void){ which = PN_NONE; drag = -1; nc_press_y = -1; nc_press_row = -1; nc_dragging = 0; }
 
 void pn_toggle(int w, u64 now){
     if(closed_at == now && closed_which == w) return;      /* the press that closed it also hit its button */
     if(which == w){ pn_close(); return; }
     which = w; opened_at = now; hover = -1; drag = -1; scroll = 0;
+    nc_press_y = -1; nc_press_row = -1; nc_dragging = 0;
     isl_close();
 }
 
@@ -76,8 +79,7 @@ static int app_by_icon(int icon){
 static const int SHORT_ICONS[NSHORT] = { UI_ICO_SETTINGS, UI_ICO_TASKS, UI_ICO_NOTES, UI_ICO_CALC, UI_ICO_BROWSER, UI_ICO_TERM };
 /* The app a shortcut opens: an index, UI_MAX_APPS for the Terminal, -1 when the app is not there. */
 static int short_app(int i){
-    if(SHORT_ICONS[i] == UI_ICO_TERM) return UI_MAX_APPS;
-    return app_by_icon(SHORT_ICONS[i]);
+    return app_by_icon(SHORT_ICONS[i]);               /* Terminal is a normal app now */
 }
 
 /* ---- the numbers on the panels ---- */
@@ -138,7 +140,8 @@ static int nc_max_scroll(void){ int m = ui_hist_count() - nc_visible(); return m
 static int item_at(rect_t R, int x, int y){
     if(which == PN_CC){
         static const int ids[] = { T_NET, T_DND, T_ANIM, T_DOCK, T_WIDGETS, T_ISLAND, S_VOL, S_BRI, ACC0, ACC0 + 1, ACC0 + 2, ACC0 + 3,
-                                   WALL, APP0, APP0 + 1, APP0 + 2, APP0 + 3, APP0 + 4, APP0 + 5 };
+                                   WALL, KBD_BTN, APP0, APP0 + 1, APP0 + 2, APP0 + 3, APP0 + 4, APP0 + 5 };
+        if(ui_contains((rect_t){ R.x + R.w - 86, R.y + 18, 66, 28 }, x, y)) return KBD_BTN;
         for(unsigned i = 0; i < sizeof ids / sizeof ids[0]; i++)
             if(ui_contains(cc_item(ids[i], R), x, y)) return ids[i];
     } else if(which == PN_NC){
@@ -181,6 +184,7 @@ int pn_press(rect_t bar, u32 sw, int x, int y, u64 now){
             case T_ISLAND: ui_prefs.isl_idle = (ui_prefs.isl_idle + 1) % ISL_IDLE_N; ui_prefs_changed(); break;
             case S_VOL: case S_BRI: drag = id; set_slider(id, R, x); break;
             case WALL: ui_wall_set((ui_wall_index() + 1) % ui_wall_count()); break;
+            case KBD_BTN: osk_show(!osk_visible()); pn_close(); break;
             default:
                 if(id >= ACC0 && id < ACC0 + UI_NACCENT){ ui_set_accent(id - ACC0); ui_prefs_changed(); }
                 else if(id >= APP0 && id < APP0 + NSHORT){
@@ -190,17 +194,24 @@ int pn_press(rect_t bar, u32 sw, int x, int y, u64 now){
         }
         return -1;
     }
-    /* Notification Center */
+    /* Notification Center: DND and Clear are buttons; a row is decided on release,
+       so that dragging to scroll never opens or removes a notification. */
     if(id == N_DND){ ui_prefs.dnd = !ui_prefs.dnd; ui_prefs_changed(); return -1; }
     if(id == N_CLEAR){ ui_hist_clear(); scroll = 0; return -1; }
-    if(id >= N_X){ ui_hist_remove(scroll + id - N_X); if(scroll > nc_max_scroll()) scroll = nc_max_scroll(); return -1; }
-    {
-        int idx = scroll + id - N_ENTRY, app = -1;
-        ui_hist_get(idx, &app, 0, 0, 0, 0, 0);
-        ui_hist_remove(idx);
-        if(scroll > nc_max_scroll()) scroll = nc_max_scroll();
-        if(app >= 0){ pn_close(); return app; }
+    if(id >= N_ENTRY){
+        nc_press_y = y; nc_press_scroll = scroll; nc_press_row = id; nc_dragging = 0;
     }
+    return -1;
+}
+
+/* Activate a notification row after a clean tap. */
+static int nc_activate(int id){
+    if(id >= N_X){ ui_hist_remove(scroll + id - N_X); if(scroll > nc_max_scroll()) scroll = nc_max_scroll(); return -1; }
+    int idx = scroll + id - N_ENTRY, app = -1;
+    ui_hist_get(idx, &app, 0, 0, 0, 0, 0);
+    ui_hist_remove(idx);
+    if(scroll > nc_max_scroll()) scroll = nc_max_scroll();
+    if(app >= 0){ pn_close(); return app; }
     return -1;
 }
 
@@ -211,15 +222,35 @@ void pn_scroll(int dz){
     if(scroll > nc_max_scroll()) scroll = nc_max_scroll();
 }
 
-/* Every GUI turn: what the pointer is over, and a slider that is being dragged. */
-void pn_update(rect_t bar, u32 sw, int mx, int my, int held){
-    if(!which){ hover = -1; return; }
+/* Every GUI turn: hover, slider drags, notification drag-scroll, and the tap
+   that was held back by pn_press. Returns an app to launch on release. */
+int pn_update(rect_t bar, u32 sw, int mx, int my, int held){
+    if(!which){ hover = -1; nc_press_y = -1; nc_press_row = -1; return -1; }
     rect_t R = pn_rect(bar, sw);
     hover = ui_contains(R, mx, my) ? item_at(R, mx, my) : -1;
     if(drag >= 0){
         if(held & 1) set_slider(drag, R, mx);
         else drag = -1;
     }
+    if(nc_press_row >= 0){
+        if(held & 1){
+            int dy = my - nc_press_y;
+            int absdy = dy < 0 ? -dy : dy;
+            if(absdy > 8) nc_dragging = 1;
+            if(nc_dragging){
+                int want = nc_press_scroll - (dy + (dy > 0 ? NC_ROW / 2 : -NC_ROW / 2)) / NC_ROW;
+                if(want < 0) want = 0;
+                if(want > nc_max_scroll()) want = nc_max_scroll();
+                if(want != scroll){ scroll = want; gui_damage((int)R.x, (int)R.y, (int)R.w, (int)R.h); }
+            }
+        } else {
+            int row = nc_press_row;
+            int was_drag = nc_dragging;
+            nc_press_y = -1; nc_press_row = -1; nc_dragging = 0;
+            if(!was_drag && ui_contains(R, mx, my)) return nc_activate(row);
+        }
+    }
+    return -1;
 }
 
 int pn_key(int c){
@@ -325,6 +356,10 @@ static void draw_slider(int id, rect_t R, const char *label, int pct, int right_
 
 static void draw_cc(rect_t R){
     ui_text(R.x + 20, R.y + 20, "Control Center", C_TEXT, UI_SCALE);
+    rect_t kb = { R.x + R.w - 86, R.y + 18, 66, 28 };
+    int kon = osk_visible();
+    ui_rrect(kb.x, kb.y, kb.w, kb.h, 8, kon ? ui_accent() : (hover == KBD_BTN ? C_CARD_HI : C_CARD));
+    ui_text(kb.x + 14, kb.y + 6, "Keys", kon ? 0x0B0F12 : C_TEXT, 1);
     char sub[32];
     if(net_up()){ u32 ip = 0, gw = 0; u8 mac[6]; net_info(&ip, &gw, mac); ui_ip(sub, ip); }
     else ui_copy(sub, "Offline", sizeof sub);

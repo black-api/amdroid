@@ -403,9 +403,16 @@ pkgs: $(ADP_FILES) $(PKG_OUT)/BROKEN.ADP
 store-server:
 	python3 tools/store-server.py
 
+store-export:
+	python3 tools/store-export.py
+
 disk.img: $(ADP_FILES) $(PKG_OUT)/BROKEN.ADP
+	@rm -f $@
 	mkfs.fat -C -F 32 -S 512 -s 1 $@ 65536
 	mcopy -o -i $@ $(ADP_FILES) $(PKG_OUT)/BROKEN.ADP ::/
+	@mkdir -p out
+	@echo "black-api.github.io/amdroid-store" > out/STORE.CFG
+	mcopy -o -i $@ out/STORE.CFG ::/
 
 disk: disk.img
 
@@ -453,7 +460,7 @@ kvm:
 		lsmod 2>/dev/null | grep -qE '^kvm_(intel|amd)' && echo "  the kvm module is loaded but /dev/kvm is missing or not writable - check its permissions"; \
 	fi; :
 
-.PHONY: all clean run run-hd run-disk run-vnc usb-display phone-bundle disk pkgs store-server userprogs kvm mediatest FORCE
+.PHONY: all clean run run-hd run-disk run-vnc usb-display phone-bundle disk pkgs store-server store-export userprogs kvm mediatest FORCE
 
 # Header dependencies (written by -MMD): a changed header rebuilds the files that use it.
 -include $(OBJS:.o=.d) $(HUSSER_OBJS:.o=.d)

@@ -298,8 +298,9 @@ static int updates_count(void){
 }
 
 /* ------------------------------------------------------------------ the store server */
-static char srv_host[48] = "10.0.2.2";
-static u16 srv_port = 8642;
+static char srv_host[48] = "black-api.github.io";
+static u16 srv_port = 80;
+static char srv_base[64] = "/amdroid-store";
 static u32 srv_ip;
 
 static int parse_ip(const char *s, u32 *ip){
@@ -318,14 +319,30 @@ static int parse_ip(const char *s, u32 *ip){
 }
 
 static void load_config(void){
-    char buf[64];
+    char buf[96];
     u32 got = 0;
     if(fat32_read_path("STORE.CFG", buf, sizeof buf - 1, &got) != 0 || !got) return;
     buf[got] = 0;
+    while(got && (buf[got-1] == '\n' || buf[got-1] == '\r' || buf[got-1] == ' ')) buf[--got] = 0;
+    if(!got) return;
+
     u32 n = 0;
-    while(buf[n] && buf[n] != '\n' && buf[n] != '\r' && buf[n] != ':' && n < sizeof srv_host - 1){ srv_host[n] = buf[n]; n++; }
+    while(n < got && buf[n] != ':' && buf[n] != '/' && n < sizeof srv_host - 1){ srv_host[n] = buf[n]; n++; }
     srv_host[n] = 0;
-    if(buf[n] == ':') srv_port = (u16)num(buf + n + 1);
+    srv_port = 80;
+    srv_base[0] = 0;
+
+    if(n < got && buf[n] == ':'){
+        n++;
+        srv_port = 0;
+        while(n < got && buf[n] >= '0' && buf[n] <= '9') srv_port = srv_port * 10 + (u16)(buf[n++] - '0');
+        if(!srv_port) srv_port = 80;
+    }
+    if(n < got && buf[n] == '/'){
+        u32 bn = 0;
+        while(n < got && bn < sizeof srv_base - 1) srv_base[bn++] = buf[n++];
+        srv_base[bn] = 0;
+    }
 }
 
 /* one HTTP GET at a time */
@@ -338,7 +355,7 @@ typedef struct {
     u32 body, total;                 /* where the body starts, Content-Length (0 if unknown) */
     int status;
     u64 last;                        /* last progress, for the timeout */
-    char path[48];
+    char path[128];
 } job_t;
 static job_t job;
 
@@ -398,7 +415,7 @@ static void job_step(void){
         int r = tcp_open_poll(job.sock);
         if(r < 0){ job.sock = -1; job.state = J_FAIL; return; }
         if(r == 0) return;
-        char req[160] = "GET ";
+        char req[256] = "GET ";
         ui_cat(req, job.path);
         ui_cat(req, " HTTP/1.0\r\nHost: ");
         ui_cat(req, srv_host);
@@ -1068,7 +1085,10 @@ static void go(int pg){
 static void start_catalog(void){
     cat_state = 0;
     cat_t = now_ms();
-    if(job_start(K_CATALOG, -1, "/catalog") != 0){ cat_state = 2; cat_t = now_ms(); }
+    char path[128] = "";
+    if(srv_base[0]) ui_copy(path, srv_base, sizeof path);
+    ui_cat(path, "/catalog");
+    if(job_start(K_CATALOG, -1, path) != 0){ cat_state = 2; cat_t = now_ms(); }
 }
 
 static void next_download(void){
@@ -1076,7 +1096,9 @@ static void next_download(void){
     int i = queue[0];
     for(int k = 1; k < nqueue; k++) queue[k - 1] = queue[k];
     nqueue--;
-    char path[40] = "/pkg/";
+    char path[128] = "";
+    if(srv_base[0]) ui_copy(path, srv_base, sizeof path);
+    ui_cat(path, "/pkg/");
     ui_cat(path, cat[i].id);
     busy[i] = 2; busy_t[i] = now_ms(); shown_prog[i] = 0;
     if(job_start(K_PKG, i, path) != 0){

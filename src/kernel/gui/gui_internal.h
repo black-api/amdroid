@@ -15,7 +15,8 @@ int  osk_contains(int x, int y);
 void osk_draw(void);
 void osk_damage(void);
 int  osk_press(int x, int y);                 /* 1 when the press was on the keyboard */
-void osk_update(int x, int y);
+void osk_update(int x, int y, int touch);
+void osk_tick(u64 now);
 void osk_release(void);
 
 /* ---- phone.c: home screen and shell gestures (the touch build) ---- */
@@ -31,6 +32,8 @@ void ph_draw_status(void);
 void ph_draw_app_bar(int a);
 int  ph_press(int x, int y, u64 now, int top_app);
 int  ph_update(int x, int y, int down, u64 now, int top_app); /* 0 none, 1 home, 2 notifications, 3 back, 4 scroll, 100+app */
+int  ph_recents_active(void);
+void ph_draw_recents(void);
 void close_all_home(void);
 #endif
 
@@ -138,7 +141,7 @@ void pn_close(void);
 void pn_close_outside(u64 now);               /* a click outside closed it */
 int  pn_hit(rect_t bar, u32 sw, int x, int y);
 int  pn_press(rect_t bar, u32 sw, int x, int y, u64 now);   /* an app to open (UI_MAX_APPS = Terminal), or -1 */
-void pn_update(rect_t bar, u32 sw, int mx, int my, int held);
+int  pn_update(rect_t bar, u32 sw, int mx, int my, int held); /* app to launch on release, or -1 */
 void pn_scroll(int dz);
 int  pn_key(int c);
 void pn_damage(rect_t bar, u32 sw, u64 now);

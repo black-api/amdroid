@@ -253,6 +253,8 @@ static const char start_page[] =
     "<div class=\"wrap\"><ul>"
     "<li class=\"http\"><a href=\"http://example.com/\">example.com</a> <span class=\"tag\">- a small test page (HTTP)</span></li>"
     "<li class=\"secure\"><a href=\"https://example.com/\">example.com over HTTPS</a> <span class=\"tag\">- through the host proxy</span></li>"
+    "<li class=\"ref\"><a href=\"https://www.youtube.com/\">YouTube</a> <span class=\"tag\">- search &amp; watch videos (QuickJS + MSE)</span></li>"
+    "<li class=\"news\"><a href=\"https://lite.duckduckgo.com/lite/\">DuckDuckGo Lite</a> <span class=\"tag\">- fast web search</span></li>"
     "<li class=\"ref\"><a href=\"http://info.cern.ch/hypertext/WWW/TheProject.html\">The first website</a> <span class=\"tag\">- CERN, 1991</span></li>"
     "<li class=\"news\"><a href=\"https://text.npr.org/\">text.npr.org</a> <span class=\"tag\">- news in plain HTML</span></li>"
     "<li class=\"news\"><a href=\"https://lite.cnn.com/\">lite.cnn.com</a> <span class=\"tag\">- CNN, text only</span></li>"
@@ -427,6 +429,7 @@ static int page_fetches(void);
 static int loading(void){ return ld != LD_IDLE || page_fetches(); }
 static void media_close(void);
 static void go(const char *url, int remember, int scroll_to){
+    ui_keyboard_show(0);
     ld_cleanup();
     fetch_cancel_all();
     media_close();                       /* a new page: the old page's video stops */
@@ -1808,6 +1811,12 @@ static int b_key(int c){
         if(h && h->input_focus){
             if(c == 27){ husser_key(27); return 1; }
             husser_key((u32)(c & 0x7F));
+            return 1;
+        }
+        /* a video is playing: Space/k toggles playback, Left/Right seeks */
+        if(have_page && h && h->video_w > 0 &&
+           (c == ' ' || c == 'k' || c == KEY_LEFT || c == KEY_RIGHT)){
+            husser_key((u32)c);
             return 1;
         }
     }

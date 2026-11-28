@@ -261,7 +261,10 @@ static int sel_index(void){
 
 #define GRAPH_H   132
 #define TABLE_ROW 40
-static int narrow_layout(rect_t b){ return b.w < 560; }
+/* The 6-column layout needs ~680px (pid 70 + name >=140 + rss 120 + group rss 140 + cpu 100
+ * + group cpu 110). Below that the name column collapses and collides with RSS, so a phone-width
+ * window (~600px) uses the compact 4-column layout (PID | NAME | RSS | CPU). */
+static int narrow_layout(rect_t b){ return b.w < 700; }
 static rect_t graph_rect(rect_t b, int which){
     u32 w = (b.w - 16) / 2;
     return (rect_t){ b.x + (u32)which * (w + 16), b.y + 28, w, GRAPH_H };

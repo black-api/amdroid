@@ -8,8 +8,9 @@
 #include "amdroid/reel.h"
 #include "amdroid/timer.h"
 
-#define PREFS_MAGIC 0x41445004          /* "ADP" + layout version 4 */
-#define PREFS_MAGIC_V3 0x41445003       /* version 3: the same without tb_pins at the end */
+#define PREFS_MAGIC 0x41445005          /* "ADP" + layout version 5 (adds kbd_theme) */
+#define PREFS_MAGIC_V4 0x41445004       /* version 4: the same without kbd_theme at the end */
+#define PREFS_MAGIC_V3 0x41445003       /* version 3: without tb_pins and kbd_theme */
 #define PREFS_FILE  "AMDROID.CFG"
 #define SAVE_DELAY  150                 /* 1.5 s after the last change */
 
@@ -27,6 +28,7 @@ static void defaults(void){
         .volume = 80, .brightness = 100,
         .glass = 0, .glass_blur = 1, .glass_tint = 1,
         .tb_pins = -1,                  /* set from the app names below, once the apps are known */
+        .kbd_theme = 0,                 /* Night */
     };
     for(int i = 0; i < UI_NWIDGETS; i++) ui_prefs.wid_x[i] = ui_prefs.wid_y[i] = -1;
 }
@@ -48,6 +50,7 @@ static void sanitize(void){
     p->glass = p->glass ? 1 : 0;
     p->glass_blur = clampv(p->glass_blur, 0, 2);
     p->glass_tint = clampv(p->glass_tint, 0, 2);
+    p->kbd_theme = clampv(p->kbd_theme, 0, UI_KBD_THEMES - 1);
     p->wid_mask &= (1 << UI_NWIDGETS) - 1;
 }
 
@@ -64,9 +67,16 @@ void prefs_load(void){
     u32 size = 0;
     if(fat32_read_path(PREFS_FILE, &tmp, sizeof tmp, &size) == 0){
         if(size == sizeof tmp && tmp.magic == PREFS_MAGIC){ ui_prefs = tmp; sanitize(); }
-        else if(size == sizeof tmp - sizeof tmp.tb_pins && tmp.magic == PREFS_MAGIC_V3){
-            tmp.magic = PREFS_MAGIC;      /* an older file: keep everything, pins get the defaults */
+        else if(size == sizeof tmp - sizeof tmp.kbd_theme && tmp.magic == PREFS_MAGIC_V4){
+            tmp.magic = PREFS_MAGIC;      /* a v4 file: keep everything, the keyboard theme defaults */
+            tmp.kbd_theme = 0;
+            ui_prefs = tmp;
+            sanitize();
+        }
+        else if(size == sizeof tmp - sizeof tmp.kbd_theme - sizeof tmp.tb_pins && tmp.magic == PREFS_MAGIC_V3){
+            tmp.magic = PREFS_MAGIC;      /* an older file: keep everything, pins and theme get the defaults */
             tmp.tb_pins = -1;
+            tmp.kbd_theme = 0;
             ui_prefs = tmp;
             sanitize();
         }

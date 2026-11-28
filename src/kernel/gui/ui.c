@@ -385,6 +385,6 @@ int ui_portrait(void){
 /* ---- app registry access ---- */
 int ui_app_count(void){
     int n = 0;
-    while(n < UI_MAX_APPS && ui_apps[n]) n++;
+    while(n < UI_FIRST_WIN && ui_apps[n]) n++;   /* the slots at UI_FIRST_WIN are .adp windows */
     return n;
 }

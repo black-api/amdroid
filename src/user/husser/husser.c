@@ -8,6 +8,7 @@
 #include "amdroid/husser_proto.h"
 #include "amdroid/web.h"
 #include "amdroid/js.h"
+#include "amdroid/keyboard.h"
 void heap_init(void *base, u64 bytes);
 void web_layout_release(void);
 #include "string.h"
@@ -412,7 +413,26 @@ static void do_key(i32 code){
         }
         return;
     }
-    /* nothing to focus: keep focus_node in the engine for inputs clicked earlier */
+    if(!have_page) return;
+    const char *kn = NULL;
+    char ch[2] = { 0, 0 };
+    if(code == '\n' || code == '\r') kn = "Enter";
+    else if(code == '\b') kn = "Backspace";
+    else if(code == 27) kn = "Escape";
+    else if(code == '\t') kn = "Tab";
+    else if(code == KEY_UP) kn = "ArrowUp";
+    else if(code == KEY_DOWN) kn = "ArrowDown";
+    else if(code == KEY_LEFT) kn = "ArrowLeft";
+    else if(code == KEY_RIGHT) kn = "ArrowRight";
+    else if(code == KEY_HOME) kn = "Home";
+    else if(code == KEY_END) kn = "End";
+    else if(code == KEY_PGUP) kn = "PageUp";
+    else if(code == KEY_PGDN) kn = "PageDown";
+    else if(code >= 32 && code <= 126){ ch[0] = (char)code; kn = ch; }
+    if(kn && web_dispatch(NULL, "keydown", kn) && web_dirty()){
+        relayout_if_dirty();
+        frame_ready();
+    }
 }
 
 /* the kernel jumps in without a call, so rsp is 16-aligned at entry and every
