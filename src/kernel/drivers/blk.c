@@ -49,6 +49,7 @@ void blk_init(void){
     }
     ahci_init();
     nvme_init();
+    sdhci_init();                 /* an SD card in a laptop's card reader is a disk too */
 }
 
 /* ---- finding a FAT32 volume ---- */

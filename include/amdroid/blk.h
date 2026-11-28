@@ -30,4 +30,5 @@ int       blk_find_fat32(blkdev_t **dev, u64 *start, char label[12]);
 
 int ahci_init(void);
 int nvme_init(void);
+int sdhci_init(void);            /* SD cards through an SD Host Controller (PCI 08.05) */
 #endif

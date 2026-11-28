@@ -76,6 +76,7 @@ C_SRCS = \
  src/kernel/fs/vfs.c \
  src/kernel/sched/sched.c \
  src/kernel/shell.c \
+ src/kernel/netscreen.c \
  src/kernel/drivers/serial.c \
  src/kernel/drivers/vga.c \
  src/kernel/drivers/pic.c \
@@ -119,6 +120,7 @@ C_SRCS = \
  src/kernel/smp.c \
  src/kernel/drivers/ahci.c \
  src/kernel/drivers/nvme.c \
+ src/kernel/drivers/sdhci.c \
  src/kernel/drivers/xhci.c \
  src/kernel/net/nic.c \
  src/kernel/net/wireless.c \
