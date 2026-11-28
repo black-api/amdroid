@@ -23,6 +23,7 @@
 #include "amdroid/acpi.h"
 #include "amdroid/smp.h"
 #include "amdroid/wireless.h"
+#include "amdroid/iwlwifi.h"
 #include "amdroid/nic.h"
 #include "amdroid/net.h"
 #include "amdroid/vmm.h"
@@ -88,6 +89,7 @@ void kernel_main(u32 magic, u32 mbi){
     pci_init();                       /* before the disks: SATA and NVMe controllers are PCI devices */
     blk_init();
     wireless_scan_pci();
+    iwlwifi_probe();                  /* Intel Wi-Fi (6000-series) foundation; no-op if not present */
     if(fat32_init()==0) console_puts("[fat32] mounted\n");
     else console_puts("[fat32] no disk\n");
 
