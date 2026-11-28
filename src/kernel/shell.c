@@ -341,6 +341,13 @@ static void show_proc(int pid, const char *name, const char *state, void *arg){
     console_printf("  %3d  %-8s %s\n", pid, state, name);
 }
 
+/* Another computer's desktop on this screen, until Esc: the Second Screen. */
+extern int netscreen_run(const char *spec);
+static void cmd_screen(const char *arg){
+    /* no argument: the address DISPLAY.CFG remembers from the last time */
+    netscreen_run(arg);
+}
+
 static void cmd_help(void){
     console_puts("Commands:\n");
     console_puts("  help        - show this help\n");
@@ -359,6 +366,7 @@ static void cmd_help(void){
     console_puts("  diskls      - list FAT32 root\n");
     console_puts("  diskcat <f> - read FAT32 file\n");
     console_puts("  gui         - launch graphical UI\n");
+    console_puts("  screen [<ip>[:port]] - another computer's desktop, full screen (Esc to leave)\n");
     console_puts("  fuss <file> - run a Fuss program (.fas) from the disk\n");
     console_puts("  userdemo    - run a built-in ring 3 program\n");
     console_puts("  run <file>  - run a static ELF program from the disk\n");
@@ -549,6 +557,7 @@ int shell_run(void){
         else if(strcmp(cmd,"scribe")==0) cmd_scribe(arg);
         else if(strcmp(cmd,"dictate")==0) cmd_dictate(arg);
         else if(strcmp(cmd,"ask")==0) cmd_ask(arg);
+        else if(strcmp(cmd,"screen")==0) cmd_screen(arg);
         else if(strcmp(cmd,"echo")==0) console_printf("%s\n", arg);
         else if(strcmp(cmd,"pwd")==0) console_puts("/\n");
         else if(strcmp(cmd,"cpus")==0){
