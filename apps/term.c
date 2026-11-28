@@ -283,6 +283,7 @@ static void t_tick(void){
 
 const app_t app_term = {
     .name = "Terminal",
+    .home = UI_HOME_ROOT,          /* only when Developer Mode is on and the device is rooted + unlocked */
     .icon = UI_ICO_TERM,
     .open = t_open,
     .close = t_close,

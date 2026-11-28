@@ -10,8 +10,10 @@
 
 extern int browser_adblock, browser_sort_downloads;     /* apps/browser.c */
 
-enum { P_APPEARANCE, P_ISLAND, P_DOCK, P_WIDGETS, P_SOUND, P_BROWSER, P_NETWORK, P_N };
-static const char *PAGE_NAME[P_N] = { "Appearance", "Dynamic Island", "Dock", "Widgets", "Sound & screen", "Browser", "Network" };
+/* P_DEVELOPER must stay last: it is shown only when Developer Mode is on. */
+enum { P_APPEARANCE, P_ISLAND, P_DOCK, P_WIDGETS, P_SOUND, P_BROWSER, P_NETWORK, P_ABOUT, P_DEVELOPER, P_N };
+static const char *PAGE_NAME[P_N] = { "Appearance", "Dynamic Island", "Dock", "Widgets", "Sound & screen", "Browser", "Network", "About", "Developer" };
+static int npages(void){ return ui_prefs.dev_mode ? P_N : P_N - 1; }   /* hide Developer unless unlocked */
 
 static int page = P_APPEARANCE;
 static int scroll = 0, content_h = 0;
@@ -273,6 +275,40 @@ static void page_network(ctx_t *c){
     }
 }
 
+/* About: device info, and the build number you tap 7x to unlock Developer Mode (as on Android). */
+static int dev_taps = 0;
+static void page_about(ctx_t *c){
+    heading(c, "ABOUT");
+    note(c, "Am-Droid");
+    note(c, "A phone + desktop OS written from scratch.");
+    heading(c, "DEVICE");
+    note(c, "Model     Am-Droid Phone");
+    note(c, "Kernel    am-droid 64-bit");
+    note(c, "Engine    QuickJS browser, Reel media");
+    gap(c, 6);
+    if(button(c, ui_prefs.dev_mode ? "Build number   am-droid 1.0   (developer)" : "Build number   am-droid 1.0", c->pane.w - 4)){
+        if(ui_prefs.dev_mode){ /* already on */ }
+        else if(++dev_taps >= 7){ ui_prefs.dev_mode = 1; dev_taps = 0; changed(); }
+        else changed();
+    }
+    if(ui_prefs.dev_mode) note(c, "Developer Mode is on. See the Developer page.");
+    else if(dev_taps >= 4) note(c, "You are now close to being a developer!");
+    else if(dev_taps > 0){ char m[48] = "Tap Build number "; char n[8]; ui_num((u32)(7 - dev_taps), n); ui_cat(m, n); ui_cat(m, " more times."); note(c, m); }
+}
+
+/* Developer: the Android-style root / unlock toggles that reveal the Terminal. */
+static void page_developer(ctx_t *c){
+    heading(c, "DEVELOPER OPTIONS");
+    note(c, "Developer Mode is on. Tasks is on the home screen.");
+    gap(c, 6);
+    if(toggle(c, ui_prefs.dev_root ? "Rooted: on" : "Rooted: off", ui_prefs.dev_root)){ ui_prefs.dev_root = !ui_prefs.dev_root; changed(); }
+    if(toggle(c, ui_prefs.dev_unlock ? "OEM unlocked: on" : "OEM unlocked: off", ui_prefs.dev_unlock)){ ui_prefs.dev_unlock = !ui_prefs.dev_unlock; changed(); }
+    note(c, (ui_prefs.dev_root && ui_prefs.dev_unlock) ? "Terminal is now on the home screen."
+                                                       : "Turn on Rooted + OEM unlocked to show the Terminal.");
+    gap(c, 14);
+    if(button(c, "Turn off Developer Mode", 230)){ ui_prefs.dev_mode = ui_prefs.dev_root = ui_prefs.dev_unlock = 0; page = P_ABOUT; scroll = 0; changed(); }
+}
+
 static void page_body(ctx_t *c){
     next_id = 0;
     c->y = 0;
@@ -284,6 +320,8 @@ static void page_body(ctx_t *c){
         case P_SOUND: page_sound(c); break;
         case P_BROWSER: page_browser(c); break;
         case P_NETWORK: page_network(c); break;
+        case P_ABOUT: page_about(c); break;
+        case P_DEVELOPER: page_developer(c); break;
     }
 }
 
@@ -303,7 +341,7 @@ static void clamp_scroll(rect_t pane){
 static void s_draw(rect_t b, int focused){
     (void)focused;
     /* the page list */
-    for(int i = 0; i < P_N; i++){
+    for(int i = 0; i < npages(); i++){
         rect_t r = page_rect(b, i);
         if(i == page){
             ui_rrect(r.x, r.y, r.w, r.h, 12, C_CARD_HI);
@@ -330,7 +368,7 @@ static void s_draw(rect_t b, int focused){
 }
 
 static void s_click(rect_t b, int x, int y){
-    for(int i = 0; i < P_N; i++)
+    for(int i = 0; i < npages(); i++)
         if(ui_contains(page_rect(b, i), x, y)){ if(page != i){ page = i; scroll = 0; } return; }
     ctx_t c = { .pane = pane_of(b), .mode = M_CLICK, .cx = x, .cy = y };
     page_body(&c);
@@ -359,7 +397,7 @@ static void s_scroll_px(rect_t b, int x, int y, int dy){
 }
 
 static int s_key(int c){
-    if(c == KEY_DOWN){ if(page < P_N - 1){ page++; scroll = 0; } return 1; }
+    if(c == KEY_DOWN){ if(page < npages() - 1){ page++; scroll = 0; } return 1; }
     if(c == KEY_UP){ if(page > 0){ page--; scroll = 0; } return 1; }
     if(c == KEY_PGDN){ scroll += 240; return 1; }
     if(c == KEY_PGUP){ scroll -= 240; if(scroll < 0) scroll = 0; return 1; }

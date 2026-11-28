@@ -522,15 +522,22 @@ static void compose(box_t box, u64 now, const item_t *it, int n, rect_t bar, int
     /* a window that covers the whole box hides the wallpaper, the icons and the windows under it */
     int from = win_cover(box.x0, box.y0, box.x1, box.y1, now);
 #ifdef PHONE
-    if(from < 0){
-        wall_draw();
-        ph_draw_home(-1);
+    if(ph_recents_active()){
+        /* the app overview fills the whole screen with its glass sheet and cached previews, so the
+         * wallpaper, the home icons and every open app window underneath are hidden: don't redraw
+         * them each animation frame (redrawing live apps under the overview is what made it lag). */
+        ph_draw_recents();
+        ph_draw_status();
+    } else {
+        if(from < 0){
+            wall_draw();
+            ph_draw_home(-1);
+        }
+        win_draw_all(now, from < 0 ? 0 : from);
+        ph_draw_status();
+        if(win_top_app() >= 0) ph_draw_app_bar(win_top_app());
+        else ph_draw_dock();
     }
-    win_draw_all(now, from < 0 ? 0 : from);
-    ph_draw_status();
-    if(ph_recents_active()) ph_draw_recents();
-    else if(win_top_app() >= 0) ph_draw_app_bar(win_top_app());
-    else ph_draw_dock();
     pn_draw(bar, sw, now);
     cm_draw(mx, my, now);
     osk_draw();
