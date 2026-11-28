@@ -14,6 +14,7 @@ extern const app_t app_network;
 extern const app_t app_browser;
 extern const app_t app_mvp;
 extern const app_t app_store;
+extern const app_t app_term;
 extern app_t app_win[UI_NWIN];
 
 const app_t *const ui_apps[UI_MAX_APPS + 1] = {
@@ -28,7 +29,7 @@ const app_t *const ui_apps[UI_MAX_APPS + 1] = {
     &app_network,
     &app_browser,
     &app_mvp,
-    NULL,
+    &app_term,
     [UI_FIRST_WIN]     = &app_win[0],      /* windows for installed apps (appwin.c) */
     [UI_FIRST_WIN + 1] = &app_win[1],
     [UI_FIRST_WIN + 2] = &app_win[2],

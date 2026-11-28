@@ -520,6 +520,14 @@ int web_dispatch(const void *node, const char *type, const char *key){
     if(key) JS_SetPropertyStr(ctx, ev, "key", jstr(key));
     JS_SetPropertyStr(ctx, ev, "preventDefault", JS_NewCFunction(ctx, style_noop, "preventDefault", 0));
     /* preventDefault that actually marks: a tiny closure via a C function reading a flag */
+    if(!node){
+        for(int i = 0; i < nlisteners; i++){
+            if(listeners[i].n || !eq(listeners[i].type, type)) continue;
+            JSValue r = JS_Call(ctx, listeners[i].fn, g_global, 1, (JSValueConst *)&ev);
+            if(JS_IsBool(r) && !JS_ToBool(ctx, r)) g_prevented = 1;
+            JS_FreeValue(ctx, r); ran++;
+        }
+    }
     for(wnode_t *n = (wnode_t *)node; n; n = n->parent){
         if(n->text) continue;
         JSValue self = wrap(n);
@@ -1498,14 +1506,30 @@ void dom_run_scripts(void){
     if(JS_IsObject(hv)){ JSValue pr = JS_GetPropertyStr(ctx, hv, "prototype"); if(JS_IsObject(pr)) JS_SetPrototype(ctx, g_elem_proto_video, pr); JS_FreeValue(ctx, pr); }
     JS_FreeValue(ctx, hv);
 
+    int yt_reader = web_youtube_reader();
     for(int i = 0; i < web_nscripts && web_js; i++){
         script_errs[i][0] = 0;
         if(web_script_len[i] == 0) continue;
-        if(run_js(web_js + web_script_start[i], web_script_len[i], "<script>") != 0){
+        const char *sc = web_js + web_script_start[i];
+        u32 sl = web_script_len[i];
+        /* On YouTube, only run the inline data scripts that define ytInitialData / ytInitialPlayerResponse;
+         * skipping the ~40 desktop Polymer bootstrap scripts makes YouTube load much faster and cleaner. */
+        if(yt_reader){
+            int want = 0;
+            for(u32 p = 0; p + 13 <= sl; p++){
+                if(sc[p] == 'y' && sc[p + 1] == 't' && (memcmp(sc + p, "ytInitialData", 13) == 0 ||
+                   (p + 23 <= sl && memcmp(sc + p, "ytInitialPlayerResponse", 23) == 0))){ want = 1; break; }
+            }
+            if(!want) continue;
+        }
+        if(run_js(sc, sl, "<script>") != 0){
             u32 k = 0; for(; js_err[k] && k + 1 < sizeof script_errs[i]; k++) script_errs[i][k] = js_err[k]; script_errs[i][k] = 0;
         }
     }
-    if(web_youtube_reader() && run_js(youtube_reader_js, (u32)sizeof youtube_reader_js - 1, "<youtube>") != 0) capture_error("YouTube reader: ");
+    if(yt_reader){
+        js_err[0] = 0;
+        if(run_js(youtube_reader_js, (u32)sizeof youtube_reader_js - 1, "<youtube>") != 0) capture_error("YouTube reader: ");
+    }
 
     if(web_root) attach_attributes(web_root);
     fire_global("DOMContentLoaded");

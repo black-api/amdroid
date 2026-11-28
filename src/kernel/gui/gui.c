@@ -145,8 +145,15 @@ static void gui_power(int restart){
     for(;;) __asm__ volatile("hlt");
 }
 
+extern const app_t app_term;
+
 static void launch(int a, u64 now, int *next_vt){
-    if(a == UI_MAX_APPS){ *next_vt = 2; return; }     /* Terminal */
+    if(a == UI_MAX_APPS){                              /* Terminal: a window, not the VT */
+        int t = ui_app_index(&app_term);
+        if(t >= 0) win_open_app(t, now);
+        start_open = 0;
+        return;
+    }
     if(a == UI_MAX_APPS + 1){ *next_vt = 3; return; }  /* Sign out: back to the login screen */
     if(a == UI_MAX_APPS + 2 || a == UI_MAX_APPS + 3){ start_open = 0; gui_power(a == UI_MAX_APPS + 2); return; }
     const char *pid = tb_menu_pkg(a);                  /* an installed app from the Start menu? */
@@ -407,14 +414,7 @@ static void touch_frame(int mx, int my, int held, rect_t bar, int n, int sw, int
 /* A mouse press at (x, y). */
 static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next_vt){
     if(osk_press(x, y)) return;                       /* the keyboard covers everything else */
-#ifdef PHONE
-    if(ph_press(x, y, now, win_top_app())) return;    /* shell: back, status, empty home */
-#endif
-    if(cm_is_open()){
-        int action, ctx;
-        if(cm_click(x, y, &action, &ctx)) do_action(action, ctx, now, next_vt);
-        return;                                    /* a click outside only closes the menu */
-    }
+    /* An open panel owns its press before the phone shell does. */
     if(pn_which()){
         if(pn_hit(bar, (u32)sw, x, y)){
             int a = pn_press(bar, (u32)sw, x, y, now);
@@ -422,6 +422,15 @@ static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next
             return;
         }
         pn_close_outside(now);                       /* a click elsewhere closes it, and still does its job */
+    }
+#ifdef PHONE
+    if(ph_recents_active()) return;                 /* the overview decides on release, not on press */
+    if(ph_press(x, y, now, win_top_app())) return;    /* shell: back, status, empty home */
+#endif
+    if(cm_is_open()){
+        int action, ctx;
+        if(cm_click(x, y, &action, &ctx)) do_action(action, ctx, now, next_vt);
+        return;                                    /* a click outside only closes the menu */
     }
     if(isl_hit(x, y)){
         isl_press(x, y);                             /* a click or a drag: decided when the button comes up */
@@ -518,9 +527,10 @@ static void compose(box_t box, u64 now, const item_t *it, int n, rect_t bar, int
         ph_draw_home(-1);
     }
     win_draw_all(now, from < 0 ? 0 : from);
-    if(win_top_app() < 0) ph_draw_dock();
     ph_draw_status();
-    ph_draw_app_bar(win_top_app());
+    if(ph_recents_active()) ph_draw_recents();
+    else if(win_top_app() >= 0) ph_draw_app_bar(win_top_app());
+    else ph_draw_dock();
     pn_draw(bar, sw, now);
     cm_draw(mx, my, now);
     osk_draw();
@@ -670,22 +680,28 @@ int gui_run(void){
         touch_frame(mx, my, held, bar, n, (int)sw, (int)sh, now);
 #ifdef PHONE
         {
-            int act = osk_visible() ? 0 : ph_update(mx, my, held & 1, now, win_top_app());
-            if(act == 1){ for(int a = 0; a < UI_MAX_APPS; a++) if(ui_apps[a] && win_is_open(a)) win_minimize(a); }
+            int in_bar = win_top_app() >= 0 && my >= PHONE_STATUS_H && my < PHONE_STATUS_H + PHONE_BAR_H;
+            int act = (osk_visible() && !in_bar) ? 0 : ph_update(mx, my, held & 1, now, win_top_app());
+            if(act == 1){ osk_show(0); for(int a = 0; a < UI_MAX_APPS; a++) if(ui_apps[a] && win_is_open(a)) win_minimize(a); }
             else if(act == 2) pn_toggle(PN_NC, now);
-            else if(act == 3){ if(win_top_app() >= 0) win_close_app(win_top_app()); }
+            else if(act == 3){ osk_show(0); if(win_top_app() >= 0) win_minimize(win_top_app()); } /* back backgrounds the app; recents closes it */
+            else if(act == 5){ osk_show(!osk_visible()); }
             else if(act >= 100 && act < 100 + UI_MAX_APPS) launch(act - 100, now, &next_vt);
         }
         if(next_vt) break;
 #endif
-        osk_update(mx, my);
+        osk_update(mx, my, touch_mode);
+        osk_tick(now);
         if(!(held & 1)) osk_release();
         {
             int a = isl_drag(mx, my, held & 1);          /* a click on the island ends here */
             if(a >= 0) launch(a, now, &next_vt);
         }
         wid_update(mx, my, held);
-        pn_update(bar, sw, mx, my, held);
+        {
+            int pn_app = pn_update(bar, sw, mx, my, held);
+            if(pn_app >= 0) launch(pn_app, now, &next_vt);
+        }
         desk_update(mx, my, held & 1);
         for(int a = 0; a < apps; a++)
             if(ui_apps[a] && win_is_open(a) && ui_apps[a]->tick){ ui_app_enter(a); ui_apps[a]->tick(); ui_app_leave(); }

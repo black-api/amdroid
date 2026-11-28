@@ -155,7 +155,8 @@ int gui_login(void){
             }
             held = ev.btns;
         }
-        osk_update(mx, my);
+        osk_update(mx, my, 0);
+        osk_tick(timer_ticks());
         if(!(held & 1)) osk_release();
         rect_t card = card_rect(sw, sh, n, pw_mode);
         hover = -1;

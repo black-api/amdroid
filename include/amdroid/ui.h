@@ -83,7 +83,10 @@ typedef struct {
     int glass_tint;          /* 0 clear, 1 frosted, 2 dark */
     /* Taskbar: the built-in apps pinned to it (1 << app index); others show only while open */
     int tb_pins;
+    /* On-screen keyboard colour theme (0..UI_KBD_THEMES-1) */
+    int kbd_theme;
 } ui_prefs_t;
+#define UI_KBD_THEMES 4          /* Night, Light, Ocean, Rose (see osk.c) */
 int  ui_pinned(int a);                       /* app a has a fixed place on the taskbar */
 void ui_pin(int a, int on);
 void ui_keyboard_show(int on);               /* on-screen keyboard, for touch devices */
