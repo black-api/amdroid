@@ -112,6 +112,8 @@ C_SRCS = \
  src/kernel/drivers/pci.c \
  src/kernel/drivers/hda.c \
  src/kernel/drivers/e1000.c \
+ src/kernel/drivers/iwlwifi.c \
+ src/kernel/drivers/iwl_fw.c \
  src/kernel/drivers/virtio_net.c \
  src/kernel/drivers/rtl8169.c \
  src/kernel/drivers/rtl8139.c \
@@ -124,8 +126,13 @@ C_SRCS = \
  src/kernel/drivers/xhci.c \
  src/kernel/net/nic.c \
  src/kernel/net/wireless.c \
+ src/kernel/net/ieee80211.c \
+ src/kernel/net/wpa_sm.c \
+ src/kernel/net/ccmp.c \
  src/kernel/net/net.c \
  src/kernel/crypto/sha256.c \
+ src/kernel/crypto/sha1.c \
+ src/kernel/crypto/aes.c \
  src/kernel/web/image.c \
  src/kernel/web/svg.c \
  src/kernel/web/webp.c \
