@@ -29,11 +29,19 @@ emulators (QEMU) and real hardware (BIOS and UEFI via GRUB).
   `ext2cat`).
 - **Terminal:** a framebuffer text console with scrollback (PgUp/PgDn), a line
   editor with history, cursor keys and tab completion, Shift and Ctrl keys.
+- **Phone layout:** portrait or sub-1000-pixel-wide displays use a compact
+  three-button navigation bar, paged large-target app launcher, full-screen app
+  windows, and a large close control. Touch input still requires a supported
+  pointer device; USB HID touchscreen reports are not implemented yet.
 - **Accounts:** `USERS.DB` (SHA-256 with salt) and `PERMS.DB` (owner and mode per
   file). Commands: `login`, `whoami`, `adduser`, `passwd`, `chmod`.
-- **Hardware:** RTC (`date`), PCI (`lspci`), Intel HD Audio output (`beep`),
-  e1000 and virtio-net with ARP, IPv4, ICMP (`ping`), UDP, and a TCP client
-  (`wget`), and an xHCI USB controller with HID boot keyboards.
+- **Hardware:** RTC (`date`), PCI (`lspci`), polling AHCI SATA and NVMe block
+  storage with legacy ATA PIO fallback, TPM 1.2/2.0 TIS FIFO with `GetRandom`
+  (`tpm` reports version and vendor), Intel HD Audio output (`beep`), e1000 and
+  virtio-net with ARP, IPv4, ICMP (`ping`), UDP, and a TCP client (`wget`), and
+  an xHCI USB controller with HID boot keyboards. NVMe currently exposes one
+  512-byte-LBA namespace through the FAT32 boot-volume path; TPM CRB/SPI
+  transports and PCR operations are not implemented.
 
 Still missing: a file system on USB disks (the USB disk is reachable at block
 level only), USB hubs deeper than one level and the rest of the USB device
@@ -70,6 +78,13 @@ qemu-system-x86_64 -cdrom out/amdroid.iso -hda disk.img -boot d -m 256M -serial 
 ```
 
 ## Run on real hardware
+
+The ISO uses GRUB's Multiboot2 loader and is intended for both legacy BIOS
+(`i386-pc`) and x86-64 UEFI (`x86_64-efi`). `grub-mkrescue` needs the GRUB
+BIOS and EFI platform modules installed to emit a hybrid bootable ISO. UEFI
+boot requires Secure Boot to be disabled unless you sign the GRUB chain and
+kernel yourself. A framebuffer is optional; the kernel falls back to text mode
+when firmware cannot provide a suitable one.
 
 1. Build the ISO: `make`
 2. Write to USB stick (replace /dev/sdX with your USB device):

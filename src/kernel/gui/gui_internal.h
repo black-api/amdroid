@@ -24,6 +24,7 @@ void       glass_params(u32 *tint, u32 *ta);  /* the tint colour and strength fo
 /* ---- windows.c ---- */
 #define WIN_ANIM_TICKS 20                 /* open animation: 200 ms */
 void   win_init(u32 sw, u32 sh);
+void   win_set_phone_mode(int enabled);
 int    win_is_open(int a);
 int    win_is_min(int a);
 rect_t win_rect_of(int a);
@@ -65,6 +66,8 @@ extern int win_drag_app, win_drag_dx, win_drag_dy;
 #define TB_MAX_ITEMS (UI_MAX_APPS + 4)
 typedef struct { int kind; int app; } item_t;
 int    tb_items(item_t *it);
+void   tb_set_phone_mode(int enabled);
+int    tb_phone_mode(void);
 rect_t tb_bar(int n, u32 sw, u32 sh);
 int    tb_hit(rect_t bar, int n, int x, int y);
 int    tb_clock_hit(rect_t bar, int x, int y);      /* the clock: opens the Notification Center */

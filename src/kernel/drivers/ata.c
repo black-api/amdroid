@@ -72,6 +72,10 @@ static int ata_drq(u16 b){
 }
 
 static int ata_read_at(u16 b, u32 lba, u8 count, void *buf, u8 drv){
+    /* In ATA's 28-bit command set a sector count of zero means 256, not zero.
+       Reject it here: callers pass an 8-bit count and only provide that many
+       sectors of storage. Also reject requests that would wrap the LBA field. */
+    if(!buf || !count || lba > 0x0FFFFFFFu || (u32)count - 1 > 0x0FFFFFFFu - lba) return -1;
     u16 *dst = buf;
     if(ata_floating(b, drv)) return -1;
     for(int try=0;try<3;try++){
@@ -91,6 +95,7 @@ static int ata_read_at(u16 b, u32 lba, u8 count, void *buf, u8 drv){
 }
 
 static int ata_write_at(u16 b, u32 lba, u8 count, const void *buf, u8 drv){
+    if(!buf || !count || lba > 0x0FFFFFFFu || (u32)count - 1 > 0x0FFFFFFFu - lba) return -1;
     const u16 *src = buf;
     if(ata_floating(b, drv)) return -1;
     for(int try=0;try<3;try++){
@@ -127,6 +132,7 @@ int ata_flush(void){
 /* the second channel, for a second disk */
 /* slave: 0 = master drive, 1 = slave drive on the same channel */
 int ata_dev_present(int chan, int slave){
+    if(chan < 0 || chan > 1 || (slave != 0 && slave != 1)) return 0;
     u16 b = base_of[chan];
     outb(b + 6, slave ? 0xF0 : 0xE0);
     ata_wait(b);
@@ -134,5 +140,6 @@ int ata_dev_present(int chan, int slave){
     return !(s == 0x00 || s == 0xFF);
 }
 int ata_dev_read(int chan, int slave, u32 lba, u8 count, void *buf){
+    if(chan < 0 || chan > 1 || (slave != 0 && slave != 1)) return -1;
     return ata_read_at(base_of[chan], lba, count, buf, slave ? 0xF0 : 0xE0);
 }

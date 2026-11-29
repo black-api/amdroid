@@ -13,11 +13,19 @@
 #define BAR_PAD     14
 #define BAR_STATS_W 118                /* live CPU / RAM block inside the pill */
 #define BAR_CLOCK_W 108                /* the clock lives inside the pill too */
+static int phone_layout;
+void tb_set_phone_mode(int enabled){ phone_layout=!!enabled; }
+int tb_phone_mode(void){ return phone_layout; }
 
 /* Every app always has its own slot on the taskbar, pinned or not, so
  * opening and closing an app never shifts the bar. */
 
 int tb_items(item_t *it){
+    if(phone_layout){
+        it[0]=(item_t){IT_START,0}; it[1]=(item_t){IT_SEARCH,0};
+        it[2]=(item_t){IT_TERM,0};
+        return 3;
+    }
     int n = 0;
     it[n++] = (item_t){ IT_START, 0 };
     it[n++] = (item_t){ IT_SEARCH, 0 };
@@ -28,10 +36,19 @@ int tb_items(item_t *it){
 }
 
 rect_t tb_bar(int n, u32 sw, u32 sh){
+    if(phone_layout){
+        u32 w=sw>16?sw-16:sw, h=56;
+        return (rect_t){ (sw-w)/2, sh>h+8?sh-h-8:0, w, h };
+    }
     u32 w = (u32)n * BAR_ITEM + 2 * BAR_PAD + BAR_STATS_W + BAR_CLOCK_W;
+    if(w>sw)w=sw;
     return (rect_t){ (sw - w) / 2, sh - BAR_MARGIN - BAR_H, w, BAR_H };
 }
 static rect_t tb_item(rect_t bar, int i){
+    if(phone_layout){
+        u32 slot=bar.w/3, x=bar.x+(u32)i*slot;
+        return (rect_t){x+2,bar.y+4,slot>4?slot-4:slot,bar.h-8};
+    }
     return (rect_t){ bar.x + BAR_PAD + (u32)i * BAR_ITEM, bar.y + 6, BAR_ITEM - 8, BAR_H - 12 };
 }
 int tb_hit(rect_t bar, int n, int x, int y){
@@ -82,6 +99,14 @@ u32 tb_ram_pct(void){ return st_ram_pct; }
  * part of it. */
 #define TIP_H 44
 void tb_damage(int n, rect_t bar, int hover, int hover_amt, int top, int start_open, u64 now){
+    if(phone_layout){
+        static int old_hover=-2,old_start=-1,old_top=-2;
+        if(old_hover!=hover || old_start!=start_open || old_top!=top){
+            gui_damage((int)bar.x,(int)bar.y,(int)bar.w,(int)bar.h);
+            old_hover=hover;old_start=start_open;old_top=top;
+        }
+        return;
+    }
     static int sh_hover = -1, sh_amt, sh_top = -1, sh_start, sh_open, sh_pn;
     static u32 sh_cpu, sh_ram;
     static char sh_clock[8];
@@ -127,6 +152,7 @@ void tb_draw(const item_t *it, int n, rect_t bar, int hover, int hover_amt, int 
                      focused ? ui_accent() : C_MUTED);
         }
     }
+    if(phone_layout)return; /* compact navigation bar: keep the remaining area for touch targets */
     /* live CPU / RAM, then the clock, both inside the pill so they never
      * float over a window */
     {
@@ -172,6 +198,8 @@ void tb_draw(const item_t *it, int n, rect_t bar, int hover, int hover_amt, int 
 static char query[QUERY_MAX + 1];
 static int qlen = 0;
 static int msel = 0;                   /* the entry Enter opens: an index into the matches */
+static int phone_page = 0;
+#define PHONE_PAGE_ITEMS 12
 
 /* installed .adp apps, refreshed when the menu opens, so they are searchable too */
 static pkg_meta_t g_pkgs[MENU_PKG_MAX];
@@ -217,28 +245,56 @@ static int found(int *ids){
 }
 
 void tb_menu_reset(void){
-    qlen = 0; query[0] = 0; msel = 0;
+    qlen = 0; query[0] = 0; msel = 0; phone_page=0;
     g_npkg = pkg_list(g_pkgs, MENU_PKG_MAX);       /* so installed apps are searchable */
 }
 
 rect_t tb_menu(rect_t bar, u32 sw){
+    if(phone_layout){
+        u32 w=sw>16?sw-16:sw;
+        u32 h=MENU_TOP+4*96+48;
+        u32 maxh=bar.y>12?bar.y-12:bar.y;
+        if(h>maxh)h=maxh;
+        u32 y=bar.y>h+4?bar.y-h-4:0;
+        return (rect_t){(sw-w)/2,y,w,h};
+    }
     u32 h = MENU_TOP + (u32)(ui_app_count() + g_npkg + 2) * MENU_ROW + MENU_SEP + 12;
     return (rect_t){ (sw - MENU_W) / 2, bar.y - 16 - h, MENU_W, h };
 }
 /* Row i of the matches. With no search the list is whole, and a gap sets Terminal and
  * Sign out apart. */
 static rect_t menu_row(rect_t m, int i){
+    if(phone_layout){
+        u32 cell=(m.w-20)/3, col=(u32)i%3, row=(u32)i/3;
+        u32 avail=m.h>MENU_TOP+48?m.h-MENU_TOP-48:192;
+        u32 rowh=avail/4; if(rowh<48)rowh=48;
+        return (rect_t){m.x+10+col*cell,m.y+MENU_TOP+row*rowh,cell-4,rowh-4};
+    }
     u32 extra = !qlen && i >= ui_app_count() + g_npkg ? MENU_SEP : 0;
     return (rect_t){ m.x + 10, m.y + MENU_TOP + (u32)i * MENU_ROW + extra, m.w - 20, MENU_ROW - 4 };
 }
 static int row_at(rect_t m, int x, int y){
+    if(!ui_contains(m,x,y))return -1;
     int ids[MENU_ENTRIES], n = found(ids);
+    if(phone_layout){
+        int pages=(n+PHONE_PAGE_ITEMS-1)/PHONE_PAGE_ITEMS;
+        if(phone_page>=pages)phone_page=pages?pages-1:0;
+        int first=phone_page*PHONE_PAGE_ITEMS, end=first+PHONE_PAGE_ITEMS;
+        if(end>n)end=n;
+        for(int i=first;i<end;i++)if(ui_contains(menu_row(m,i-first),x,y))return i;
+        return -1;
+    }
     for(int i = 0; i < n; i++) if(ui_contains(menu_row(m, i), x, y)) return i;
     return -1;
 }
 int tb_menu_hit(rect_t m, int x, int y){
-    int ids[MENU_ENTRIES];
-    found(ids);
+    int ids[MENU_ENTRIES], n=found(ids);
+    if(phone_layout && y>=(int)(m.y+m.h-44) && ui_contains(m,x,y)){
+        int pages=(n+PHONE_PAGE_ITEMS-1)/PHONE_PAGE_ITEMS;
+        if(x<(int)(m.x+104) && phone_page>0)phone_page--;
+        else if(x>(int)(m.x+m.w-104) && phone_page+1<pages)phone_page++;
+        return -1;
+    }
     int i = row_at(m, x, y);
     return i < 0 ? -1 : ids[i];
 }
@@ -247,12 +303,12 @@ int tb_menu_key(int c){
     int ids[MENU_ENTRIES], n = found(ids);
     if(c == 27) return TB_KEY_CLOSE;
     if(c == '\n') return n ? ids[msel < n ? msel : 0] : TB_KEY_USED;
-    if(c == KEY_UP){ if(msel > 0) msel--; return TB_KEY_USED; }
-    if(c == KEY_DOWN){ if(msel < n - 1) msel++; return TB_KEY_USED; }
-    if(c == '\b'){ if(qlen) query[--qlen] = 0; msel = 0; return TB_KEY_USED; }
+    if(c == KEY_UP){ if(msel > 0) msel--; if(phone_layout)phone_page=msel/PHONE_PAGE_ITEMS; return TB_KEY_USED; }
+    if(c == KEY_DOWN){ if(msel < n - 1) msel++; if(phone_layout)phone_page=msel/PHONE_PAGE_ITEMS; return TB_KEY_USED; }
+    if(c == '\b'){ if(qlen) query[--qlen] = 0; msel = 0; phone_page=0; return TB_KEY_USED; }
     if(c >= 32 && c <= 126){
         if(qlen < QUERY_MAX){ query[qlen++] = (char)c; query[qlen] = 0; }
-        msel = 0;
+        msel = 0; phone_page=0;
         return TB_KEY_USED;
     }
     return TB_KEY_UNUSED;
@@ -264,12 +320,12 @@ int tb_menu_slide(u64 now, u64 opened_at){
 }
 
 void tb_menu_damage(rect_t bar, u32 sw, int open, int dy, int mx, int my){
-    static int sh_open, sh_dy, sh_hot = -1, sh_sel, sh_qlen;
+    static int sh_open, sh_dy, sh_hot = -1, sh_sel, sh_qlen, sh_page=-1;
     rect_t m = tb_menu(bar, sw);
     int hot = open ? row_at(m, mx, my) : -1;
-    if(open == sh_open && dy == sh_dy && hot == sh_hot && msel == sh_sel && qlen == sh_qlen) return;
+    if(open == sh_open && dy == sh_dy && hot == sh_hot && msel == sh_sel && qlen == sh_qlen && (!phone_layout || sh_page==phone_page)) return;
     gui_damage((int)m.x, (int)m.y, (int)m.w + 6, (int)m.h + 10 + 24);    /* with its shadow and its slide */
-    sh_open = open; sh_dy = dy; sh_hot = hot; sh_sel = msel; sh_qlen = qlen;
+    sh_open = open; sh_dy = dy; sh_hot = hot; sh_sel = msel; sh_qlen = qlen; sh_page=phone_page;
 }
 
 void tb_menu_draw(rect_t bar, u32 sw, int dy, int mx, int my){
@@ -290,18 +346,36 @@ void tb_menu_draw(rect_t bar, u32 sw, int dy, int mx, int my){
 
     int ids[MENU_ENTRIES], n = found(ids);
     if(!n) ui_text(m.x + 24, m.y + MENU_TOP + 8, "Nothing matches", C_DIM, UI_SCALE);
-    if(!qlen){
+    if(!qlen && !phone_layout){
         /* the line between the apps and Terminal / Sign out */
         u32 sep_y = m.y + MENU_TOP + (u32)(ui_app_count() + g_npkg) * MENU_ROW + MENU_SEP / 2 - 2;
         ui_fill((rect_t){ m.x + 20, sep_y, m.w - 40, 1 }, C_SEP);
     }
-    for(int i = 0; i < n; i++){
-        rect_t r = menu_row(m, i);
+    int first=phone_layout?phone_page*PHONE_PAGE_ITEMS:0;
+    int last=phone_layout?first+PHONE_PAGE_ITEMS:n;
+    if(last>n)last=n;
+    for(int i = first; i < last; i++){
+        rect_t r = menu_row(m, phone_layout?i-first:i);
         int id = ids[i];
         /* the pointer's row, and with a search the one Enter opens */
         if(i == hot || (qlen && i == msel)){
             ui_rrect(r.x, r.y, r.w, r.h, 10, i == hot ? C_HOVER : C_CARD);
             ui_rrect(r.x, r.y + 8, 3, r.h - 16, 1, ui_accent());
+        }
+        if(phone_layout){
+            const char *name=entry_name(id);
+            char label[20]; u32 k=0, maxchars=(r.w>8?(r.w-8)/8:4);
+            if(maxchars>15)maxchars=15;
+            while(name[k] && k<maxchars){label[k]=name[k];k++;}
+            if(name[k] && maxchars>=4){k=maxchars-3;label[k++]='.';label[k++]='.';label[k++]='.';}
+            label[k]=0;
+            if(id!=UI_MAX_APPS+1 && r.h>=64)ui_icon(menu_icon(id),r.x+(r.w-36)/2,r.y+4,C_TEXT);
+            int textw=(int)ui_text_w(label,1);
+            int tx=(int)r.x+((int)r.w-textw)/2;
+            if(tx<(int)r.x+2)tx=(int)r.x+2;
+            u32 ly=r.h>=64?r.y+r.h-18:r.y+(r.h-UI_CH)/2;
+            ui_text((u32)tx,ly,label,id==UI_MAX_APPS+1?C_WARN:C_TEXT,1);
+            continue;
         }
         u32 ty = r.y + (r.h - UI_CH) / 2;
         if(id == UI_MAX_APPS + 1){
@@ -309,6 +383,20 @@ void tb_menu_draw(rect_t bar, u32 sw, int dy, int mx, int my){
         } else {
             ui_icon(menu_icon(id), r.x + 12, r.y + (r.h - 32) / 2, C_TEXT);
             ui_text(r.x + 56, ty, entry_name(id), C_TEXT, UI_SCALE);
+        }
+    }
+    if(phone_layout){
+        int pages=(n+PHONE_PAGE_ITEMS-1)/PHONE_PAGE_ITEMS;
+        if(pages>1){
+            u32 fy=m.y+m.h-40;
+            rect_t prev={m.x+12,fy,82,32}, next={m.x+m.w-94,fy,82,32};
+            ui_rrect(prev.x,prev.y,prev.w,prev.h,8,phone_page?C_CARD:C_BAR_EDGE);
+            ui_rrect(next.x,next.y,next.w,next.h,8,phone_page+1<pages?C_CARD:C_BAR_EDGE);
+            ui_text(prev.x+18,prev.y+9,"Prev",C_TEXT,1);
+            ui_text(next.x+18,next.y+9,"Next",C_TEXT,1);
+            char pg[20]="Page ";ui_num((u32)phone_page+1,pg+5);ui_cat(pg," / ");
+            char total[12];ui_num((u32)pages,total);ui_cat(pg,total);
+            u32 tw=ui_text_w(pg,1);ui_text(m.x+(m.w-tw)/2,prev.y+9,pg,C_MUTED,1);
         }
     }
 }

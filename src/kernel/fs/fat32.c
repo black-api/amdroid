@@ -1,5 +1,7 @@
 #include "amdroid/fat32.h"
 #include "amdroid/ata.h"
+#include "amdroid/ahci.h"
+#include "amdroid/nvme.h"
 #include "amdroid/console.h"
 #include "amdroid/heap.h"
 #include "amdroid/types.h"
@@ -8,12 +10,16 @@
 
 /* The volume the driver works on: the boot ATA disk, or a USB disk after
    fat32_mount_usb(). Every disk access goes through these two helpers. */
-static int on_usb;
+static int on_usb, use_ahci, use_nvme;
 static int vol_read(u32 lba, u32 n, void *buf){
-    return on_usb ? usb_disk_read(lba, n, buf) : ata_read_sectors(lba, (u8)n, buf);
+    if(on_usb) return usb_disk_read(lba,n,buf);
+    while(n){ u8 batch=(u8)(n>128?128:n); int r=use_ahci?ahci_read_sectors(lba,batch,buf):use_nvme?nvme_read_sectors(lba,batch,buf):ata_read_sectors(lba,batch,buf); if(r) return r; lba+=batch; n-=batch; buf=(u8 *)buf+(u32)batch*512; }
+    return 0;
 }
 static int vol_write(u32 lba, u32 n, const void *buf){
-    return on_usb ? usb_disk_write(lba, n, buf) : ata_write_sectors(lba, (u8)n, buf);
+    if(on_usb) return usb_disk_write(lba,n,buf);
+    while(n){ u8 batch=(u8)(n>128?128:n); int r=use_ahci?ahci_write_sectors(lba,batch,buf):use_nvme?nvme_write_sectors(lba,batch,buf):ata_write_sectors(lba,batch,buf); if(r) return r; lba+=batch; n-=batch; buf=(const u8 *)buf+(u32)batch*512; }
+    return 0;
 }
 
 static u8 sector_buf[512];
@@ -44,10 +50,21 @@ static int mount_volume(void){
     u32 total = total16 ? total16 : total32;
     fat_size = *(u32*)(sector_buf+36);
     root_cluster = *(u32*)(sector_buf+44);
-    if(bytes_per_sector != 512){ console_printf("[fat32] bad bps %u\n", bytes_per_sector); return -1; }
+    if(bytes_per_sector != 512 || sector_buf[510]!=0x55 || sector_buf[511]!=0xAA ||
+       !sectors_per_cluster || sectors_per_cluster>128 ||
+       (sectors_per_cluster&(sectors_per_cluster-1)) || !reserved_sectors ||
+       !num_fats || num_fats>2 || !fat_size){
+        console_puts("[fat32] invalid boot sector\n"); return -1;
+    }
+    u64 data=(u64)reserved_sectors+(u64)num_fats*fat_size;
+    if(!total || data>=total){ console_puts("[fat32] invalid volume geometry\n"); return -1; }
     fat_start = reserved_sectors;
-    data_start = reserved_sectors + num_fats * fat_size;
+    data_start = (u32)data;
     total_clusters = (total - data_start) / sectors_per_cluster;
+    if(root_cluster<2 || (u64)root_cluster>=(u64)total_clusters+2 ||
+       (u64)fat_size*128 < (u64)total_clusters+2){
+        console_puts("[fat32] invalid FAT/root geometry\n"); return -1;
+    }
     fsinfo_sector = *(u16*)(sector_buf+48);
     console_printf("[fat32] mounted, root cluster %u\n", root_cluster);
     mounted = 1;
@@ -55,8 +72,18 @@ static int mount_volume(void){
 }
 
 int fat32_init(void){
-    on_usb = 0;
-    if(ata_init()!=0) return -1;
+    on_usb = 0; use_ahci = 0; use_nvme = 0;
+    if(ahci_disk_present()){
+        use_ahci=1;
+        if(mount_volume()==0)return 0;
+        use_ahci=0;
+    }
+    if(nvme_disk_present()){
+        use_nvme=1;
+        if(mount_volume()==0)return 0;
+        use_nvme=0;
+    }
+    if(ata_init()!=0)return -1;
     return mount_volume();
 }
 
@@ -372,7 +399,7 @@ static int write_entry(const void *data, u32 size, const u8 n83[11]){
     kfree(cbuf);
 
     /* the data is on the medium before the directory entry says it is there */
-    if(!on_usb) ata_flush();
+    if(!on_usb) { if(use_ahci) ahci_flush(); else if(use_nvme) nvme_flush(); else ata_flush(); }
 
     struct dirloc loc = dir_has_found ? dir_found : dir_free;
     u8 e[32];
@@ -389,7 +416,7 @@ static int write_entry(const void *data, u32 size, const u8 n83[11]){
     }
     if(old_first) fat_free_chain(old_first);
     fsinfo_invalidate();
-    if(!on_usb) ata_flush();
+    if(!on_usb) { if(use_ahci) ahci_flush(); else if(use_nvme) nvme_flush(); else ata_flush(); }
     return 0;
 }
 
@@ -622,7 +649,7 @@ int fat32_mkdir(const char *path){
     *(u16*)(e + 26) = (u16)(nc & 0xFFFF);
     if(dir_entry_write(&dir_free, e) != 0){ fat_free_chain(nc); return -1; }
     fsinfo_invalidate();
-    if(!on_usb) ata_flush();
+    if(!on_usb) { if(use_ahci) ahci_flush(); else if(use_nvme) nvme_flush(); else ata_flush(); }
     return 0;
 }
 

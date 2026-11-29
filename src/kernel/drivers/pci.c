@@ -67,9 +67,12 @@ pci_dev_t *pci_find_class(u8 cls, u8 subcls){
 }
 
 void pci_enable(pci_dev_t *d){
-    u32 cmd = pci_cfg_read32(d->bus, d->dev, d->fn, 0x04);
-    cmd |= 0x7;      /* I/O space, memory space, bus master */
-    pci_cfg_write32(d->bus, d->dev, d->fn, 0x04, cmd);
+    /* The low half is the command register; the high half is status, whose
+       write-one-to-clear bits must not be echoed back from the config read. */
+    u32 value = pci_cfg_read32(d->bus, d->dev, d->fn, 0x04);
+    u16 command = (u16)value;
+    command |= 0x0007; /* I/O space, memory space, bus mastering */
+    pci_cfg_write32(d->bus, d->dev, d->fn, 0x04, (u32)command);
 }
 
 u64 pci_bar_base(pci_dev_t *d, int bar){

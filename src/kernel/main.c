@@ -19,6 +19,9 @@
 #include "amdroid/auth.h"
 #include "amdroid/ext2.h"
 #include "amdroid/pci.h"
+#include "amdroid/ahci.h"
+#include "amdroid/nvme.h"
+#include "amdroid/tpm.h"
 #include "amdroid/nic.h"
 #include "amdroid/net.h"
 #include "amdroid/vmm.h"
@@ -74,6 +77,13 @@ void kernel_main(u32 magic, u32 mbi){
     /* enable interrupts */
     __asm__ volatile("sti");
 
+    /* PCI must be enumerated before probing AHCI (and before the filesystem
+       selects its boot-disk transport). */
+    pci_init();
+    ahci_init();
+    nvme_init();
+    tpm_init();
+
     /* vfs */
     vfs_init();
     console_puts("[vfs] ready\n");
@@ -115,7 +125,6 @@ void kernel_main(u32 magic, u32 mbi){
     console_puts("\nType 'help' for commands.\n");
 
     if(ext2_mount() == 0) console_puts("[ext2] mounted on the secondary disk\n");
-    pci_init();
     extern int xhci_init(void);
     xhci_init();
     if(nic_init() == 0){
