@@ -24,6 +24,7 @@ int userdemo_run(void);
 #include "amdroid/hda.h"
 #include "amdroid/net.h"
 #include "amdroid/nic.h"
+#include "amdroid/tpm.h"
 #include "amdroid/fat32.h"
 #include "amdroid/heap.h"
 #include "amdroid/sched.h"
@@ -45,7 +46,7 @@ static int hist_idx = 0;       /* while browsing: index into hist, hist_n = the 
 
 static const char *cmd_names[] = {
     "help", "ls", "cat", "echo", "pwd", "free", "uptime", "clear", "uname", "reboot",
-    "diskls", "diskcat", "fuss", "gui", "userdemo", "run", "ps", "kill", "date", "hussertest", 0
+    "diskls", "diskcat", "fuss", "gui", "userdemo", "run", "ps", "kill", "date", "hussertest", "tpm", 0
 };
 
 /* Redraws the input line after the cursor's old place. Backspace moves the
@@ -360,6 +361,7 @@ static void cmd_help(void){
     console_puts("  ps          - list processes\n");
     console_puts("  kill [-N] <pid> - send a signal (default: terminate)\n");
     console_puts("  date        - show the real-time clock\n");
+    console_puts("  tpm         - report TPM 2.0 TIS presence and vendor ID\n");
     console_puts("  whoami      - show the current user\n");
     console_puts("  record <s> <FILE.WAV> - record from the sound card input (root)\n");
     console_puts("  dictate [s]          - speak into the microphone, get the text\n");
@@ -548,6 +550,10 @@ int shell_run(void){
         else if(strcmp(cmd,"free")==0) console_printf("total pages: %llu free: %llu\n",
             (unsigned long long)pmm_total_pages(), (unsigned long long)pmm_free_pages());
         else if(strcmp(cmd,"uptime")==0) console_printf("ticks: %llu\n", (unsigned long long)timer_ticks());
+        else if(strcmp(cmd,"tpm")==0){
+            if(tpm_present()) console_printf("TPM %u.%u TIS present, vendor 0x%x\n",tpm_version()/10,tpm_version()%10,tpm_vendor_id());
+            else console_puts("no usable TPM 2.0 TIS device detected\n");
+        }
         else if(strcmp(cmd,"clear")==0) vga_clear();
         else if(strcmp(cmd,"uname")==0) console_puts("am-droid 1.0 x86_64\n");
         else if(strcmp(cmd,"diskls")==0) cmd_diskls(arg);

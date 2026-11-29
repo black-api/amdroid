@@ -16,10 +16,15 @@
 #define PW_PANEL    150
 
 static rect_t card_rect(u32 sw, u32 sh, int n, int pw_mode){
-    /* the card fits what it shows: the password area only when the password box is open */
+    /* Keep the login card inside a portrait/phone framebuffer. */
+    u32 w=sw>16?sw-16:sw; if(w>CARD_W)w=CARD_W;
     u32 h = 96 + (u32)n * (ROW_H_L + ROW_GAP) + (pw_mode ? PW_PANEL : 50);
     if(n == 0) h = 200;
-    return (rect_t){ (sw - CARD_W) / 2, sh / 2 - h / 2 + 40, CARD_W, h };
+    u32 maxh=sh>16?sh-16:sh;
+    if(h>maxh)h=maxh;
+    u32 y=sh/2-h/2+40;
+    if(y+h>sh-8)y=sh>h+8?sh-h-8:0;
+    return (rect_t){ (sw-w)/2, y, w, h };
 }
 static rect_t account_row(rect_t card, int i){
     return (rect_t){ card.x + 24, card.y + 96 + (u32)i * (ROW_H_L + ROW_GAP), card.w - 48, ROW_H_L };

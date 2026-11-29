@@ -10,6 +10,8 @@ static u64 start[UI_MAX_APPS];          /* open animation start tick */
 static int zord[UI_MAX_APPS], zn = 0;  /* bottom .. top */
 static int cascade = 0;
 static int scr_w = 0, scr_h = 0;
+static int phone_mode = 0;
+void win_set_phone_mode(int enabled){ phone_mode=!!enabled; }
 
 int win_drag_app = -1, win_drag_dx = 0, win_drag_dy = 0;
 int win_snap_zone = 0;                  /* while dragging: 1 left half, 2 right half, 3 maximize */
@@ -39,6 +41,10 @@ int  win_is_max(int a){ return is_max[a]; }
 
 /* The screen above the taskbar: what maximized and snapped windows fill. */
 static rect_t work_area(void){
+    if(phone_mode){
+        u32 h=scr_h>88?(u32)scr_h-88:1;
+        return (rect_t){0,8,(u32)scr_w,h};
+    }
     /* Below the Dynamic Island (top 14 + height 44 + gap) and above the taskbar. */
     return (rect_t){ 0, 72, (u32)scr_w, (u32)(scr_h - 48 - 2 * 12 - 8 - 72) };
 }
@@ -63,13 +69,15 @@ rect_t win_body(int a){
 }
 rect_t win_close_button(int a){
     rect_t r = rects[a];
-    return (rect_t){ r.x + r.w - 44, r.y + 6, 36, 36 };
+    return phone_mode ? (rect_t){r.x+r.w-48,r.y,48,UI_TITLE_H} : (rect_t){ r.x + r.w - 44, r.y + 6, 36, 36 };
 }
 rect_t win_max_button(int a){
+    if(phone_mode)return (rect_t){0,0,0,0};
     rect_t r = rects[a];
     return (rect_t){ r.x + r.w - 84, r.y + 6, 36, 36 };
 }
 rect_t win_min_button(int a){
+    if(phone_mode)return (rect_t){0,0,0,0};
     rect_t r = rects[a];
     return (rect_t){ r.x + r.w - 124, r.y + 6, 36, 36 };
 }
@@ -121,6 +129,7 @@ int win_top_app(void){
 
 /* A window size and place that depends on the screen; cascades a little. */
 static void place(int a){
+    if(phone_mode){ rects[a]=work_area(); return; }
     u32 w = (u32)scr_w * 5 / 10;
     if(w < 720) w = 720;
     if(w > 980) w = 980;
@@ -157,7 +166,8 @@ void win_open_app(int a, u64 now){
     if(a < 0 || a >= ui_app_count()) return;
     ghost[a].on = 0;
     if(!is_open[a]){
-        if(has_mem[a]) rects[a] = remembered[a];   /* where it was last time */
+        if(phone_mode) place(a);
+        else if(has_mem[a]) rects[a] = remembered[a];   /* where it was last time */
         else place(a);
         is_max[a] = 0;
         is_open[a] = 1;
@@ -232,6 +242,7 @@ void win_move(int a, int x, int y){
  * the window the pointer is really on, not one covered there by another. */
 static int hot_button(int a, rect_t r){
     if(ptr_x < 0 || win_at(ptr_x, ptr_y) != a) return -1;
+    if(phone_mode){ rect_t b={r.x+r.w-48,r.y,48,UI_TITLE_H}; return ui_contains(b,ptr_x,ptr_y)?2:-1; }
     for(int k = 0; k < 3; k++){
         rect_t bt = { r.x + r.w - 124 + (u32)k * 40, r.y + 6, 36, 36 };
         if(ui_contains(bt, ptr_x, ptr_y)) return k;
@@ -258,9 +269,13 @@ static void chrome(int a, rect_t r, int focused, int with_body){
     ui_text(r.x + 56, r.y + (UI_TITLE_H - UI_CH) / 2, app->name,
             focused ? C_TEXT : C_MUTED, UI_SCALE);
     ui_fill((rect_t){ r.x + 1, r.y + UI_TITLE_H, r.w - 2, 1 }, C_SEP);
-    /* minimize, maximize/restore and close, with hover */
-    for(int k = 0; k < 3; k++){
-        rect_t bt = { r.x + r.w - 124 + (u32)k * 40, r.y + 6, 36, 36 };
+    /* Phone windows keep one large close target; desktop windows have the
+       traditional minimize, maximize and close controls. */
+    int nbuttons=phone_mode?1:3;
+    for(int j = 0; j < nbuttons; j++){
+        int k=phone_mode?2:j;
+        rect_t bt = phone_mode ? (rect_t){r.x+r.w-48,r.y,48,UI_TITLE_H} :
+                    (rect_t){ r.x + r.w - 124 + (u32)k * 40, r.y + 6, 36, 36 };
         int hot = k == hot_k;
         if(hot) ui_rrect(bt.x, bt.y, bt.w, bt.h, 8, k == 2 ? 0xC42B1C : C_HOVER);
         u32 gc = hot ? C_TEXT : C_MUTED;
@@ -288,10 +303,12 @@ static void chrome(int a, rect_t r, int focused, int with_body){
         }
     }
 
-    /* the resize corner */
-    ui_fill((rect_t){ r.x + r.w - 8, r.y + r.h - 8, 3, 3 }, C_MUTED);
-    ui_fill((rect_t){ r.x + r.w - 13, r.y + r.h - 8, 3, 3 }, C_MUTED);
-    ui_fill((rect_t){ r.x + r.w - 8, r.y + r.h - 13, 3, 3 }, C_MUTED);
+    /* the resize corner is desktop-only */
+    if(!phone_mode){
+        ui_fill((rect_t){ r.x + r.w - 8, r.y + r.h - 8, 3, 3 }, C_MUTED);
+        ui_fill((rect_t){ r.x + r.w - 13, r.y + r.h - 8, 3, 3 }, C_MUTED);
+        ui_fill((rect_t){ r.x + r.w - 8, r.y + r.h - 13, 3, 3 }, C_MUTED);
+    }
     if(with_body && app->draw){
         rect_t b = { r.x + UI_PAD, r.y + UI_TITLE_H + 12, r.w - 2 * UI_PAD, r.h - UI_TITLE_H - 12 - UI_PAD };
         /* the app can only paint inside its body: nothing runs off the window */

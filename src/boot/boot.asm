@@ -12,21 +12,25 @@ multiboot_header:
     .long multiboot_header_end - multiboot_header
     .long -(MB2_MAGIC + MB2_ARCH + (multiboot_header_end - multiboot_header))
 
-    # Information request tag: ask GRUB for the memory map (6) and the
-    # framebuffer info (8).
+    # The memory map is required by the physical memory manager.
     .align 8
     .short 1   # type: info request
-    .short 0   # flags
-    .long 16   # size
+    .short 0   # flags: required
+    .long 12   # size
     .long 6    # memory map
+
+    # Framebuffer information is optional: legacy BIOS/VBE and UEFI/GOP
+    # hardware without a suitable linear mode must still boot in text mode.
+    .align 8
+    .short 1   # type: info request
+    .short 1   # flags: optional
+    .long 12   # size
     .long 8    # framebuffer info
 
-    # Framebuffer request tag: ask GRUB for a 32bpp linear graphics mode.
-    # Without this GRUB stays in VGA text mode (80x25, bpp 16) and the GUI
-    # has no framebuffer to draw into.
+    # Request a 32bpp linear mode when firmware/GRUB can provide one.
     .align 8
     .short 5   # type: framebuffer
-    .short 0   # flags: required
+    .short 1   # flags: optional
     .long 20   # size
     .long 1280 # width
     .long 800  # height

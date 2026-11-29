@@ -354,7 +354,8 @@ static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next
     if(ui_contains(win_max_button(a), x, y)){ win_focus(a); win_toggle_max(a); return; }
     if(ui_contains(win_min_button(a), x, y)){ win_minimize(a); return; }
     win_focus(a);
-    if(ui_contains(win_grip(a), x, y)){          /* resize corner */
+    if(tb_phone_mode() && y < (int)(r.y + UI_TITLE_H)) return; /* no window dragging on the phone layout */
+    if(!tb_phone_mode() && ui_contains(win_grip(a), x, y)){           /* resize corner */
         rs_app = a;
         rs_gx = (int)(r.x + r.w) - x;
         rs_gy = (int)(r.y + r.h) - y;
@@ -385,11 +386,13 @@ static void compose(box_t box, u64 now, const item_t *it, int n, rect_t bar, int
     int from = win_cover(box.x0, box.y0, box.x1, box.y1, now);
     if(from < 0){
         wall_draw();
-        desk_draw();
-        wid_draw();
+        if(!tb_phone_mode()){
+            desk_draw();
+            wid_draw();
+        }
     }
     win_draw_all(now, from < 0 ? 0 : from);
-    dk_draw();
+    if(!tb_phone_mode())dk_draw();
     isl_draw(now);
     tb_draw(it, n, bar, hover, hov_amt, win_top_app(), start_open);
     if(start_open) tb_menu_draw(bar, sw, tb_menu_slide(now, start_opened_at), mx, my);
@@ -438,6 +441,11 @@ int gui_run(void){
 
     u32 sw = fb_width(), sh = fb_height();
     scr_w = (int)sw; scr_h = (int)sh;
+    int phone_layout = (sw < 1000 || sh > sw);
+    tb_set_phone_mode(phone_layout);
+    win_set_phone_mode(phone_layout);
+    if(phone_layout){ start_open=1; start_opened_at=timer_ticks(); tb_menu_reset(); }
+    else start_open=0;
     prefs_load();
     wall_init(sw, sh);
     win_init(sw, sh);
@@ -495,6 +503,7 @@ int gui_run(void){
                 }
             }
         }
+        if(phone_layout && win_top_app()<0 && !start_open) set_start(1,now);
         g_mx = mx; g_my = my; g_held = held;
         {
             int a = isl_drag(mx, my, held & 1);          /* a click on the island ends here */

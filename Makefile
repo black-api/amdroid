@@ -49,6 +49,9 @@ C_SRCS = \
  src/kernel/drivers/timer.c \
  src/kernel/drivers/keyboard.c \
  src/kernel/drivers/ata.c \
+ src/kernel/drivers/ahci.c \
+ src/kernel/drivers/nvme.c \
+ src/kernel/drivers/tpm.c \
  src/kernel/drivers/fb.c \
  src/kernel/drivers/mouse.c \
  $(GUI_SRCS) \
