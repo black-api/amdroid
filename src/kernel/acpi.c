@@ -57,6 +57,17 @@ static const u8 *find_rsdp(void){
 }
 
 /* \_S5: "_S5_" then PackageOp (0x12), PkgLength, NumElements, then the two sleep types */
+/* A battery is an ACPI device with _HID "PNP0C0A" (a Control Method Battery). In AML a _HID is
+ * the 32-bit EISA id, written as DWordPrefix 0x0C + 41 D0 0C 0A. Without an AML interpreter this
+ * only says one exists; its charge level lives behind _BST in the embedded controller. */
+static int battery_found;
+static void scan_battery(const u8 *t){
+    u32 len = r32(t + 4);
+    for(u32 i = 36; i + 5 <= len; i++)
+        if(t[i] == 0x0C && t[i+1] == 0x41 && t[i+2] == 0xD0 && t[i+3] == 0x0C && t[i+4] == 0x0A){ battery_found = 1; return; }
+}
+int acpi_battery_present(void){ return battery_found; }
+
 static void parse_s5(const u8 *dsdt){
     u32 len = r32(dsdt + 4);
     for(u32 i = 36; i + 8 < len; i++){
@@ -100,7 +111,7 @@ static void parse_fadt(const u8 *f){
     if(len >= 148 && r64(f + 140)) dsdt = r64(f + 140);
     if(dsdt){
         const u8 *d = table(dsdt);
-        if(!memcmp(d, "DSDT", 4)) parse_s5(d);
+        if(!memcmp(d, "DSDT", 4)){ parse_s5(d); scan_battery(d); }
     }
 }
 
@@ -137,6 +148,7 @@ void acpi_init(const void *mb2_rsdp){
         const u8 *t = table(a);
         if(!memcmp(t, "FACP", 4)) parse_fadt(t);
         else if(!memcmp(t, "APIC", 4)) parse_madt(t);
+        else if(!memcmp(t, "SSDT", 4)) scan_battery(t);
     }
     /* switch the chipset to ACPI mode, so the OS gets the power button */
     if(pm1a_cnt && smi_cmd && acpi_enable_val && !(inw((u16)pm1a_cnt) & 1)){
