@@ -20,6 +20,7 @@
 #include "amdroid/ext2.h"
 #include "amdroid/pci.h"
 #include "amdroid/blk.h"
+#include "amdroid/tpm.h"
 #include "amdroid/acpi.h"
 #include "amdroid/smp.h"
 #include "amdroid/wireless.h"
@@ -88,6 +89,7 @@ void kernel_main(u32 magic, u32 mbi){
     smp_init();                       /* the other CPU cores, waiting for parallel jobs */
     pci_init();                       /* before the disks: SATA and NVMe controllers are PCI devices */
     blk_init();
+    tpm_init();                       /* TPM 1.2 / 2.0 on the TIS bus; no-op if there is none */
     wireless_scan_pci();
     iwlwifi_probe();                  /* Intel Wi-Fi (6000-series) foundation; no-op if not present */
     if(fat32_init()==0) console_puts("[fat32] mounted\n");

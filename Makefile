@@ -22,6 +22,9 @@ CFLAGS += -DFB_W=$(GFX_W) -DFB_H=$(GFX_H)
 # PHONE=1: the phone build. QEMU's std VGA does not actually take a 600x800 mode
 # (the framebuffer stays 800x600), so the phone build runs at 800x600 but enables
 # the phone-shaped layout (full-width windows, full-width Start menu, OSK).
+ifdef BYPASS
+CFLAGS += -DBYPASS
+endif
 ifdef PHONE
 CFLAGS += -DPHONE
 endif
@@ -122,6 +125,7 @@ C_SRCS = \
  src/kernel/smp.c \
  src/kernel/drivers/ahci.c \
  src/kernel/drivers/nvme.c \
+ src/kernel/drivers/tpm.c \
  src/kernel/drivers/sdhci.c \
  src/kernel/drivers/xhci.c \
  src/kernel/net/nic.c \
@@ -355,6 +359,12 @@ amdroid-desktop.iso:
 amdroid-touch.iso:
 	$(MAKE) out/amdroid.iso GFXMODE=600x800x32 PHONE=1
 	cp out/amdroid.iso out/amdroid-touch.iso
+
+# The touch build with no first-boot setup and no lock (for testing). Build it on its own, never in the
+# same make -j as amdroid-touch.iso or amdroid-desktop.iso: they share out/amdroid.iso.
+amdroid-bypass.iso:
+	$(MAKE) out/amdroid.iso GFXMODE=600x800x32 PHONE=1 BYPASS=1
+	cp out/amdroid.iso out/amdroid-bypass.iso
 
 # QEMU's std VGA does not display a 600x800 mode; the Bochs display device does.
 # `make run-touch` opens the phone build in a real portrait window.

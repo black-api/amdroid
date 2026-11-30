@@ -29,6 +29,19 @@ void ph_tick(void);
 void ph_draw_home(int sel);
 void ph_draw_dock(void);
 void ph_draw_status(void);
+int  ph_locked(void);
+/* lockscreen.c: lock methods + first-boot setup */
+void lk_init(u32 w, u32 h);
+int  lk_setup_active(void);
+int  lk_auth_active(void);
+int  lk_method(void);                         /* 0 swipe, 1 PIN, 2 pattern, 3 password */
+const char *lk_method_hint(void);
+void lk_cover(void);
+void lk_begin_auth(void);
+void lk_draw(void);
+int  lk_input(int x, int y, int down, u64 now);
+void lk_reset(void);
+void ph_draw_lock(void);
 void ph_draw_app_bar(int a);
 int  ph_press(int x, int y, u64 now, int top_app);
 int  ph_update(int x, int y, int down, u64 now, int top_app); /* 0 none, 1 home, 2 notifications, 3 back, 4 scroll, 100+app */

@@ -11,6 +11,7 @@
 #include "amdroid/ui.h"
 #include "amdroid/fb.h"
 #include "amdroid/net.h"
+#include "amdroid/acpi.h"
 #include "amdroid/heap.h"
 #include "amdroid/timer.h"
 #include "gui_internal.h"
@@ -30,8 +31,14 @@ static int scroll = 0, scroll_max = 0;
 static int scroll_tgt = 0;
 static int px = -1, py = -1, pending = PH_NONE, swiping = 0, recent_press_app = -1;
 static int home_dirty = 1;
+static int locked = 0;                               /* lock screen up: swipe up to unlock */
+int ph_locked(void){ return locked || lk_setup_active(); }
 
-void ph_init(u32 w, u32 h){ sw = w; sh = h; scroll = scroll_tgt = 0; home_dirty = 1; recents = 0; }
+void ph_init(u32 w, u32 h){
+    sw = w; sh = h; scroll = scroll_tgt = 0; home_dirty = 1; recents = 0;
+    lk_init(w, h);
+    locked = !lk_setup_active() && lk_method() != 0;      /* a phone with a PIN, pattern or password boots locked */
+}
 int ph_recents_active(void){ return recents; }
 
 /* The open apps as big portrait cards in a horizontal carousel: the current card is centred,
@@ -180,31 +187,39 @@ static int app_home_visible(int a){
 static int ph_nhome(void){ int n = 0; for(int a = 0; a < ui_app_count(); a++) if(app_home_visible(a)) n++; return n; }
 static int ph_homeapp(int k){ for(int a = 0, i = 0; a < ui_app_count(); a++){ if(!app_home_visible(a)) continue; if(i++ == k) return a; } return -1; }
 
-static int rows(void){ int n = ph_nhome(); return (n + GRID_COLS - 1) / GRID_COLS; }
+/* The home screen is horizontal pages of GRID_COLS x N icons. scroll / scroll_tgt are the pixel
+ * offset of the pages: page p sits at x = p * sw - scroll, and a sideways swipe moves one page. */
+static int per_page(void){
+    int r = ((int)sh - GRID_Y - DOCK_H - NAV_H - 24) / CELL_H; if(r < 1) r = 1;
+    return r * GRID_COLS;
+}
+static int pages(void){ int pp = per_page(), n = ph_nhome(); int p = (n + pp - 1) / pp; return p < 1 ? 1 : p; }
 static void clamp_scroll(void){
-    int used = rows() * CELL_H;
-    int room = (int)sh - GRID_Y - DOCK_H - NAV_H - 8;
-    scroll_max = used > room ? used - room : 0;
+    scroll_max = (pages() - 1) * (int)sw;
     if(scroll_tgt < 0) scroll_tgt = 0;
     if(scroll_tgt > scroll_max) scroll_tgt = scroll_max;
     if(scroll < 0) scroll = 0;
     if(scroll > scroll_max) scroll = scroll_max;
 }
 
-static rect_t grid_cell(int i){
-    int col = i % GRID_COLS, row = i / GRID_COLS;
-    int w = (int)sw / GRID_COLS;
-    return (rect_t){ (u32)(col * w), (u32)(GRID_Y + row * CELL_H - scroll),
-                     (u32)w, CELL_H };
+static int cell_x(int i){                           /* signed: a cell of another page is off screen */
+    int pp = per_page(), pg = i / pp, col = (i % pp) % GRID_COLS;
+    return col * ((int)sw / GRID_COLS) + pg * (int)sw - scroll;
 }
+static rect_t grid_cell(int i){
+    int pp = per_page(), row = (i % pp) / GRID_COLS;
+    int w = (int)sw / GRID_COLS;
+    return (rect_t){ (u32)cell_x(i), (u32)(GRID_Y + row * CELL_H), (u32)w, CELL_H };
+}
+static int cell_visible(int i){ int x = cell_x(i), w = (int)sw / GRID_COLS; return x > -w && x < (int)sw; }
 static rect_t dock_rect(void){ return (rect_t){ 16, sh - DOCK_H - NAV_H - 8, sw - 32, DOCK_H }; }
 static rect_t dock_icon(int i, int n){
     rect_t d = dock_rect();
     int step = (int)d.w / n, size = 48;
     return (rect_t){ d.x + (u32)(i * step + (step - size) / 2), d.y + 12, size, size };
 }
-static rect_t back_btn(void){ return (rect_t){ 64, 44, 48, 44 }; }
-static rect_t kbd_btn(void){ return (rect_t){ sw - 94, STATUS_H + 6, 42, 44 }; }
+static rect_t back_btn(void){ return (rect_t){ 56, 44, 56, 48 }; }
+static rect_t kbd_btn(void){ return (rect_t){ sw - 100, STATUS_H + 4, 52, 48 }; }
 
 /* ---- hit testing: app index, or one of the shell actions ---- */
 int ph_hit(int x, int y){
@@ -216,6 +231,7 @@ int ph_hit(int x, int y){
     /* Only the icon tile and its label are tappable; the rest of a grid cell is blank. */
     int nh = ph_nhome();
     for(int k = 0; k < nh; k++){
+        if(!cell_visible(k)) continue;
         rect_t c = grid_cell(k);
         int size = 64;
         u32 ix = c.x + (c.w - size) / 2, iy = c.y + 10;
@@ -230,6 +246,7 @@ int ph_hit(int x, int y){
  * so a swipe that starts on an icon never launches it. */
 int ph_press(int x, int y, u64 now, int top_app){
     (void)now;
+    if(ph_locked()) return 1;
     int h = ph_hit(x, y);
     if(top_app >= 0) return h == PH_BACK || h == PH_KBD;     /* back and keyboard toggle belong to the shell */
     if(h == PH_BACK || h == PH_NOTIF || h >= 0) return 1;
@@ -251,6 +268,22 @@ int ph_update(int x, int y, int down, u64 now, int top_app){
     if(down && px >= 0){
         int d = (x > px ? x - px : px - x) + (y > py ? y - py : py - y);
         if(d > 8) swiping = 1;
+    }
+    if(ph_locked()){                             /* the lock screen and the first-boot setup own every touch */
+        if(lk_setup_active() || lk_auth_active()){
+            if(lk_input(x, y, down, now)){ locked = 0; home_dirty = 1; gui_damage_all(); action = PH_A_SCROLL; }
+            if(!down){ px = py = -1; swiping = 0; pending = PH_NONE; }
+            return action;
+        }
+        if(!down && px >= 0){                    /* the cover: swipe up to unlock, or to the PIN / pattern / password page */
+            if(y - py < -80){
+                if(lk_method() == 0){ locked = 0; home_dirty = 1; }
+                else lk_begin_auth();
+                gui_damage_all(); action = PH_A_SCROLL;
+            }
+            px = py = -1; swiping = 0; pending = PH_NONE;
+        }
+        return action;
     }
     if(!down && px >= 0){
         int dx = x - px, dy = y - py;
@@ -275,6 +308,7 @@ int ph_update(int x, int y, int down, u64 now, int top_app){
             }
             action = PH_A_SCROLL; gui_damage_all();
         }
+        else if(top_app >= 0 && px < 28 && dx > 70 && adx > ady * 2) action = PH_A_BACK;   /* edge swipe: back */
         else if(py >= (int)sh - NAV_H - 28 && dy < -50){
             recents = 1; rec_cur = 0;               /* swipe up from the pill: open the app overview */
             rec_scroll = rec_from = rec_tgt = 0;
@@ -285,10 +319,15 @@ int ph_update(int x, int y, int down, u64 now, int top_app){
             action = PH_A_SCROLL; gui_damage_all();
         }
         else if(py < STATUS_H + 20 && dy > 50) action = PH_A_NOTIF;
+        else if(pending == PH_NOTIF && !swiping && px < 110){        /* tap the clock: lock the phone */
+            locked = 1; lk_cover(); recents = 0; home_dirty = 1; gui_damage_all(); action = PH_A_SCROLL;
+        }
         else if(pending == PH_BACK && !swiping) action = PH_A_BACK;
         else if(pending == PH_KBD && !swiping && top_app >= 0) action = PH_A_KBD;
-        else if(dy < -8 && dy > -300 && py > STATUS_H + 24 && py < (int)sh - DOCK_H){
-            scroll_tgt += -dy; clamp_scroll(); action = PH_A_SCROLL;
+        else if(top_app < 0 && swiping && adx > 40 && adx > ady && py > STATUS_H + 24 && py < (int)sh - DOCK_H){
+            int pg = (scroll_tgt + (int)sw / 2) / (int)sw;        /* sideways swipe: next / previous home page */
+            pg += dx < 0 ? 1 : -1;
+            scroll_tgt = pg * (int)sw; clamp_scroll(); action = PH_A_SCROLL;
         }
         else if(!swiping && pending >= 0 && py >= STATUS_H && top_app < 0){
             action = pending + 100;             /* 100 + the app index */
@@ -301,8 +340,9 @@ int ph_update(int x, int y, int down, u64 now, int top_app){
 void ph_tick(void){
     clamp_scroll();
     if(scroll != scroll_tgt){
-        int d = scroll_tgt - scroll;
-        scroll += d > 12 ? 12 : d < -12 ? -12 : d;
+        int d = scroll_tgt - scroll, ad = d < 0 ? -d : d;
+        int step = ad / 4; if(step < 24) step = 24; if(step > ad) step = ad;     /* ease out, never overshoot */
+        scroll += d < 0 ? -step : step;
         home_dirty = 1;
     }
     /* the app overview: time-based ease-out, so it looks the same at any refresh rate */
@@ -351,11 +391,12 @@ static void icon_tile(int a, rect_t c, int selected){
 
 void ph_draw_home(int sel){
     int nh = ph_nhome();
-    for(int k = 0; k < nh; k++){ int a = ph_homeapp(k); icon_tile(a, grid_cell(k), a == sel); }
-    if(scroll_max){
-        int y = (int)sh - DOCK_H - NAV_H - 4;
-        ui_fill((rect_t){ sw / 2 - 30, y, 60, 2 }, 0x44525B);
-        ui_fill((rect_t){ sw / 2 - 30 + (u32)(scroll * 60 / scroll_max), y, 16, 2 }, C_TEXT);
+    for(int k = 0; k < nh; k++){ if(!cell_visible(k)) continue; int a = ph_homeapp(k); icon_tile(a, grid_cell(k), a == sel); }
+    int np = pages();
+    if(np > 1){                                  /* page dots above the dock */
+        int cur = (scroll + (int)sw / 2) / (int)sw, gap = 18, y = (int)sh - DOCK_H - NAV_H - 14;
+        int x0 = (int)sw / 2 - (np * gap) / 2 + gap / 2;
+        for(int i = 0; i < np; i++) ui_rrect((u32)(x0 + i * gap - 4), (u32)y, 8, 8, 4, i == cur ? C_TEXT : 0x44525B);
     }
 }
 
@@ -393,8 +434,31 @@ void ph_draw_status(void){
         ui_line(bx + 22, by + 13, bx + 29, by + 13, 2, col);
         ui_line(bx + 29, by + 13, bx + 29, by + 4, 2, col);
     }
+    /* battery: drawn only when the firmware describes one (the charge level is not read yet, so
+       the cell is an outline with a dim fill, never a made-up percentage) */
+    if(acpi_battery_present()){
+        int bx = (int)sw - 172, by = 14;
+        ui_rrect((u32)bx, (u32)by, 28, 14, 3, C_MUTED);
+        ui_rrect((u32)bx + 2, (u32)by + 2, 24, 10, 2, 0x11181D);
+        ui_fill((rect_t){ (u32)bx + 4, (u32)by + 4, 10, 6 }, C_DIM);
+        ui_fill((rect_t){ (u32)bx + 28, (u32)by + 4, 3, 6 }, C_MUTED);
+    }
     ui_text(sw - 40, 10, "am", ui_accent(), 2);
     ui_fill((rect_t){ 0, STATUS_H, sw, 1 }, C_SEP);
+}
+
+void ph_draw_lock(void){
+    if(lk_setup_active() || lk_auth_active()){ lk_draw(); return; }     /* setup wizard / PIN, pattern, password page */
+    wall_draw();
+    char clk[8] = "";
+    ui_clock(clk);
+    u32 tw = ui_text_w(clk, 6);
+    ui_text((sw - tw) / 2 + 2, sh / 4 + 2, clk, 0, 6);
+    ui_text((sw - tw) / 2, sh / 4, clk, C_TEXT, 6);
+    const char *hint = lk_method_hint();
+    u32 hw = ui_text_w(hint, 2);
+    ui_text((sw - hw) / 2, sh - 120, hint, C_TEXT, 2);
+    ui_rrect(sw / 2 - 36, sh - 10, 72, 4, 2, 0x77909E);
 }
 
 void ph_draw_app_bar(int a){

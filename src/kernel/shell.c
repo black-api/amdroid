@@ -31,6 +31,10 @@ int userdemo_run(void);
 #include "amdroid/fbcon.h"
 #include "amdroid/fat32.h"
 #include "amdroid/pkg.h"
+#include "amdroid/tpm.h"
+#ifdef PHONE
+void lk_reset(void);        /* lockscreen.c */
+#endif
 #include <string.h>
 
 static char linebuf[256];
@@ -47,7 +51,7 @@ static int hist_idx = 0;       /* while browsing: index into hist, hist_n = the 
 
 static const char *cmd_names[] = {
     "help", "ls", "cat", "echo", "pwd", "free", "uptime", "clear", "uname", "reboot", "shutdown",
-    "diskls", "diskcat", "fuss", "gui", "userdemo", "run", "ps", "kill", "date", "hussertest", "pkg", 0
+    "diskls", "diskcat", "fuss", "gui", "userdemo", "run", "ps", "kill", "date", "hussertest", "pkg", "tpm", "lockreset", 0
 };
 
 /* Redraws the input line after the cursor's old place. Backspace moves the
@@ -373,6 +377,8 @@ static void cmd_help(void){
     console_puts("  ps          - list processes\n");
     console_puts("  kill [-N] <pid> - send a signal (default: terminate)\n");
     console_puts("  date        - show the real-time clock\n");
+    console_puts("  tpm         - show the TPM (1.2 or 2.0) and its vendor ID\n");
+    console_puts("  lockreset   - forget the phone lock and run the first-boot setup again\n");
     console_puts("  whoami      - show the current user\n");
     console_puts("  record <s> <FILE.WAV> - record from the sound card input (root)\n");
     console_puts("  dictate [s]          - speak into the microphone, get the text\n");
@@ -984,6 +990,18 @@ int shell_run(void){
             if(!*q || !*arg) console_puts("usage: chmod <octal mode> <file>\n");
             else if(auth_chmod(q, mode) != 0) console_puts("chmod: not allowed\n");
             else console_puts("ok\n");
+        }
+        else if(strcmp(cmd,"lockreset")==0){
+#ifdef PHONE
+            lk_reset();
+            console_puts("lock removed: the setup runs the next time the phone screen is shown\n");
+#else
+            console_puts("lockreset: only the touch build has a lock screen\n");
+#endif
+        }
+        else if(strcmp(cmd,"tpm")==0){
+            if(tpm_present()) console_printf("TPM %u.%u TIS present, vendor 0x%x\n",tpm_version()/10,tpm_version()%10,tpm_vendor_id());
+            else console_puts("no usable TPM 1.2/2.0 TIS device detected\n");
         }
         else if(strcmp(cmd,"date")==0){
             rtc_time_t t; rtc_read(&t);

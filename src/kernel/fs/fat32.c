@@ -54,9 +54,21 @@ static int mount_volume(void){
     fat_size = *(u32*)(sector_buf+36);
     root_cluster = *(u32*)(sector_buf+44);
     if(bytes_per_sector != 512){ console_printf("[fat32] bad bps %u\n", bytes_per_sector); return -1; }
+    /* geometry checks: a bad or non-FAT32 boot sector must fail the mount, not divide by zero
+       or send the FAT walker off the end of the volume */
+    if(sector_buf[510]!=0x55 || sector_buf[511]!=0xAA ||
+       !sectors_per_cluster || sectors_per_cluster>128 || (sectors_per_cluster&(sectors_per_cluster-1)) ||
+       !reserved_sectors || !num_fats || num_fats>2 || !fat_size){
+        console_puts("[fat32] invalid boot sector\n"); return -1;
+    }
+    u64 data=(u64)reserved_sectors+(u64)num_fats*fat_size;
+    if(!total || data>=total){ console_puts("[fat32] invalid volume geometry\n"); return -1; }
     fat_start = reserved_sectors;
-    data_start = reserved_sectors + num_fats * fat_size;
+    data_start = (u32)data;
     total_clusters = (total - data_start) / sectors_per_cluster;
+    if(root_cluster<2 || (u64)root_cluster>=(u64)total_clusters+2 || (u64)fat_size*128 < (u64)total_clusters+2){
+        console_puts("[fat32] invalid FAT/root geometry\n"); return -1;
+    }
     fsinfo_sector = *(u16*)(sector_buf+48);
     console_printf("[fat32] mounted, root cluster %u\n", root_cluster);
     mounted = 1;

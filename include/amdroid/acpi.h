@@ -19,5 +19,6 @@ const acpi_cpus_t *acpi_cpus(void);
 int   acpi_power_button(void);             /* 1 once for each press (polled) */
 void  acpi_poweroff(void);                 /* returns only if it did not work */
 void  acpi_reboot(void);                   /* returns only if nothing worked */
+int   acpi_battery_present(void);          /* 1 if the firmware describes a battery (level not read) */
 const char *acpi_summary(void);            /* one line for the shell / About */
 #endif
