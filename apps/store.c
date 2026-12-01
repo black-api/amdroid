@@ -101,6 +101,31 @@ static void text(int x, int y, const char *s, u32 c, int scale){
 }
 static int tw(const char *s, int scale){ return (int)ui_text_w(s, (u32)scale); }
 
+/* Draws s across at most maxw pixels, breaking at spaces, and returns the y after the
+ * last line. With draw = 0 it only measures, so a card can be sized before it is drawn. */
+static int text_wrap(int x, int y, int maxw, const char *s, u32 c, int scale, int draw){
+    int cw = FONT_W * scale, lh = FONT_H * scale + 6;
+    int per = maxw / (cw > 0 ? cw : 1);
+    if(per < 4) per = 4;
+    char line[160];
+    while(*s){
+        while(*s == ' ') s++;
+        if(!*s) break;
+        int n = 0, brk = 0;
+        while(s[n] && n < per && n < (int)sizeof line - 1){
+            if(s[n] == ' ') brk = n;
+            n++;
+        }
+        if(s[n] && brk) n = brk;                    /* step back to the last space */
+        for(int i = 0; i < n; i++) line[i] = s[i];
+        line[n] = 0;
+        if(draw) text(x, y, line, c, scale);
+        y += lh;
+        s += n;
+    }
+    return y;
+}
+
 static u32 isq(u32 v){                            /* integer square root */
     u32 r = 0, bit = 1u << 30;
     while(bit > v) bit >>= 2;
@@ -800,18 +825,40 @@ static int draw_discover(rect_t c, int y){
         return y + 2 * (CARD_H + 20);
     }
     if(cat_state == 2){
-        int h = 200;
+        /* Say where it really looked, and give the advice that fits that address: a
+         * server of your own has to be started, a web address has to be reachable. */
+        char where[128], pn[8];
+        u32 dummy;
+        int local = parse_ip(srv_host, &dummy) == 0;
+        ui_copy(where, "Looked for the store at ", sizeof where);
+        ui_cat(where, srv_host);
+        ui_cat(where, ":");
+        ui_num(srv_port, pn);
+        ui_cat(where, pn);
+        ui_cat(where, srv_base);
+        ui_cat(where, "/catalog");
+        const char *l1 = net_up() ? where : "This phone has no network connection.";
+        const char *l2 = !net_up() ? "Connect it, then try again."
+                       : local ? "That is a server on your own network: start it (tools/store-server.py) and try again."
+                               : "Check the connection, or set another address in STORE.CFG on the disk.";
+        const char *l3 = "Apps already installed are in the Library.";
+
+        int tx = x + 104, tmax = w - 104 - 24;
+        if(tmax < 120){ tx = x + 20; tmax = w - 40; }     /* a narrow screen drops the inset */
+        int ty = y + 80;
+        int end = text_wrap(tx, ty, tmax, l1, MUTE, 1, 0);
+        end = text_wrap(tx, end, tmax, l2, DIM, 1, 0);
+        end = text_wrap(tx, end, tmax, l3, DIM, 1, 0);
+        int h = (end - y) + 12 + 36 + 20;                 /* the text, then the button */
+
         rr(x, y, w, h, 18, SURF);
         ui_icon_scaled(UI_ICO_NET, (u32)(x + 32), (u32)(y + 34), 48, C_WARN);
-        text(x + 104, y + 36, "Can't reach the store", TXT, 2);
-        char where[96] = "Looked for the store server at ";
-        ui_cat(where, srv_host); ui_cat(where, ":");
-        char pn[8]; ui_num(srv_port, pn); ui_cat(where, pn);
-        text(x + 104, y + 80, net_up() ? where : "There is no network connection.", MUTE, 1);
-        text(x + 104, y + 102, "Start it on the host with  tools/store-server.py  and retry.", DIM, 1);
-        text(x + 104, y + 124, "Apps already installed are in the Library.", DIM, 1);
-        pill(x + 104, y + 148, 120, 36, "Try again", ui_accent(), 0x0A0E12, hovered(H_RETRY, 0));
-        hit(x + 104, y + 148, 120, 36, H_RETRY, 0);
+        text(tx, y + 36, "Can't reach the store", TXT, 2);
+        ty = text_wrap(tx, ty, tmax, l1, MUTE, 1, 1);
+        ty = text_wrap(tx, ty, tmax, l2, DIM, 1, 1);
+        ty = text_wrap(tx, ty, tmax, l3, DIM, 1, 1);
+        pill(tx, ty + 12, 120, 36, "Try again", ui_accent(), 0x0A0E12, hovered(H_RETRY, 0));
+        hit(tx, ty + 12, 120, 36, H_RETRY, 0);
         return y + h + 24;
     }
     int k = 0;
@@ -1249,6 +1296,8 @@ static void s_close(void){
     job_free();
     job.state = J_IDLE;
     nqueue = 0;
+    search_on = 0;
+    ui_keyboard_show(0);          /* the keyboard does not outlive the app that raised it */
 }
 
 static void s_tick(void){
@@ -1326,14 +1375,16 @@ static void s_click(rect_t b, int x, int y){
         if(h->kind == H_SHEET_OK) sheet_install();
         return;
     }
-    if(!h){ search_on = 0; return; }
+    if(!h){ search_on = 0; ui_keyboard_show(0); return; }
     int k = h->kind, a = h->arg;
-    if(k != H_SEARCH) search_on = 0;
+    if(k != H_SEARCH && k != H_SEARCH_X){ search_on = 0; ui_keyboard_show(0); }
     switch(k){
         case H_TAB: go(a ? PG_LIBRARY : PG_DISCOVER); break;
         case H_CHIP: if(chip != a){ chip = a; page_t = now_ms(); scroll_tgt = 0; } break;
-        case H_SEARCH: search_on = 1; if(page != PG_DISCOVER) go(PG_DISCOVER); break;
-        case H_SEARCH_X: search[0] = 0; search_on = 1; page_t = now_ms(); break;
+        /* a search field you can focus but not type into is no use on a touch screen:
+         * the keyboard comes up with it, and goes away when the focus does */
+        case H_SEARCH: search_on = 1; ui_keyboard_show(1); if(page != PG_DISCOVER) go(PG_DISCOVER); break;
+        case H_SEARCH_X: search[0] = 0; search_on = 1; ui_keyboard_show(1); page_t = now_ms(); break;
         case H_CARD: case H_BANNER: detail = a; go(PG_DETAIL); break;
         case H_GET: primary(a); break;
         case H_DOT: if(a != banner){ banner_prev = banner; banner = a; banner_t = now_ms(); } break;
@@ -1367,7 +1418,7 @@ static int s_key(int c){
     }
     if(c == 27){
         if(search_on && search[0]){ search[0] = 0; page_t = now_ms(); return 1; }
-        if(search_on){ search_on = 0; return 1; }
+        if(search_on){ search_on = 0; ui_keyboard_show(0); return 1; }
         if(page == PG_DETAIL){ go(page_back); return 1; }
         return 0;                                    /* closes the window */
     }

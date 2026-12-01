@@ -31,6 +31,7 @@
 #include "amdroid/timer.h"
 #include "amdroid/tel.h"
 #include "amdroid/mui.h"
+#include "amdroid/font.h"
 #include "gui_internal.h"
 
 #define STATUS_H  40
@@ -267,7 +268,10 @@ static int dock_app(int slot){
     return -1;
 }
 static rect_t back_btn(void){ return (rect_t){ 56, 44, 56, 48 }; }
-static rect_t kbd_btn(void){ return (rect_t){ sw - 100, STATUS_H + 4, 52, 48 }; }
+/* The keyboard toggle sits at the right end of the app bar with the same margin the
+ * back arrow has on the left, and nothing is drawn beside it: the app's name is already
+ * in the middle of the bar, so an icon of it in the corner only crowded the edge. */
+static rect_t kbd_btn(void){ return (rect_t){ sw - 72, STATUS_H + 8, 56, 40 }; }
 
 /* ---- the app drawer: every app the home screen may show, A to Z ---- */
 static int dr_cols(void){ return sw >= 560 ? 4 : 3; }
@@ -690,9 +694,10 @@ void ph_draw_app_bar(int a){
         ui_text((sw - tw) / 2, STATUS_H + 12, ui_apps[a]->name, C_TEXT, 2);
         rect_t kb = kbd_btn();
         int kon = osk_visible();
-        ui_rrect(kb.x + 2, kb.y + 10, kb.w - 4, kb.h - 20, 6, kon ? ui_accent() : 0x24303A);
-        ui_text(kb.x + 8, kb.y + 14, "KBD", kon ? 0x0B1014 : C_MUTED, 1);
-        ui_icon(ui_apps[a]->icon, sw - 44, STATUS_H + 10, C_MUTED);
+        ui_rrect(kb.x, kb.y, kb.w, kb.h, 10, kon ? ui_accent() : 0x24303A);
+        u32 lw = ui_text_w("KBD", 1);
+        ui_text(kb.x + (kb.w - lw) / 2, kb.y + (kb.h - FONT_H) / 2, "KBD",
+                kon ? 0x0B1014 : C_MUTED, 1);
     }
     ph_draw_nav();
 }
