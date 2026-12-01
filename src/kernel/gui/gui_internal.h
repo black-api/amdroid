@@ -52,6 +52,7 @@ int  ph_update(int x, int y, int down, u64 now, int top_app); /* 0 none, 1 home,
 int  ph_recents_active(void);
 void ph_draw_recents(void);
 int  ph_drawer_active(void);
+u32  ph_home_sig(void);                       /* changes when the home screen's look changes */
 void ph_draw_drawer(void);
 void ph_draw_nav(void);                       /* the gesture strip at the bottom */
 void close_all_home(void);
