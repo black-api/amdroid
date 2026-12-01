@@ -90,7 +90,11 @@ static void gpart(void *arg, int p, int np){
 
 static u32 glass_sig(void){
     u32 h = (u32)ui_wall_index() * 131u + (u32)ui_accent_index() * 17u + (u32)ui_prefs.glass_blur;
+#ifdef PHONE
+    return h * 1000003u + ph_home_sig();
+#else
     return h * 1000003u + desk_signature();
+#endif
 }
 
 static int build(void){
@@ -105,10 +109,14 @@ static int build(void){
         lw = w; lh = h;
         if(!layer || !small_a || !small_b){ failed = 1; layer = NULL; return 0; }
     }
-    /* the desktop as it is without windows */
+    /* what is really behind the glass, with no windows on it */
     fb_target(layer, lw, lh);
     wall_draw();
+#ifdef PHONE
+    ph_draw_home(-1);               /* on a phone that is the home screen, not desktop icons */
+#else
     desk_draw_plain();
+#endif
     fb_target_screen();
     /* shrink, blur and grow back: every stage is split by rows (or columns) across the CPU
      * cores, each stage finishing before the next starts */
@@ -145,4 +153,7 @@ void glass_tick(void){
     u32 s = glass_sig();
     if(seen_on && s != seen_sig) gui_damage_all();
     seen_sig = s; seen_on = 1;
+    /* Build it here, between repaints, rather than letting the first glass panel of a
+     * repaint build it halfway through one: building draws a whole screen of its own. */
+    glass_backdrop();
 }

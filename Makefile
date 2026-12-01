@@ -375,6 +375,21 @@ run-touch: amdroid-touch.iso
 	  -device bochs-display,xres=600,yres=800,xmax=600,ymax=800 \
 	  -cdrom out/amdroid-touch.iso -serial stdio -m $(MEM) $(QEMU_AUDIO)
 
+# `make run-phone` is run-touch set up for actually using the phone: the virtual disk
+# (so contacts, the call log and settings survive a reboot), a network card, and the two
+# telephony ports forwarded in from the host so tools/phone/peer.py can ring the phone.
+#   python3 tools/phone/peer.py answer                 pick up a call from the phone
+#   python3 tools/phone/peer.py call 127.0.0.1 \
+#           --sig-port 15060 --aud-port 15004          ring the phone from here
+# The phone's own number is shown on its keypad; this computer is 010000002002.
+run-phone: amdroid-touch.iso
+	qemu-system-x86_64 $(QEMU_ACCEL) $(QEMU_DISPLAY) -vga none -boot d \
+	  -device bochs-display,xres=600,yres=800,xmax=600,ymax=800 \
+	  -cdrom out/amdroid-touch.iso -serial stdio -m $(MEM) $(QEMU_AUDIO) \
+	  -drive file=disk.img,format=raw,if=ide \
+	  -netdev user,id=n0,hostfwd=udp::15060-:5060,hostfwd=udp::15004-:5004 \
+	  -device e1000,netdev=n0
+
 clean:
 	rm -f $(OBJS) $(OBJS:.o=.d) $(KERNEL) $(ISO) $(FLAGS_STAMP)
 	rm -rf out/iso out/husser out/user/husser.elf out/user/husser.bin out/user/husser_defs.inc

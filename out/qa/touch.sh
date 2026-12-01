@@ -11,7 +11,7 @@ qemu-system-x86_64 -accel kvm -cpu host -display none -vga none -boot d \
   -monitor unix:out/qa/mon.sock,server,nowait -pidfile out/qa/touch.pid \
   -netdev user,id=n0,hostfwd=udp::15060-:5060,hostfwd=udp::15004-:5004 -device e1000,netdev=n0 \
   -audiodev none,id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0 \
-  -drive file=${DISK:-/tmp/claude-1000/-home-shimba-Am-Droid/9246d682-e70c-457c-a37b-3de3e85e8927/scratchpad/phonedisk.img},format=raw,if=ide \
+  -drive file=${DISK:-disk.img},format=raw,if=ide \
   "$@" -daemonize
 timeout 60 sh -c 'until grep -aq "Launching GUI" out/qa/touch.log; do sleep 1; done'
 sleep 4

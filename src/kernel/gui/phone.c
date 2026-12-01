@@ -212,6 +212,9 @@ static int app_home_visible(int a){
 }
 static int ph_nhome(void){ int n = 0; for(int a = 0; a < ui_app_count(); a++) if(app_home_visible(a)) n++; return n; }
 static int ph_homeapp(int k){ for(int a = 0, i = 0; a < ui_app_count(); a++){ if(!app_home_visible(a)) continue; if(i++ == k) return a; } return -1; }
+/* Changes when the home screen would look different, so the glass backdrop behind the
+ * dock is built again (which page is showing, how many apps are on it). */
+u32 ph_home_sig(void){ return (u32)ph_nhome() * 131u + (u32)scroll * 7u + (u32)ui_accent_index(); }
 
 /* The home screen is horizontal pages of GRID_COLS x N icons. scroll / scroll_tgt are the pixel
  * offset of the pages: page p sits at x = p * sw - scroll, and a sideways swipe moves one page. */
