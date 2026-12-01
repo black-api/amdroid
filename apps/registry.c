@@ -3,6 +3,7 @@
  * (key 0 opens the Terminal). */
 #include "amdroid/ui.h"
 
+extern const app_t app_phone;
 extern const app_t app_files;
 extern const app_t app_tasks;
 extern const app_t app_settings;
@@ -18,6 +19,7 @@ extern const app_t app_term;
 extern app_t app_win[UI_NWIN];
 
 const app_t *const ui_apps[UI_MAX_APPS + 1] = {
+    &app_phone,
     &app_files,
     &app_tasks,
     &app_store,

@@ -1,11 +1,26 @@
 /* phone.c — the phone shell used by the touch build.
  *
  * A phone is portrait, has no title bars, and starts on an app grid rather than a
- * desktop. This module draws that home screen (status bar, app grid, dock, gesture
- * bar) and the small amount of input that belongs to the shell: launching an app,
- * going home with a swipe up from the bottom, pulling notifications down from the
- * top, and the back arrow in an app. The windows and apps themselves are the same
- * ones the desktop uses, resized to fill the screen.
+ * desktop. This module draws the shell: the status bar, the home pages, the dock, the
+ * app drawer, the open-apps overview and the gesture strip at the bottom. It also owns
+ * the gestures:
+ *
+ *   swipe up from the strip, on an app      go home
+ *   ...and hold before letting go           the open-apps overview
+ *   swipe up from the strip, on home        the app drawer (every app, A to Z)
+ *   swipe in from the left edge, in an app  back
+ *   swipe down from the status bar          notifications
+ *   sideways on home                        the next page of apps
+ *
+ * Nothing on the status bar is invented: the clock comes from the real-time clock, the
+ * network icon from the driver that claimed a card, the battery from what the firmware
+ * describes, and the call pill from the telephony service. The dock reads the app in
+ * each slot from the saved settings and draws that app's own icon, so the icon and what
+ * it opens cannot disagree.
+ *
+ * The windows and apps themselves are the same ones the desktop uses, resized to fill
+ * the screen; an app with nochrome set (the Phone app) is given the whole screen and
+ * draws its own bars.
  */
 #ifdef PHONE
 #include "amdroid/ui.h"
@@ -14,6 +29,8 @@
 #include "amdroid/acpi.h"
 #include "amdroid/heap.h"
 #include "amdroid/timer.h"
+#include "amdroid/tel.h"
+#include "amdroid/mui.h"
 #include "gui_internal.h"
 
 #define STATUS_H  40
@@ -32,14 +49,23 @@ static int scroll_tgt = 0;
 static int px = -1, py = -1, pending = PH_NONE, swiping = 0, recent_press_app = -1;
 static int home_dirty = 1;
 static int locked = 0;                               /* lock screen up: swipe up to unlock */
-int ph_locked(void){ return locked || lk_setup_active(); }
+static int drawer = 0;                               /* the app drawer (every app) is up */
+static int dr_scroll = 0, dr_max = 0;
+static u64 press_at = 0;                             /* when the finger went down, for swipe-and-hold */
+#define HOLD_TICKS 38                                /* ~380 ms: a swipe held this long means "overview" */
+int ph_locked(void){ return locked || lk_setup_active() || lk_auth_active(); }
+void ph_lock_now(void){ locked = 1; lk_cover(); recents = 0; drawer = 0; home_dirty = 1; gui_damage_all(); }
 
 void ph_init(u32 w, u32 h){
-    sw = w; sh = h; scroll = scroll_tgt = 0; home_dirty = 1; recents = 0;
+    sw = w; sh = h; scroll = scroll_tgt = 0; home_dirty = 1; recents = 0; drawer = 0;
     lk_init(w, h);
     locked = !lk_setup_active() && lk_method() != 0;      /* a phone with a PIN, pattern or password boots locked */
 }
 int ph_recents_active(void){ return recents; }
+int ph_drawer_active(void){ return drawer; }
+/* An app that draws its own bars has no shell title bar above it, and so no back arrow
+ * or keyboard button of the shell's either. */
+static int app_has_chrome(int a){ return a >= 0 && a < UI_MAX_APPS && ui_apps[a] && !ui_apps[a]->nochrome; }
 
 /* The open apps as big portrait cards in a horizontal carousel: the current card is centred,
  * its neighbours peek at the edges, and a sideways swipe moves between them. */
@@ -215,19 +241,90 @@ static int cell_visible(int i){ int x = cell_x(i), w = (int)sw / GRID_COLS; retu
 static rect_t dock_rect(void){ return (rect_t){ 16, sh - DOCK_H - NAV_H - 8, sw - 32, DOCK_H }; }
 static rect_t dock_icon(int i, int n){
     rect_t d = dock_rect();
-    int step = (int)d.w / n, size = 48;
+    int step = n > 0 ? (int)d.w / n : (int)d.w, size = 48;
     return (rect_t){ d.x + (u32)(i * step + (step - size) / 2), d.y + 12, size, size };
+}
+/* The dock holds app indices, not icons: slot i shows ui_apps[ph_dock[i]]->icon and opens
+ * that same app. Empty slots are skipped, so a dock of three is centred like a dock of four. */
+static int dock_count(void){
+    int n = 0;
+    for(int i = 0; i < UI_PH_DOCK; i++){
+        int a = ui_prefs.ph_dock[i];
+        if(a >= 0 && a < ui_app_count() && ui_apps[a]) n++;
+    }
+    return n;
+}
+static int dock_app(int slot){
+    int n = 0;
+    for(int i = 0; i < UI_PH_DOCK; i++){
+        int a = ui_prefs.ph_dock[i];
+        if(a < 0 || a >= ui_app_count() || !ui_apps[a]) continue;
+        if(n++ == slot) return a;
+    }
+    return -1;
 }
 static rect_t back_btn(void){ return (rect_t){ 56, 44, 56, 48 }; }
 static rect_t kbd_btn(void){ return (rect_t){ sw - 100, STATUS_H + 4, 52, 48 }; }
 
+/* ---- the app drawer: every app the home screen may show, A to Z ---- */
+static int dr_cols(void){ return sw >= 560 ? 4 : 3; }
+static int dr_top(void){ return STATUS_H + 72; }
+static int dr_cellw(void){ return (int)sw / dr_cols(); }
+static int dr_cellh(void){ return 116; }
+static int dr_count(void){ return ph_nhome(); }
+/* the apps in the drawer, sorted by name (the home grid keeps the registry's order) */
+static int dr_app(int k){
+    int n = dr_count();
+    if(k < 0 || k >= n) return -1;
+    /* selection sort by name, done by counting how many names come before each app */
+    for(int i = 0; i < n; i++){
+        int a = ph_homeapp(i), before = 0;
+        for(int j = 0; j < n; j++){
+            if(j == i) continue;
+            int b = ph_homeapp(j);
+            const char *x = ui_apps[a]->name, *y = ui_apps[b]->name;
+            int cmp = 0;
+            for(int c = 0; !cmp; c++){
+                char cx = x[c], cy = y[c];
+                if(cx >= 'A' && cx <= 'Z') cx = (char)(cx + 32);
+                if(cy >= 'A' && cy <= 'Z') cy = (char)(cy + 32);
+                if(cx != cy) cmp = cx < cy ? -1 : 1;
+                else if(!cx) break;
+            }
+            if(cmp > 0 || (cmp == 0 && j < i)) before++;
+        }
+        if(before == k) return a;
+    }
+    return -1;
+}
+static rect_t dr_cell(int k){
+    int cols = dr_cols(), cw = dr_cellw(), ch = dr_cellh();
+    return (rect_t){ (u32)((k % cols) * cw), (u32)(dr_top() + (k / cols) * ch - dr_scroll),
+                     (u32)cw, (u32)ch };
+}
+static int dr_at(int x, int y){
+    if(y < dr_top() - 10) return -1;
+    for(int k = 0; k < dr_count(); k++){
+        rect_t c = dr_cell(k);
+        if(ui_contains(c, x, y)) return dr_app(k);
+    }
+    return -1;
+}
+
 /* ---- hit testing: app index, or one of the shell actions ---- */
 int ph_hit(int x, int y){
-    if(back_btn().x && ui_contains(back_btn(), x, y)) return PH_BACK;
-    if(ui_contains(kbd_btn(), x, y)) return PH_KBD;
+    int top = win_top_app();
+    if(app_has_chrome(top)){
+        if(ui_contains(back_btn(), x, y)) return PH_BACK;
+        if(ui_contains(kbd_btn(), x, y)) return PH_KBD;
+    }
     if(y < STATUS_H) return PH_NOTIF;
-    int n = ui_app_count() < 5 ? ui_app_count() : 5;
-    for(int i = 0; i < n; i++) if(ui_contains(dock_icon(i, n), x, y)) return i;
+    int n = dock_count();
+    for(int i = 0; i < n; i++){
+        if(!ui_contains(dock_icon(i, n), x, y)) continue;
+        int a = dock_app(i);
+        if(a >= 0) return a;
+    }
     /* Only the icon tile and its label are tappable; the rest of a grid cell is blank. */
     int nh = ph_nhome();
     for(int k = 0; k < nh; k++){
@@ -247,6 +344,7 @@ int ph_hit(int x, int y){
 int ph_press(int x, int y, u64 now, int top_app){
     (void)now;
     if(ph_locked()) return 1;
+    if(drawer) return 1;                                     /* the drawer decides on release */
     int h = ph_hit(x, y);
     if(top_app >= 0) return h == PH_BACK || h == PH_KBD;     /* back and keyboard toggle belong to the shell */
     if(h == PH_BACK || h == PH_NOTIF || h >= 0) return 1;
@@ -264,7 +362,11 @@ int ph_update(int x, int y, int down, u64 now, int top_app){
     static u64 last_t = 0;
     if(down && px >= 0 && now - last_t > 80){ px = py = -1; pending = PH_NONE; }
     if(down) last_t = now;
-    if(down && px < 0){ px = x; py = y; swiping = 0; pending = ph_hit(x, y); recent_press_app = recents ? recent_at(x, y) : -1; }
+    if(down && px < 0){
+        px = x; py = y; swiping = 0; press_at = now;
+        pending = ph_hit(x, y);
+        recent_press_app = recents ? recent_at(x, y) : -1;
+    }
     if(down && px >= 0){
         int d = (x > px ? x - px : px - x) + (y > py ? y - py : py - y);
         if(d > 8) swiping = 1;
@@ -308,15 +410,44 @@ int ph_update(int x, int y, int down, u64 now, int top_app){
             }
             action = PH_A_SCROLL; gui_damage_all();
         }
+        else if(drawer){
+            /* the app drawer: tap an app to open it, swipe down (or tap the top) to close */
+            if(dy > 60 && ady > adx){ drawer = 0; home_dirty = 1; action = PH_A_SCROLL; gui_damage_all(); }
+            else if(swiping && ady > 20){
+                dr_scroll -= dy;                    /* drag the grid */
+                if(dr_scroll < 0) dr_scroll = 0;
+                if(dr_scroll > dr_max) dr_scroll = dr_max;
+                action = PH_A_SCROLL; gui_damage_all();
+            }
+            else if(!swiping){
+                int a = dr_at(x, y);
+                if(a >= 0){ drawer = 0; home_dirty = 1; action = a + 100; }
+                else if(y < dr_top() - 20){ drawer = 0; home_dirty = 1; action = PH_A_SCROLL; }
+                gui_damage_all();
+            }
+        }
         else if(top_app >= 0 && px < 28 && dx > 70 && adx > ady * 2) action = PH_A_BACK;   /* edge swipe: back */
-        else if(py >= (int)sh - NAV_H - 28 && dy < -50){
-            recents = 1; rec_cur = 0;               /* swipe up from the pill: open the app overview */
-            rec_scroll = rec_from = rec_tgt = 0;
-            rec_anim = ui_anim_on ? 0 : 256;        /* slide starts at the bottom */
-            rec_opening = ui_anim_on;               /* the slide clock starts after the first frame warms the previews */
-            rec_t0 = rec_open_t0 = now;
-            rec_gen++;                              /* refresh every preview for this session */
-            action = PH_A_SCROLL; gui_damage_all();
+        else if(py >= (int)sh - NAV_H - 34 && dy < -50){
+            /* Up from the gesture strip. Letting go at once means "go home" (or, on home,
+             * "show me every app"); holding on before letting go opens the overview, which
+             * is how a phone tells the two apart. */
+            int held_on = (now - press_at) >= HOLD_TICKS;
+            if(held_on){
+                recents = 1; rec_cur = 0;
+                rec_scroll = rec_from = rec_tgt = 0;
+                rec_anim = ui_anim_on ? 0 : 256;        /* slide starts at the bottom */
+                rec_opening = ui_anim_on;               /* the slide clock starts after the first frame warms the previews */
+                rec_t0 = rec_open_t0 = now;
+                rec_gen++;                              /* refresh every preview for this session */
+                drawer = 0;
+            } else if(top_app >= 0){
+                action = PH_A_HOME;
+            } else {
+                drawer = 1; dr_scroll = 0;
+            }
+            if(action == PH_A_NONE) action = PH_A_SCROLL;
+            home_dirty = 1;
+            gui_damage_all();
         }
         else if(py < STATUS_H + 20 && dy > 50) action = PH_A_NOTIF;
         else if(pending == PH_NOTIF && !swiping && px < 110){        /* tap the clock: lock the phone */
@@ -324,6 +455,10 @@ int ph_update(int x, int y, int down, u64 now, int top_app){
         }
         else if(pending == PH_BACK && !swiping) action = PH_A_BACK;
         else if(pending == PH_KBD && !swiping && top_app >= 0) action = PH_A_KBD;
+        else if(top_app < 0 && swiping && dy < -70 && ady > adx * 2 && py > STATUS_H + 40){
+            drawer = 1; dr_scroll = 0;              /* swipe up over the home screen: every app */
+            home_dirty = 1; action = PH_A_SCROLL; gui_damage_all();
+        }
         else if(top_app < 0 && swiping && adx > 40 && adx > ady && py > STATUS_H + 24 && py < (int)sh - DOCK_H){
             int pg = (scroll_tgt + (int)sw / 2) / (int)sw;        /* sideways swipe: next / previous home page */
             pg += dx < 0 ? 1 : -1;
@@ -339,6 +474,15 @@ int ph_update(int x, int y, int down, u64 now, int top_app){
 
 void ph_tick(void){
     clamp_scroll();
+    /* A call screen shows a running clock and two live audio meters, and the status bar
+     * shows the same clock, so the screen has to be repainted without anyone touching it.
+     * Ten times a second is enough for both and costs little. */
+    if(phone_call_wants_screen()){
+        static u64 last_call_frame = 0;
+        u64 now = timer_ticks();
+        if(now - last_call_frame >= 10){ last_call_frame = now; gui_damage_all(); }
+        if(osk_visible()) osk_show(0);           /* nothing on a call screen is typed into */
+    }
     if(scroll != scroll_tgt){
         int d = scroll_tgt - scroll, ad = d < 0 ? -d : d;
         int step = ad / 4; if(step < 24) step = 24; if(step > ad) step = ad;     /* ease out, never overshoot */
@@ -402,48 +546,109 @@ void ph_draw_home(int sel){
 
 void ph_draw_dock(void){
     rect_t d = dock_rect();
-    int n = ui_app_count() < 5 ? ui_app_count() : 5;
-    ui_rrect(d.x + 1, d.y + 2, d.w, d.h, 24, C_SHADOW);
-    ui_rrect(d.x, d.y, d.w, d.h, 24, 0x2A343C);
-    ui_rrect(d.x + 1, d.y + 1, d.w - 2, d.h - 2, 23, 0x1B242A);
-    static const int which[5] = { UI_ICO_BROWSER, UI_ICO_FILES, UI_ICO_NOTES, UI_ICO_SETTINGS, UI_ICO_STORE };
-    for(int i = 0; i < n; i++){
-        rect_t t = dock_icon(i, n);
-        ui_icon_scaled(which[i], t.x, t.y, t.w, ui_accent());
+    int n = dock_count();
+    if(!ui_glass_panel(d.x, d.y, d.w, d.h, 24)){
+        ui_rrect(d.x + 1, d.y + 2, d.w, d.h, 24, C_SHADOW);
+        ui_rrect(d.x, d.y, d.w, d.h, 24, 0x2A343C);
+        ui_rrect(d.x + 1, d.y + 1, d.w - 2, d.h - 2, 23, 0x1B242A);
     }
-    /* the gesture pill: swipe up from here to go home */
-    ui_rrect(sw / 2 - 36, sh - 10, 72, 4, 2, 0x77909E);
+    for(int i = 0; i < n; i++){
+        int a = dock_app(i);
+        if(a < 0) continue;
+        rect_t t = dock_icon(i, n);
+        ui_icon_scaled(ui_apps[a]->icon, t.x, t.y, t.w, ui_accent());
+        if(win_is_open(a)) ui_disc((int)(t.x + t.w / 2), (int)(t.y + t.w + 8), 2, ui_accent());
+    }
+    ph_draw_nav();
+}
+
+/* The gesture strip: swipe up from here to go home, or hold to see the open apps. */
+void ph_draw_nav(void){
+    ui_rrect(sw / 2 - 48, sh - 11, 96, 5, 2, 0x8FA6B3);
+}
+
+/* ---- the app drawer ---- */
+void ph_draw_drawer(void){
+    if(!drawer) return;
+    int n = dr_count();
+    if(!ui_glass_panel(0, STATUS_H, sw, sh - STATUS_H, 0))
+        ui_fill((rect_t){ 0, STATUS_H, sw, sh - STATUS_H }, 0x0B1219);
+    ui_text(24, STATUS_H + 22, "All apps", C_TEXT, 3);
+    {
+        char cnt[16], line[32];
+        ui_num((u32)n, cnt);
+        ui_copy(line, cnt, sizeof line);
+        ui_cat(line, n == 1 ? " app" : " apps");
+        ui_text(sw - 24 - ui_text_w(line, 1), STATUS_H + 34, line, C_MUTED, 1);
+    }
+    int rows = (n + dr_cols() - 1) / dr_cols();
+    int content = rows * dr_cellh();
+    int view = (int)sh - dr_top() - 24;
+    dr_max = content > view ? content - view : 0;
+    if(dr_scroll > dr_max) dr_scroll = dr_max;
+    fb_set_clip(0, (u32)dr_top() - 8, sw, sh - (u32)dr_top() + 8);
+    for(int k = 0; k < n; k++){
+        rect_t c = dr_cell(k);
+        if((int)c.y + (int)c.h < dr_top() - 8 || (int)c.y > (int)sh) continue;
+        int a = dr_app(k);
+        if(a < 0) continue;
+        u32 size = 60;
+        u32 ix = c.x + (c.w - size) / 2, iy = c.y + 6;
+        ui_rrect(ix, iy, size, size, 16, 0x1E2831);
+        ui_icon_scaled(ui_apps[a]->icon, ix + (size - 40) / 2, iy + (size - 40) / 2, 40, ui_accent());
+        char name[16];
+        ui_copy(name, ui_apps[a]->name, sizeof name);
+        if(ui_len(name) > 12){ name[10] = '.'; name[11] = '.'; name[12] = 0; }
+        u32 tw = ui_text_w(name, 1);
+        ui_text(c.x + (c.w - tw) / 2, iy + size + 10, name, C_TEXT, 1);
+    }
+    fb_clear_clip();
+    ui_text((sw - ui_text_w("swipe down to close", 1)) / 2, sh - 26, "swipe down to close", C_DIM, 1);
+    ph_draw_nav();
 }
 
 void ph_draw_status(void){
-    ui_fill((rect_t){ 0, 0, sw, STATUS_H }, 0x11181D);
+    const tel_call_t *call = tel_call();
+    int in_call = call->state == TEL_ACTIVE;
+    ui_fill((rect_t){ 0, 0, sw, STATUS_H }, in_call ? 0x0E2419 : 0x11181D);
+
     char clk[8] = "";
     ui_clock(clk);
     ui_text(16, 10, clk, C_TEXT, 2);
-    /* Ethernet link icon: drawn from the NIC the drivers actually claimed (net_up).
-       No card has been claimed yet? Draw it dim — there is no network to show. */
-    {
-        int bx = (int)sw - 120, by = 10;
-        u32 col = net_up() ? C_GOOD : C_DIM;
-        /* connector body with eight pins */
-        ui_rrect((u32)bx, (u32)by + 5, 22, 16, 3, col);
-        for(int i = 0; i < 4; i++){
-            ui_fill((rect_t){ (u32)(bx + 3 + i * 5), (u32)(by + 8), 2, 6 }, 0x11181D);
-        }
-        /* the cable running up-right from the plug */
-        ui_line(bx + 22, by + 13, bx + 29, by + 13, 2, col);
-        ui_line(bx + 29, by + 13, bx + 29, by + 4, 2, col);
+    u32 after_clock = 16 + ui_text_w(clk, 2) + 14;
+
+    /* A call in progress: how long it has run, in the middle of the bar. Tapping it goes
+     * back to the call (the call screen is what the shell draws while one is up anyway). */
+    if(in_call){
+        char d[16];
+        mui_duration(d, tel_duration_s());
+        u32 tw = ui_text_w(d, 2);
+        ui_icon_scaled(UI_ICO_PHONE, sw / 2 - tw / 2 - 28, 9, 22, C_GOOD);
+        ui_text(sw / 2 - tw / 2 + 2, 10, d, C_GOOD, 2);
+        (void)after_clock;
+    } else if(tel_log_missed() > 0){
+        /* missed calls, as a count next to the clock */
+        char nb[8];
+        ui_num((u32)tel_log_missed(), nb);
+        u32 w = ui_text_w(nb, 1) + 12;
+        ui_icon_scaled(UI_ICO_CALL_MISSED, after_clock, 9, 20, C_WARN);
+        ui_rrect(after_clock + 24, 10, w, 18, 9, C_WARN);
+        ui_text(after_clock + 30, 11, nb, 0x11181D, 1);
     }
-    /* battery: drawn only when the firmware describes one (the charge level is not read yet, so
-       the cell is an outline with a dim fill, never a made-up percentage) */
-    if(acpi_battery_present()){
-        int bx = (int)sw - 172, by = 14;
-        ui_rrect((u32)bx, (u32)by, 28, 14, 3, C_MUTED);
-        ui_rrect((u32)bx + 2, (u32)by + 2, 24, 10, 2, 0x11181D);
-        ui_fill((rect_t){ (u32)bx + 4, (u32)by + 4, 10, 6 }, C_DIM);
-        ui_fill((rect_t){ (u32)bx + 28, (u32)by + 4, 3, 6 }, C_MUTED);
+
+    /* The right-hand icons, right to left, and only when there is something to show.
+     * The battery is an outline: the charge level is not readable on this hardware, so
+     * no percentage is invented for it. */
+    int x = (int)sw - 34;
+    if(acpi_battery_present()){ ui_icon_scaled(UI_ICO_BATTERY, (u32)x, 8, 24, C_MUTED); x -= 30; }
+    ui_icon_scaled(UI_ICO_ETH, (u32)x, 8, 24, net_up() ? C_GOOD : C_DIM);
+    x -= 30;
+    if(ui_prefs.volume == 0){ ui_icon_scaled(UI_ICO_SPEAKER, (u32)x, 8, 24, C_WARN); x -= 30; }
+    if(in_call && (tel_caps() & TEL_CAP_MIC)){
+        ui_icon_scaled(call->mute ? UI_ICO_MIC_OFF : UI_ICO_MIC, (u32)x, 8, 24,
+                       call->mute ? C_WARN : C_GOOD);
+        x -= 30;
     }
-    ui_text(sw - 40, 10, "am", ui_accent(), 2);
     ui_fill((rect_t){ 0, STATUS_H, sw, 1 }, C_SEP);
 }
 
@@ -458,10 +663,20 @@ void ph_draw_lock(void){
     const char *hint = lk_method_hint();
     u32 hw = ui_text_w(hint, 2);
     ui_text((sw - hw) / 2, sh - 120, hint, C_TEXT, 2);
-    ui_rrect(sw / 2 - 36, sh - 10, 72, 4, 2, 0x77909E);
+    /* missed calls while it was locked, so you know before unlocking */
+    if(tel_log_missed() > 0){
+        char nb[8], line[40];
+        ui_num((u32)tel_log_missed(), nb);
+        ui_copy(line, nb, sizeof line);
+        ui_cat(line, tel_log_missed() == 1 ? " missed call" : " missed calls");
+        ui_icon_scaled(UI_ICO_CALL_MISSED, (sw - ui_text_w(line, 2)) / 2 - 34, sh - 184, 26, C_WARN);
+        ui_text((sw - ui_text_w(line, 2)) / 2, sh - 180, line, C_WARN, 2);
+    }
+    ph_draw_nav();
 }
 
 void ph_draw_app_bar(int a){
+    if(!app_has_chrome(a)){ ph_draw_nav(); return; }   /* the app fills the screen itself */
     ui_fill((rect_t){ 0, STATUS_H, sw, 56 }, 0x151D23);
     ui_fill((rect_t){ 0, STATUS_H + 56, sw, 1 }, C_SEP);
     if(a >= 0){
@@ -476,6 +691,6 @@ void ph_draw_app_bar(int a){
         ui_text(kb.x + 8, kb.y + 14, "KBD", kon ? 0x0B1014 : C_MUTED, 1);
         ui_icon(ui_apps[a]->icon, sw - 44, STATUS_H + 10, C_MUTED);
     }
-    ui_rrect(sw / 2 - 36, sh - 6, 72, 4, 2, 0x77909E);
+    ph_draw_nav();
 }
 #endif

@@ -38,7 +38,7 @@ static int step = S_WELCOME, new_method = M_SWIPE;
 static char buf[MAXSEC + 1], first[MAXSEC + 1];
 static int blen = 0, shift = 0;
 static int pat[9], pn = 0, fx = 0, fy = 0;
-static int was_down = 0;
+static int was_down = 0, changing = 0;     /* changing: Settings > Lock > Change lock */
 static int fails = 0;
 static u64 lock_until = 0;
 static const char *msg = "";
@@ -100,7 +100,16 @@ void lk_reset(void){                           /* the text shell's `lockreset`: 
 }
 
 static void clear_entry(void){ blen = 0; buf[0] = 0; pn = 0; shift = 0; }
-void lk_cover(void){ auth_on = 0; clear_entry(); msg = ""; }
+void lk_cover(void){ auth_on = 0; changing = 0; clear_entry(); msg = ""; }
+const char *lk_method_name(void){
+    switch(lk_method()){ case M_PIN: return "PIN"; case M_PATTERN: return "Pattern"; case M_PASSWORD: return "Password"; default: return "Swipe (none)"; }
+}
+/* Settings > Lock > Change lock: prove the current lock first (unless it is Swipe), then pick a new one. */
+void lk_start_change(void){
+    clear_entry(); msg = ""; fails = 0; changing = 1;
+    if(lk_method() == M_SWIPE){ setup_on = 1; step = S_METHOD; }
+    else auth_on = 1;
+}
 void lk_begin_auth(void){ auth_on = 1; clear_entry(); msg = ""; }
 
 /* ---- small drawing and hit helpers ---- */
@@ -126,7 +135,9 @@ static const char *krow[4] = { "1234567890", "qwertyuiop", "asdfghjkl@", "zxcvbn
 #define PIN_KW 150
 #define PIN_KH 84
 #define PIN_X0 63
-#define PIN_Y0 300
+/* phone keyboards sit at the bottom of the screen: anchor to the bottom edge, above the gesture pill */
+static int pin_y0(void){ return (int)H - 4 * (PIN_KH + 12) - 40; }
+static int kb_y0(void){ return (int)H - 5 * 78 - 40; }
 static int pat_cx(int i){ return (int)W / 2 + (i % 3 - 1) * 140; }
 static int pat_cy(int i){ return 430 + (i / 3 - 1) * 140; }
 
@@ -134,7 +145,7 @@ static void cred_draw(int method){
     if(method == M_PIN){
         dots_row(blen, 8, 220);
         for(int i = 0; i < 12; i++){
-            int c = i % 3, r = i / 3, kx = PIN_X0 + c * (PIN_KW + 12), ky = PIN_Y0 + r * (PIN_KH + 12);
+            int c = i % 3, r = i / 3, kx = PIN_X0 + c * (PIN_KW + 12), ky = pin_y0() + r * (PIN_KH + 12);
             char t[3] = { 0, 0, 0 };
             if(i < 9) t[0] = (char)('1' + i); else if(i == 10) t[0] = '0';
             else if(i == 9) { t[0] = '<'; } else { t[0] = 'O'; t[1] = 'K'; }
@@ -150,18 +161,18 @@ static void cred_draw(int method){
             ui_rrect((u32)(pat_cx(i) - 12), (u32)(pat_cy(i) - 12), 24, 24, 12, used ? ui_accent() : 0x5B6B75);
         }
     } else {
-        ui_rrect(24, 200, W - 48, 64, 14, 0x1B242A);
-        for(int i = 0; i < blen && i < 22; i++) ui_rrect((u32)(44 + i * 24), 224, 16, 16, 8, C_TEXT);
+        ui_rrect(24, (u32)(kb_y0() - 110), W - 48, 64, 14, 0x1B242A);
+        for(int i = 0; i < blen && i < 22; i++) ui_rrect((u32)(44 + i * 24), (u32)(kb_y0() - 110 + 24), 16, 16, 8, C_TEXT);
         int kw = (int)W / 10;
         for(int r = 0; r < 4; r++)
             for(int c = 0; c < 10; c++){
                 char t[2] = { krow[r][c], 0 };
                 if(shift && t[0] >= 'a' && t[0] <= 'z') t[0] = (char)(t[0] - 32);
-                ui_rrect((u32)(c * kw + 3), (u32)(300 + r * 78), (u32)(kw - 6), 70, 10, 0x222B31);
+                ui_rrect((u32)(c * kw + 3), (u32)(kb_y0() + r * 78), (u32)(kw - 6), 70, 10, 0x222B31);
                 u32 tw = ui_text_w(t, 2);
-                ui_text((u32)(c * kw) + ((u32)kw - tw) / 2, (u32)(300 + r * 78 + 19), t, C_TEXT, 2);
+                ui_text((u32)(c * kw) + ((u32)kw - tw) / 2, (u32)(kb_y0() + r * 78 + 19), t, C_TEXT, 2);
             }
-        int y = 300 + 4 * 78;
+        int y = kb_y0() + 4 * 78;
         ui_rrect(3, (u32)y, (u32)(2 * kw - 6), 70, 10, shift ? ui_accent() : 0x2C373F);
         ui_text(3 + 12, (u32)y + 19, "Aa", shift ? 0x0B1014 : C_TEXT, 2);
         ui_rrect((u32)(2 * kw + 3), (u32)y, (u32)(4 * kw - 6), 70, 10, 0x222B31);
@@ -178,7 +189,7 @@ static int cred_input(int method, int x, int y, int down, int edge, int rel, cha
     (void)down;
     if(method == M_PIN && edge){
         for(int i = 0; i < 12; i++){
-            int c = i % 3, r = i / 3, kx = PIN_X0 + c * (PIN_KW + 12), ky = PIN_Y0 + r * (PIN_KH + 12);
+            int c = i % 3, r = i / 3, kx = PIN_X0 + c * (PIN_KW + 12), ky = pin_y0() + r * (PIN_KH + 12);
             if(!in(x, y, kx, ky, PIN_KW, PIN_KH)) continue;
             if(i < 9 || i == 10){ if(blen < 8){ buf[blen++] = i == 10 ? '0' : (char)('1' + i); buf[blen] = 0; } }
             else if(i == 9){ if(blen) buf[--blen] = 0; }
@@ -206,12 +217,12 @@ static int cred_input(int method, int x, int y, int down, int edge, int rel, cha
         int kw = (int)W / 10;
         for(int r = 0; r < 4; r++)
             for(int c = 0; c < 10; c++)
-                if(in(x, y, c * kw, 300 + r * 78, kw, 78) && blen < MAXSEC){
+                if(in(x, y, c * kw, kb_y0() + r * 78, kw, 78) && blen < MAXSEC){
                     char ch = krow[r][c];
                     if(shift && ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
                     buf[blen++] = ch; buf[blen] = 0; shift = 0; gui_damage_all();
                 }
-        int ky = 300 + 4 * 78;
+        int ky = kb_y0() + 4 * 78;
         if(in(x, y, 0, ky, 2 * kw, 78)){ shift = !shift; gui_damage_all(); }
         else if(in(x, y, 2 * kw, ky, 4 * kw, 78)){ if(blen < MAXSEC){ buf[blen++] = ' '; buf[blen] = 0; gui_damage_all(); } }
         else if(in(x, y, 6 * kw, ky, 2 * kw, 78)){ if(blen) buf[--blen] = 0; gui_damage_all(); }
@@ -246,8 +257,7 @@ static int slider_val(int x, int lo, int hi){
 static void setup_draw(void){
     bg();
     if(step > S_WELCOME && step != S_DONE){ ui_text(24, 52, "< Back", C_MUTED, 2); }
-    /* progress dots */
-    dots_row(step + 1, S_DONE + 1, 24);
+    if(!changing) dots_row(step + 1, S_DONE + 1, 24);          /* setup progress (not when changing the lock) */
     switch(step){
     case S_WELCOME:
         centered("Welcome to Am-Droid", 250, C_TEXT, 2);
@@ -303,6 +313,7 @@ static void setup_draw(void){
 static int setup_input(int x, int y, int down, int edge, int rel){
     char sec[MAXSEC + 3];
     int cont = edge && in(x, y, 24, (int)H - 120, (int)W - 48, 64);
+    if(edge && changing && step == S_METHOD && in(x, y, 0, 36, 160, 56)){ changing = 0; setup_on = 0; clear_entry(); gui_damage_all(); return 1; }
     if(edge && step > S_WELCOME && step != S_DONE && in(x, y, 0, 36, 160, 56)){
         step = step == S_CONFIRM ? S_SET : step - 1; clear_entry(); msg = ""; gui_damage_all(); return 0;
     }
@@ -348,7 +359,7 @@ static int setup_input(int x, int y, int down, int edge, int rel){
         }
         break;
     case S_DONE:
-        if(cont){ setup_on = 0; clear_entry(); gui_damage_all(); return 1; }
+        if(cont){ setup_on = 0; changing = 0; clear_entry(); gui_damage_all(); return 1; }
         break;
     }
     return 0;
@@ -376,7 +387,11 @@ static int auth_input(int x, int y, int down, int edge, int rel, u64 now){
     if(now < lock_until){ gui_damage_all(); return 0; }            /* locked out: redraw the countdown */
     char sec[MAXSEC + 3];
     if(!cred_input(lk_method(), x, y, down, edge, rel, sec)) return 0;
-    if(verify(sec)){ fails = 0; auth_on = 0; clear_entry(); msg = ""; memset(sec, 0, sizeof sec); gui_damage_all(); return 1; }
+    if(verify(sec)){
+        fails = 0; auth_on = 0; clear_entry(); msg = ""; memset(sec, 0, sizeof sec); gui_damage_all();
+        if(changing){ setup_on = 1; step = S_METHOD; return 0; }          /* verified: now choose the new lock */
+        return 1;
+    }
     clear_entry();
     if(++fails >= MAX_FAILS){ fails = 0; lock_until = now + LOCKOUT_S * 100; msg = ""; }
     else msg = lk_method() == M_PIN ? "Wrong PIN" : lk_method() == M_PATTERN ? "Wrong pattern" : "Wrong password";

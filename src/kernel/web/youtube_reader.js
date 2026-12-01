@@ -112,13 +112,16 @@ if(vd){
   walk(data, 0);
   /* no player data, but the address has the video id: Play works anyway */
   html += playerHtml(vid, '') +
+          (w.__scriptErr ? '<p style="color:' + C.red + '">Page data script failed: ' + esc(String(w.__scriptErr)) + '</p>' : '') +
           '<h2 style="color:' + C.fg + '">YouTube sent no details for this video</h2>' +
           '<p style="color:' + C.dim + '">The page arrived without its player data, but the address has the video id, so the video plays anyway.</p>' +
           list(vids.slice(0, 15), narrow ? 140 : 168, narrow ? 79 : 94);
 } else if(path === '/results'){
   walk(data, 0);
   title = query + ' - YouTube';
-  html += '<p style="color:' + C.dim + '">' + vids.length + ' videos for "' + esc(query) + '"</p>' +
+  html += (w.__scriptErr ? '<p style="color:' + C.red + '">Page data script failed: ' + esc(String(w.__scriptErr)) + '</p>' : '') +
+          (vids.length ? '' : '<p style="color:' + C.dim + ';font-size:12px">data ' + typeof w.ytInitialData + ' (' + Object.keys(data).length + ' keys), scripts run ' + w.__ytRan + ', empty ' + w.__ytEmpty + '</p>') +
+          '<p style="color:' + C.dim + '">' + vids.length + ' videos for "' + esc(query) + '"</p>' +
           list(vids, narrow ? 160 : 280, narrow ? 90 : 158);
 } else {
   var cats = ['trending now', 'lofi beats', 'operating system from scratch', 'how computers work',
@@ -133,8 +136,10 @@ if(vd){
 }
 d.title = title;
 d.body.innerHTML = html;
-d.body.style = 'background:' + C.bg + ';color:' + C.fg + ';margin:16px';
-if(d.documentElement) d.documentElement.style = 'background:' + C.bg;
+/* YouTube's own stylesheet paints <html> and <body> white with !important, and the canvas takes <html>'s
+   background first: only an inline !important beats that (checked on the host renderer) */
+d.body.style = 'background:' + C.bg + ' !important;color:' + C.fg + ';margin:16px';
+if(d.documentElement) d.documentElement.style = 'background:' + C.bg + ' !important';
 function go(){ var q = d.getElementById('q'); var v = q && q.value; if(v) w.location.href = '/results?search_query=' + encodeURIComponent(v).replace(/%20/g, '+'); }
 var gb = d.getElementById('go'); if(gb) gb.addEventListener('click', go);
 var qb = d.getElementById('q'); if(qb) qb.addEventListener('keydown', function(e){ if(e.key === 'Enter') go(); });

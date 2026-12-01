@@ -7,4 +7,7 @@ int gui_run(void);
 
 /* The login screen: lists the accounts, signs one in with no password. 0 when signed in. */
 int gui_login(void);
+
+/* A system service (telephony, for one) changed what should be on the screen. */
+void gui_damage_all(void);
 #endif

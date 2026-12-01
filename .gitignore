@@ -13,6 +13,7 @@ out/*
 !out/qa/
 out/qa/*
 !out/qa/boot.sh
+!out/qa/touch.sh
 !out/qa/qa.py
 !out/qa/webtest/
 out/qa/webtest/*

@@ -40,8 +40,9 @@ int  win_is_max(int a){ return is_max[a]; }
 /* The screen above the taskbar: what maximized and snapped windows fill. */
 static rect_t work_area(void){
 #ifdef PHONE
-    /* On a phone an app fills the screen between the status bar and the nav pill. */
-    return (rect_t){ 0, PHONE_STATUS_H, (u32)scr_w, (u32)(scr_h - PHONE_STATUS_H - 8) };
+    /* On a phone an app fills the screen between the status bar and the gesture area the
+     * nav pill lives in. */
+    return (rect_t){ 0, PHONE_STATUS_H, (u32)scr_w, (u32)(scr_h - PHONE_STATUS_H - PHONE_NAV_H) };
 #else
     /* Below the Dynamic Island (top 14 + height 44 + gap) and above the taskbar. */
     return (rect_t){ 0, 72, (u32)scr_w, (u32)(scr_h - 48 - 2 * 12 - 8 - 72) };
@@ -65,6 +66,9 @@ rect_t win_rect_of(int a){ return rects[a]; }
 rect_t win_body(int a){
     rect_t r = rects[a];
 #ifdef PHONE
+    /* An app that draws its own bars (the Phone app) gets the whole window; the others sit
+     * under the shell's title bar with a margin, as a desktop window does. */
+    if(a >= 0 && a < UI_MAX_APPS && ui_apps[a] && ui_apps[a]->nochrome) return r;
     return (rect_t){ r.x + 8, r.y + PHONE_BAR_H, r.w - 16, r.h - PHONE_BAR_H - 8 };
 #else
     return (rect_t){ r.x + UI_PAD, r.y + UI_TITLE_H + 12, r.w - 2 * UI_PAD, r.h - UI_TITLE_H - 12 - UI_PAD };
@@ -264,15 +268,33 @@ static int hot_button(int a, rect_t r){
 static void chrome(int a, rect_t r, int focused, int with_body){
     if(!fb_clip_hits((i32)r.x, (i32)r.y, (i32)r.w + SHADOW_X, (i32)r.h + SHADOW_Y)) return;
     int hot_k = with_body ? hot_button(a, r) : -1;
-    /* the shadow: only its right and bottom edges show past the window */
-    fb_set_clip(r.x + r.w - 16, r.y, 16 + SHADOW_X, r.h + SHADOW_Y);
-    ui_rrect(r.x + SHADOW_X, r.y + SHADOW_Y, r.w, r.h, 16, C_SHADOW);
-    fb_set_clip(r.x, r.y + r.h - 16, r.w, 16 + SHADOW_Y);
-    ui_rrect(r.x + SHADOW_X, r.y + SHADOW_Y, r.w, r.h, 16, C_SHADOW);
-    fb_clear_clip();
-    if(!ui_glass_panel(r.x, r.y, r.w, r.h, 16)){
+    /* An app that fills the screen itself gets no surface and no shadow under it: it would
+     * only be painted over, and the shadow would reach into the gesture strip. */
+    int bare = ui_apps[a] && ui_apps[a]->nochrome;
+#ifndef PHONE
+    bare = 0;
+#endif
+    if(!bare){
+        /* the shadow: only its right and bottom edges show past the window */
+        fb_set_clip(r.x + r.w - 16, r.y, 16 + SHADOW_X, r.h + SHADOW_Y);
+        ui_rrect(r.x + SHADOW_X, r.y + SHADOW_Y, r.w, r.h, 16, C_SHADOW);
+        fb_set_clip(r.x, r.y + r.h - 16, r.w, 16 + SHADOW_Y);
+        ui_rrect(r.x + SHADOW_X, r.y + SHADOW_Y, r.w, r.h, 16, C_SHADOW);
+        fb_clear_clip();
+#ifdef PHONE
+        /* Glass is for something floating over what is behind it. A phone app fills the
+         * screen, so there is nothing behind it but the home screen, and making it
+         * see-through only leaves the app's own text sitting on a ghost of the app grid.
+         * The dock, the app drawer and the overview still use glass, because those really
+         * do float. */
         ui_rrect(r.x, r.y, r.w, r.h, 16, C_WIN);
         ui_rrect(r.x, r.y, r.w, 1, 0, C_WIN_EDGE);
+#else
+        if(!ui_glass_panel(r.x, r.y, r.w, r.h, 16)){
+            ui_rrect(r.x, r.y, r.w, r.h, 16, C_WIN);
+            ui_rrect(r.x, r.y, r.w, 1, 0, C_WIN_EDGE);
+        }
+#endif
     }
 
     const app_t *app = ui_apps[a];

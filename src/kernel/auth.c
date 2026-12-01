@@ -112,7 +112,9 @@ static void derive(const u8 salt[16], const char *pass, u8 out[32]){
 /* ---------- reading and writing the databases ---------- */
 static char *read_db(const char *name, u32 *len){
     u32 size = 0;
-    if(fat32_read_path(name, NULL, 0, &size) != 0) return NULL;
+    console_printf("[auth] read_db %s\n", name);
+    if(fat32_read_path(name, NULL, 0, &size) != 0){ console_printf("[auth] %s not found\n", name); return NULL; }
+    console_printf("[auth] %s size %u\n", name, size);
     if(size > DB_MAX) return NULL;
     char *db = kmalloc(size + 1);
     if(!db) return NULL;
@@ -219,6 +221,7 @@ static int save_users(void){
         out[n++] = '\n';
     }
     int rc = fat32_write_file("USERS.DB", out, (u32)n);
+    console_printf("[auth] save_users rc=%d\n", rc);
     kfree(out);
     return rc;
 }
@@ -242,6 +245,7 @@ static int save_perms(void){
         out[n++] = '\n';
     }
     int rc = fat32_write_file("PERMS.DB", out, (u32)n);
+    console_printf("[auth] save_perms rc=%d\n", rc);
     kfree(out);
     return rc;
 }
@@ -296,6 +300,18 @@ const char *auth_name(void){ return current < 0 ? "nobody" : users[current].name
 
 /* ---------- public API ---------- */
 
+static int first_used_user(void){
+    for(int i = 0; i < MAX_USERS; i++) if(users[i].used) return i;
+    return -1;
+}
+
+static void set_empty_password(int i){
+    u64 t = salt_seed();
+    for(int k = 0; k < 16; k++){ users[i].salt[k] = (u8)(t >> ((k % 8) * 8)); t = t * 6364136223846793005ULL + 1; }
+    derive(users[i].salt, "", users[i].hash);        /* empty password */
+    users[i].kdf = KDF_PBKDF2;
+}
+
 static void first_boot_setup(void){
     /* No persistent disk, so accounts can't survive a reboot: auto-create a
      * passwordless root instead of prompting, and let the GUI log straight in.
@@ -304,22 +320,44 @@ static void first_boot_setup(void){
     for(; i < MAX_USERS; i++) if(!users[i].used) break;
     copy(users[i].name, "root", sizeof users[i].name);
     users[i].uid = 0;
-    u64 t = salt_seed();
-    for(int k = 0; k < 16; k++){ users[i].salt[k] = (u8)(t >> ((k % 8) * 8)); t = t * 6364136223846793005ULL + 1; }
-    derive(users[i].salt, "", users[i].hash);        /* empty password */
-    users[i].kdf = KDF_PBKDF2;
+    boot_log("[auth] hashing root password\n");
+    set_empty_password(i);
+    boot_log("[auth] root hashed\n");
     users[i].used = 1;
+    boot_log("[auth] saving users...\n");
     save_users();
+    boot_log("[auth] users saved\n");
     ensure_perm("USERS.DB", 0, 0600);
     ensure_perm("PERMS.DB", 0, 0600);
+    boot_log("[auth] saving perms...\n");
     save_perms();
-    console_puts("Created a passwordless root account (set one with 'passwd').\n");
+    boot_log("[auth] perms saved\n");
+    boot_log("Created a passwordless root account (set one with 'passwd').\n");
 }
 
 void auth_init(void){
+    boot_log("[auth] loading users\n");
     load_users();
+    console_printf("[auth] users loaded (%d)\n", count_users());
+    boot_log("[auth] loading perms\n");
     load_perms();
-    if(count_users() == 0) first_boot_setup();
+    boot_log("[auth] perms loaded\n");
+    if(count_users() == 0){
+        first_boot_setup();
+    } else {
+        /* The GUI logs straight in only when an account has an empty password.
+           A half-written or stale USERS.DB can leave a hash that accepts no
+           password, which strands the machine on a login screen with no way in.
+           Make the first account passwordless again so boot always continues. */
+        int i = first_used_user();
+        u8 h[32];
+        derive_kdf(users[i].kdf, users[i].salt, "", h);
+        if(memcmp(h, users[i].hash, 32) != 0){
+            boot_log("[auth] resetting first account to passwordless\n");
+            set_empty_password(i);
+            save_users();
+        }
+    }
 }
 
 int auth_login(const char *name, const char *pass){

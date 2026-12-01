@@ -20,4 +20,6 @@ int fat32_mount_usb(void);     /* use the FAT32 file system on the USB disk */
 int fat32_mount_boot(void);    /* back to the boot disk */
 int fat32_on_usb(void);
 int fat32_recover(void);     /* frees clusters that no file uses (after a crash); count or -1 */
+int fat32_format_sd(void);   /* lay a fresh FAT32 on the SD card; 0 on success */
+int fat32_autoformat_sd(void); /* clear the SD card on first boot if its FAT is unusable/full */
 #endif
