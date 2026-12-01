@@ -239,6 +239,11 @@ void osk_show(int on){
     if(on == want_visible) return;
     want_visible = on;
     anim_at = timer_ticks();
+#ifdef PHONE
+    /* The shell's app bar shows whether the keyboard is up, and it is nowhere near the
+     * keyboard, so it has to be told to paint itself again. */
+    gui_damage(0, PHONE_STATUS_H, sw, PHONE_BAR_H);
+#endif
     if(on){
         if(!visible){
             visible = 1;
