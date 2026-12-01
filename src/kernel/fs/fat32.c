@@ -123,20 +123,25 @@ static u32 fat_next(u32 c){
     return val & 0x0FFFFFFF;
 }
 
-static void read_cluster(u32 c, u8 *dst){
+/* Returns 0 on success, -1 if any sector read fails (dst left unmodified). */
+static int read_cluster(u32 c, u8 *dst){
     u32 lba = cluster_to_lba(c);
     for(u32 i=0;i<sectors_per_cluster;i++){
-        read_sector(lba+i);
+        if(read_sector(lba+i)!=0) return -1;
         memcpy(dst + i*512, sector_buf, 512);
     }
+    return 0;
 }
 
 int fat32_list_root(void (*cb)(const char*,int,u32)){
     /* iterate root cluster chain */
-    u32 c = root_cluster;
+    if(!mounted) return -1;                 /* nothing mounted: don't walk a bogus FAT */
+    if(!sectors_per_cluster) return -1;     /* defensive: never size/zero-loop on garbage */
+    u32 c = root_cluster, guard = 0;
     u8 *buf = kmalloc(sectors_per_cluster*512);
-    while(c < 0x0FFFFFF8){
-        read_cluster(c, buf);
+    if(!buf) return -1;                     /* never memcpy into a null/wild pointer */
+    while(c < 0x0FFFFFF8 && guard++ <= total_clusters){
+        if(read_cluster(c, buf)!=0){ kfree(buf); return -1; }
         /* directory entries: 32 bytes each */
         u32 entries = sectors_per_cluster*512/32;
         for(u32 i=0;i<entries;i++){
@@ -168,8 +173,8 @@ int fat32_read_file(const char *name, void *buf, u32 max, u32 *out_size){
     u8 *clbuf = kmalloc(sectors_per_cluster*512);
     /* find entry */
     u32 first_cluster=0; u32 fsize=0; int found=0;
-    u32 cc = root_cluster;
-    while(cc < 0x0FFFFFF8 && !found){
+    u32 cc = root_cluster, guard = 0;
+    while(cc < 0x0FFFFFF8 && !found && guard++ <= total_clusters){
         read_cluster(cc, clbuf);
         u32 entries = sectors_per_cluster*512/32;
         for(u32 i=0;i<entries;i++){
@@ -194,8 +199,8 @@ int fat32_read_file(const char *name, void *buf, u32 max, u32 *out_size){
     /* read clusters */
     u32 toread = fsize; if(toread>max) toread=max;
     u32 done=0;
-    cc = first_cluster;
-    while(cc < 0x0FFFFFF8 && done < toread){
+    cc = first_cluster; guard = 0;
+    while(cc < 0x0FFFFFF8 && done < toread && guard++ <= total_clusters){
         read_cluster(cc, clbuf);
         u32 chunk = sectors_per_cluster*512;
         if(chunk > toread-done) chunk = toread-done;
@@ -235,11 +240,150 @@ static int fat_set(u32 c, u32 val){
 static u32 fat_get(u32 c){ return fat_next(c); }
 
 static void fat_free_chain(u32 c){
-    while(c >= 2 && c < 0x0FFFFFF8){
+    u32 guard = 0;                          /* a corrupt FAT chain may loop: bound the walk */
+    while(c >= 2 && c < 0x0FFFFFF8 && guard++ <= total_clusters){
         u32 nxt = fat_get(c);
         fat_set(c, 0);
         c = nxt;
     }
+}
+
+/* ======================= formatting =======================
+   Lays down a fresh FAT32 file system on a block device (whole disk at sector 0).
+   Used only for an SD card on first boot, when its FAT is unusable or has no free
+   clusters (so the system cannot save the accounts it creates). */
+
+static int fat_alloc_chain(u32 n, u32 *first);   /* defined below */
+
+static u8 fmt_zero[4096];                 /* zeros, written 8 sectors at a time */
+
+static int fmt_fill(u32 lba, u32 n){
+    for(u32 i = 0; i < n; ){
+        u32 k = n - i; if(k > 8) k = 8;
+        if(vol_write(lba + i, k, fmt_zero) != 0) return -1;
+        i += k;
+    }
+    return 0;
+}
+
+static blkdev_t *find_sd(void){
+    for(int i = 0; i < blk_count(); i++){
+        blkdev_t *d = blk_get(i);
+        if(d && d->name[0] == 's' && d->name[1] == 'd') return d;
+    }
+    return 0;
+}
+
+static int format_whole_disk(blkdev_t *d){
+    u64 total = d->sectors;
+    if(total < 4096) return -1;
+    u32 spc = 1;
+    while(total / (u64)spc > 2600000u && spc < 128) spc <<= 1;
+    u32 reserved = 32, numf = 2, fat_sz = 0, data_start = 0, clusters = 0;
+    for(int i = 0; i < 8; i++){
+        u64 tmp = total - reserved - (u64)numf * fat_sz;
+        clusters = (u32)(tmp / spc);
+        u32 need = (u32)((((u64)(clusters + 2)) * 4 + 511) / 512);
+        if(need == fat_sz) break;
+        fat_sz = need;
+    }
+    data_start = reserved + numf * fat_sz;
+    clusters = (u32)((total - data_start) / spc);
+    if(!fat_sz || clusters < 64) return -1;
+
+    on_usb = 0; vol_dev = d; vol_start = 0;
+
+    u8 b[512];
+    memset(b, 0, 512);
+    b[0] = 0xEB; b[1] = 0x58; b[2] = 0x90;
+    memcpy(b + 3, "AMDROID ", 8);
+    b[11] = 0; b[12] = 2;                       /* 512 bytes a sector */
+    b[13] = (u8)spc;
+    b[14] = (u8)reserved; b[15] = (u8)(reserved >> 8);
+    b[16] = (u8)numf;
+    b[21] = 0xF8;                               /* media descriptor */
+    b[24] = 63; b[26] = 255;                    /* geometry (cosmetic) */
+    *(u32*)(b + 32) = (u32)total;               /* total 32-bit sectors */
+    *(u32*)(b + 36) = fat_sz;
+    *(u32*)(b + 44) = 2;                        /* root cluster */
+    *(u16*)(b + 48) = 1;                        /* FSInfo sector */
+    *(u16*)(b + 50) = 6;                        /* backup boot sector */
+    b[64] = 0x80; b[66] = 0x29;
+    *(u32*)(b + 67) = 0x414D4452;               /* volume serial */
+    memcpy(b + 71, "AMDROID    ", 11);
+    memcpy(b + 82, "FAT32   ", 8);
+    b[510] = 0x55; b[511] = 0xAA;
+
+    u8 f[512];
+    memset(f, 0, 512);
+    *(u32*)(f + 0) = 0x41615252;
+    *(u32*)(f + 484) = 0x61417272;
+    *(u32*)(f + 488) = clusters - 1;            /* free clusters (cluster 2 is the root) */
+    *(u32*)(f + 492) = 3;                       /* next free: after the root directory */
+    *(u32*)(f + 508) = 0xAA550000;
+
+    if(vol_write(0, 1, b) != 0) return -1;      /* BPB */
+    if(vol_write(6, 1, b) != 0) return -1;      /* backup BPB */
+    if(vol_write(1, 1, f) != 0) return -1;      /* FSInfo */
+    if(vol_write(7, 1, f) != 0) return -1;      /* backup FSInfo */
+
+    for(u32 i = 0; i < numf; i++)
+        if(fmt_fill(reserved + i * fat_sz, fat_sz) != 0) return -1;  /* mark every cluster free */
+
+    u8 fat0[512];
+    memset(fat0, 0, 512);
+    *(u32*)(fat0 + 0) = 0x0FFFFFF8;              /* media */
+    *(u32*)(fat0 + 4) = 0x0FFFFFFF;              /* reserved */
+    *(u32*)(fat0 + 8) = 0x0FFFFFFF;              /* cluster 2: the root directory (must be used) */
+    for(u32 i = 0; i < numf; i++)
+        if(vol_write(reserved + i * fat_sz, 1, fat0) != 0) return -1;
+
+    if(fmt_fill(data_start, spc) != 0) return -1;   /* empty root directory */
+
+    /* A volume label entry in the root directory, matching the boot sector.
+       fsck.fat warns when the two disagree; readers skip 0x08 entries. */
+    u8 lbl[512];
+    memset(lbl, 0, 512);
+    memcpy(lbl, "AMDROID    ", 11);
+    lbl[11] = 0x08;
+    if(vol_write(data_start, 1, lbl) != 0) return -1;
+
+    vol_flush();
+    return 0;
+}
+
+int fat32_format_sd(void){
+    blkdev_t *d = find_sd();
+    if(!d) return -1;
+    console_printf("[fat] clearing SD card %s (%u MB)\n", d->name, (u32)(d->sectors / 2048));
+    if(format_whole_disk(d) != 0 || mount_volume() != 0){
+        console_puts("[fat] clearing the SD card failed\n");
+        return -1;
+    }
+    console_puts("[fat] SD card cleared\n");
+    return 0;
+}
+
+/* On first boot, if an SD card is the volume and its FAT is unusable or full, lay
+   down a fresh one so the system can save its files. */
+int fat32_autoformat_sd(void){
+    blkdev_t *sd = find_sd();
+    if(!sd) return 0;
+    if(mounted){
+        if(vol_dev && vol_dev->name[0] == 's' && vol_dev->name[1] == 'd'){
+            u32 tmp;
+            /* The root directory must own its cluster. A FAT that marks it free
+               is damaged (an earlier build could hand it out for a file). */
+            if(fat_next(root_cluster) == 0){
+                console_puts("[fat] root directory cluster is free: the SD's FAT is damaged\n");
+                return fat32_format_sd();
+            }
+            if(fat_alloc_chain(1, &tmp) == 0){ fat_free_chain(tmp); return 0; }  /* healthy */
+        } else {
+            return 0;                           /* a different disk holds the volume */
+        }
+    }
+    return fat32_format_sd();
 }
 
 /* Allocates a chain of n clusters. Returns 0 and the first cluster. */
@@ -296,9 +440,9 @@ static int dir_has_found, dir_has_free;
    Extends the directory with a new cluster when it is full. */
 static int dir_scan_in(u32 start, const u8 n83[11]){
     dir_has_found = dir_has_free = 0;
-    u32 c = start, last = 0;
+    u32 c = start, last = 0, guard = 0;
     u32 per = sectors_per_cluster * 512 / 32;
-    while(c >= 2 && c < 0x0FFFFFF8){
+    while(c >= 2 && c < 0x0FFFFFF8 && guard++ <= total_clusters){
         for(u32 s = 0; s < sectors_per_cluster; s++){
             u32 lba = cluster_to_lba(c) + s;
             if(read_sector(lba) != 0) return -1;
@@ -445,8 +589,8 @@ static int delete_entry(void){
 /* Looks for an 8.3 name in one directory. Returns 1 and a copy of the entry,
    0 if absent, -1 on a disk error. */
 static int dir_lookup(u32 dir, const u8 n83[11], u8 out[32]){
-    u32 c = dir;
-    while(c >= 2 && c < 0x0FFFFFF8){
+    u32 c = dir, guard = 0;
+    while(c >= 2 && c < 0x0FFFFFF8 && guard++ <= total_clusters){
         for(u32 s = 0; s < sectors_per_cluster; s++){
             if(read_sector(cluster_to_lba(c) + s) != 0) return -1;
             for(u32 i = 0; i < 512 / 32; i++){
@@ -490,8 +634,8 @@ int fat32_read_path(const char *path, void *buf, u32 max, u32 *out_size){
             if(out_size) *out_size = fsize;
             u32 toread = fsize < max ? fsize : max;
             u32 done = 0;
-            u32 c = first;
-            while(c >= 2 && c < 0x0FFFFFF8 && done < toread){
+            u32 c = first, guard = 0;
+            while(c >= 2 && c < 0x0FFFFFF8 && done < toread && guard++ <= total_clusters){
                 u8 *clbuf = kmalloc(sectors_per_cluster * 512);
                 if(!clbuf) return -1;
                 read_cluster(c, clbuf);
@@ -531,8 +675,8 @@ int fat32_open(const char *path, fat32_file_t *f){
             u32 n = (f->size + f->cluster_bytes - 1) / f->cluster_bytes;
             f->chain = kmalloc((n ? n : 1) * sizeof(u32));
             if(!f->chain) return -1;
-            u32 c = first, k = 0;
-            while(c >= 2 && c < 0x0FFFFFF8 && k < n){ f->chain[k++] = c; c = fat_next(c); }
+            u32 c = first, k = 0, guard = 0;
+            while(c >= 2 && c < 0x0FFFFFF8 && k < n && guard++ <= total_clusters){ f->chain[k++] = c; c = fat_next(c); }
             f->nclusters = k;
             return 0;
         }
@@ -668,8 +812,8 @@ int fat32_list_path(const char *path, void (*cb)(const char *name, int is_dir, u
     }
     u8 *buf = kmalloc(sectors_per_cluster * 512);
     if(!buf) return -1;
-    u32 c = cl;
-    while(c >= 2 && c < 0x0FFFFFF8){
+    u32 c = cl, guard = 0;
+    while(c >= 2 && c < 0x0FFFFFF8 && guard++ <= total_clusters){
         read_cluster(c, buf);
         u32 entries = sectors_per_cluster * 512 / 32;
         for(u32 i = 0; i < entries; i++){

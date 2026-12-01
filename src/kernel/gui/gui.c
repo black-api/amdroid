@@ -12,13 +12,16 @@
 #include "amdroid/sched.h"
 #include "amdroid/pkg.h"
 #include "amdroid/fuss.h"
+#include "amdroid/tel.h"
 #include "gui_internal.h"
 #include "amdroid/acpi.h"
 
 static int start_open = 0;
 static int rs_app = -1, rs_gx = 0, rs_gy = 0;      /* a window being resized, and the grab offset */
+#ifndef PHONE
 static int last_title_app = -1;                    /* for double-clicks on a title bar */
 static u64 last_title_at = 0;
+#endif
 static int drag_px = 0, drag_py = 0;               /* where a title-bar drag started */
 static u64 start_opened_at = 0;      /* when the Start menu opened, for its slide */
 static int hov_item = -1;
@@ -128,6 +131,7 @@ static void close_all(void);
 static void gui_power(int restart){
     close_all();
     prefs_flush();
+    tel_flush();                      /* contacts, the call log and the call settings */
     u32 sw = fb_width(), sh = fb_height();
     fb_clear_base_clip(); fb_clear_clip();
     ui_fill((rect_t){ 0, 0, sw, sh }, 0x0B0F12);
@@ -424,6 +428,11 @@ static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next
         pn_close_outside(now);                       /* a click elsewhere closes it, and still does its job */
     }
 #ifdef PHONE
+    if(phone_call_wants_screen()){                  /* the call screen owns every press */
+        phone_call_click((rect_t){ 0, PHONE_STATUS_H, (u32)sw, (u32)fb_height() - PHONE_STATUS_H }, x, y);
+        gui_damage_all();
+        return;
+    }
     if(ph_recents_active()) return;                 /* the overview decides on release, not on press */
     if(ph_press(x, y, now, win_top_app())) return;    /* shell: back, status, empty home */
 #endif
@@ -478,6 +487,14 @@ static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next
         return;
     }
     desk_select(-1);
+#ifdef PHONE
+    /* A phone window has no chrome: no close, maximize or minimize button, no resize
+     * corner and no title bar to drag. Leaving those hit tests in place stole the top of
+     * every app (and the top right corner closed it), which is wrong on a phone and
+     * plainly wrong for an app that draws its own bar there. The shell's gestures do
+     * this job instead. */
+    win_focus(a);
+#else
     rect_t r = win_rect_of(a);
     if(ui_contains(win_close_button(a), x, y)){ win_close_app(a); return; }
     if(ui_contains(win_max_button(a), x, y)){ win_focus(a); win_toggle_max(a); return; }
@@ -503,6 +520,7 @@ static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next
         win_drag_dy = y - (int)r.y;
         return;
     }
+#endif
     const app_t *app = ui_apps[a];
     if(app->click){
         if(touch_mode && (app->scroll || app->scroll_px)){
@@ -522,8 +540,17 @@ static void compose(box_t box, u64 now, const item_t *it, int n, rect_t bar, int
     /* a window that covers the whole box hides the wallpaper, the icons and the windows under it */
     int from = win_cover(box.x0, box.y0, box.x1, box.y1, now);
 #ifdef PHONE
-    if(ph_locked()){
+    if(phone_call_wants_screen()){
+        /* A call has to be answerable whatever was on the screen, including the lock
+         * screen, so the shell draws the call itself. Only the call's own controls are
+         * reachable while it is up: the phone stays locked underneath. */
+        phone_call_draw((rect_t){ 0, PHONE_STATUS_H, sw, (u32)fb_height() - PHONE_STATUS_H });
+        ph_draw_status();
+    } else if(ph_locked()){
         ph_draw_lock();                              /* the lock screen: wallpaper, big clock, swipe-up hint */
+    } else if(ph_drawer_active()){
+        ph_draw_drawer();                            /* every app, A to Z */
+        ph_draw_status();
     } else if(ph_recents_active()){
         /* the app overview fills the whole screen with its glass sheet and cached previews, so the
          * wallpaper, the home icons and every open app window underneath are hidden: don't redraw
@@ -690,7 +717,8 @@ int gui_run(void){
 #ifdef PHONE
         {
             int in_bar = win_top_app() >= 0 && my >= PHONE_STATUS_H && my < PHONE_STATUS_H + PHONE_BAR_H;
-            int act = (osk_visible() && !in_bar) ? 0 : ph_update(mx, my, held & 1, now, win_top_app());
+            int act = (phone_call_wants_screen() || (osk_visible() && !in_bar))
+                      ? 0 : ph_update(mx, my, held & 1, now, win_top_app());
             if(act == 1){ osk_show(0); for(int a = 0; a < UI_MAX_APPS; a++) if(ui_apps[a] && win_is_open(a)) win_minimize(a); }
             else if(act == 2) pn_toggle(PN_NC, now);
             else if(act == 3){ osk_show(0); if(win_top_app() >= 0) win_minimize(win_top_app()); } /* back backgrounds the app; recents closes it */
@@ -777,6 +805,7 @@ int gui_run(void){
         /* every layer reports what changed since it was last drawn */
         dict_tick(&next_vt);
         if(next_vt) break;
+        tel_tick();                   /* audio and signalling for a call, and the saved phone data */
 #ifdef PHONE
         ph_tick();
         ph_damage();

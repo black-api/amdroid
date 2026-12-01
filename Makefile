@@ -134,6 +134,8 @@ C_SRCS = \
  src/kernel/net/wpa_sm.c \
  src/kernel/net/ccmp.c \
  src/kernel/net/net.c \
+ src/kernel/tel/tel.c \
+ src/kernel/tel/telstore.c \
  src/kernel/crypto/sha256.c \
  src/kernel/crypto/sha1.c \
  src/kernel/crypto/aes.c \

@@ -11,8 +11,8 @@
 extern int browser_adblock, browser_sort_downloads;     /* apps/browser.c */
 
 /* P_DEVELOPER must stay last: it is shown only when Developer Mode is on. */
-enum { P_APPEARANCE, P_ISLAND, P_DOCK, P_WIDGETS, P_SOUND, P_BROWSER, P_NETWORK, P_ABOUT, P_DEVELOPER, P_N };
-static const char *PAGE_NAME[P_N] = { "Appearance", "Dynamic Island", "Dock", "Widgets", "Sound & screen", "Browser", "Network", "About", "Developer" };
+enum { P_APPEARANCE, P_ISLAND, P_DOCK, P_WIDGETS, P_SOUND, P_BROWSER, P_NETWORK, P_ABOUT, P_LOCK, P_DEVELOPER, P_N };
+static const char *PAGE_NAME[P_N] = { "Appearance", "Dynamic Island", "Dock", "Widgets", "Sound & screen", "Browser", "Network", "About", "Lock", "Developer" };
 static int npages(void){ return ui_prefs.dev_mode ? P_N : P_N - 1; }   /* hide Developer unless unlocked */
 
 static int page = P_APPEARANCE;
@@ -296,6 +296,25 @@ static void page_about(ctx_t *c){
     else if(dev_taps > 0){ char m[48] = "Tap Build number "; char n[8]; ui_num((u32)(7 - dev_taps), n); ui_cat(m, n); ui_cat(m, " more times."); note(c, m); }
 }
 
+#ifdef PHONE
+const char *lk_method_name(void); void lk_start_change(void); void ph_lock_now(void);   /* lockscreen.c / phone.c */
+#endif
+/* Lock: the touch build's lock screen (PIN, pattern, password) */
+static void page_lock(ctx_t *c){
+    heading(c, "LOCK SCREEN");
+#ifdef PHONE
+    char m[48] = "Current lock: "; ui_cat(m, lk_method_name());
+    note(c, m);
+    gap(c, 8);
+    if(button(c, "Change lock", 200)) lk_start_change();
+    note(c, "You confirm your current lock first.");
+    gap(c, 10);
+    if(button(c, "Lock now", 200)) ph_lock_now();
+#else
+    note(c, "Only the touch build has a lock screen.");
+#endif
+}
+
 /* Developer: the Android-style root / unlock toggles that reveal the Terminal. */
 static void page_developer(ctx_t *c){
     heading(c, "DEVELOPER OPTIONS");
@@ -321,6 +340,7 @@ static void page_body(ctx_t *c){
         case P_BROWSER: page_browser(c); break;
         case P_NETWORK: page_network(c); break;
         case P_ABOUT: page_about(c); break;
+        case P_LOCK: page_lock(c); break;
         case P_DEVELOPER: page_developer(c); break;
     }
 }

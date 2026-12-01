@@ -17,6 +17,7 @@ static void console_emit(char c){
 
 void console_putc(char c){ console_emit(c); }
 void console_puts(const char *s){ while(*s) console_emit(*s++); fbcon_flush(0); }
+void boot_log(const char *s){ console_puts(s); fbcon_flush(1); }
 
 static void utoa(char *buf, unsigned long long v, int base, int upper){
     const char *digits = upper?"0123456789ABCDEF":"0123456789abcdef";

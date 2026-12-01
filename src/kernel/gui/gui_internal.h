@@ -22,6 +22,7 @@ void osk_release(void);
 /* ---- phone.c: home screen and shell gestures (the touch build) ---- */
 #define PHONE_STATUS_H 40
 #define PHONE_BAR_H    56
+#define PHONE_NAV_H    18        /* the gesture strip the nav pill sits in */
 #ifdef PHONE
 void ph_init(u32 w, u32 h);
 void ph_damage(void);
@@ -41,12 +42,18 @@ void lk_begin_auth(void);
 void lk_draw(void);
 int  lk_input(int x, int y, int down, u64 now);
 void lk_reset(void);
+const char *lk_method_name(void);
+void lk_start_change(void);
+void ph_lock_now(void);
 void ph_draw_lock(void);
 void ph_draw_app_bar(int a);
 int  ph_press(int x, int y, u64 now, int top_app);
 int  ph_update(int x, int y, int down, u64 now, int top_app); /* 0 none, 1 home, 2 notifications, 3 back, 4 scroll, 100+app */
 int  ph_recents_active(void);
 void ph_draw_recents(void);
+int  ph_drawer_active(void);
+void ph_draw_drawer(void);
+void ph_draw_nav(void);                       /* the gesture strip at the bottom */
 void close_all_home(void);
 #endif
 

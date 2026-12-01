@@ -7,6 +7,7 @@
 #include "amdroid/sched.h"
 #include "amdroid/syscall.h"
 #include "amdroid/vm.h"
+#include "amdroid/serial.h"
 
 struct idt_entry {
     u16 offset_low;
@@ -69,6 +70,38 @@ void idt_init(void){
 
 static inline void outb8(u16 p, u8 v){ __asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p)); }
 
+/* Kernel-mode fault reporting must not touch anything that can fault again.
+ * console_printf -> console -> framebuffer -> memcpy can re-enter this handler
+ * on the same address before the halt, looping forever reprinting the line.
+ * Print over COM1 serial only (no framebuffer, no memcpy, no libc), and never
+ * recurse. */
+static volatile int in_kfault;
+
+static void kserial_str(const char *s){ while(*s) serial_putc(*s++); }
+
+static void kserial_hex(u64 v){
+    const char *d = "0123456789abcdef";
+    int started = 0;
+    kserial_str("0x");
+    for(int shift = 60; shift >= 0; shift -= 4){
+        int nib = (int)((v >> shift) & 0xF);
+        if(nib) started = 1;
+        if(started || shift == 0) serial_putc(d[nib]);
+    }
+}
+
+static void kfault_report(u64 vec, u64 rip, u64 addr){
+    if(in_kfault) return;                 /* nested fault while reporting: stay silent */
+    in_kfault = 1;
+    kserial_str("\nKERNEL ");
+    kserial_str(vec == 14 ? "PAGE FAULT" : "GP FAULT");
+    kserial_str(" at rip=");
+    kserial_hex(rip);
+    kserial_str(" addr=");
+    kserial_hex(addr);
+    kserial_str("\n");
+}
+
 /* Called from isr_common with the saved frame (see isr_stubs.asm). Returns the
  * frame to resume: normally the same one, but a switch may pick another
  * process's frame. Frame layout: 0..14 GPRs (r15 first), 15 vector,
@@ -129,8 +162,7 @@ u64 *isr_handler(u64 *frame){
                 break;
             }
             if(vec == 14 && vm_demand(vm_read_cr3(), cr2)) break;     /* the kernel touched a user heap page first (a system call) */
-            console_printf("KERNEL %s at rip=%p addr=%p\n",
-                           vec == 14 ? "PAGE FAULT" : "GP FAULT", (void*)frame[17], (void*)cr2);
+            kfault_report(vec, frame[17], cr2);                        /* serial-only, re-entrant-safe */
             for(;;) __asm__ volatile("cli; hlt");
         }
         default:

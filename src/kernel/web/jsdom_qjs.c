@@ -1426,6 +1426,13 @@ static void capture_error(const char *prefix){
     u32 k = 0;
     for(const char *p = prefix; p && *p && k + 1 < sizeof js_err; p++) js_err[k++] = *p;
     for(u32 i = 0; msg && msg[i] && k + 1 < sizeof js_err; i++) js_err[k++] = msg[i];
+    /* where it happened: the first line of the stack, "at <script>:LINE:COL" */
+    { JSValue st = JS_GetPropertyStr(ctx, e, "stack");
+      const char *ss = JS_IsString(st) ? JS_ToCString(ctx, st) : NULL;
+      if(ss){ u32 i = 0; while(ss[i] && ss[i] != '\n') i++; if(k + 2 < sizeof js_err){ js_err[k++] = ' '; }
+              for(u32 j = 0; j < i && k + 1 < sizeof js_err; j++) js_err[k++] = ss[j];
+              JS_FreeCString(ctx, ss); }
+      JS_FreeValue(ctx, st); }
     js_err[k] = 0;
     if(msg) JS_FreeCString(ctx, msg);
     JS_FreeValue(ctx, e);
@@ -1507,9 +1514,10 @@ void dom_run_scripts(void){
     JS_FreeValue(ctx, hv);
 
     int yt_reader = web_youtube_reader();
+    int yt_ran = 0, yt_empty = 0;                  /* reported to the YouTube reader (see __ytRan / __ytEmpty) */
     for(int i = 0; i < web_nscripts && web_js; i++){
         script_errs[i][0] = 0;
-        if(web_script_len[i] == 0) continue;
+        if(web_script_len[i] == 0){ yt_empty++; continue; }
         const char *sc = web_js + web_script_start[i];
         u32 sl = web_script_len[i];
         /* On YouTube, only run the inline data scripts that define ytInitialData / ytInitialPlayerResponse;
@@ -1522,11 +1530,26 @@ void dom_run_scripts(void){
             }
             if(!want) continue;
         }
+        yt_ran++;
+        if(yt_reader && yt_ran == 1){                 /* what the engine sees of the first data script (shown by the reader) */
+            JS_SetPropertyStr(ctx, g_global, "__ytHead", JS_NewStringLen(ctx, sc, sl < 90 ? sl : 90));
+            JS_SetPropertyStr(ctx, g_global, "__ytLen", JS_NewInt32(ctx, (int)sl));
+            JS_SetPropertyStr(ctx, g_global, "__ytTail", JS_NewStringLen(ctx, sc + (sl > 60 ? sl - 60 : 0), sl > 60 ? 60 : sl));
+        }
         if(run_js(sc, sl, "<script>") != 0){
+            capture_error("script: ");                  /* run_js leaves the message in the pending exception */
             u32 k = 0; for(; js_err[k] && k + 1 < sizeof script_errs[i]; k++) script_errs[i][k] = js_err[k]; script_errs[i][k] = 0;
+            /* the YouTube reader shows why its data script failed (nothing else displays script errors) */
+            if(yt_reader){
+                JSValue prev = JS_GetPropertyStr(ctx, g_global, "__scriptErr");
+                if(JS_IsUndefined(prev)) JS_SetPropertyStr(ctx, g_global, "__scriptErr", JS_NewString(ctx, js_err));
+                JS_FreeValue(ctx, prev);
+            }
         }
     }
     if(yt_reader){
+        JS_SetPropertyStr(ctx, g_global, "__ytRan", JS_NewInt32(ctx, yt_ran));
+        JS_SetPropertyStr(ctx, g_global, "__ytEmpty", JS_NewInt32(ctx, yt_empty));
         js_err[0] = 0;
         if(run_js(youtube_reader_js, (u32)sizeof youtube_reader_js - 1, "<youtube>") != 0) capture_error("YouTube reader: ");
     }
