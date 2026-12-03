@@ -1,4 +1,5 @@
-/* Two slide-up panels above the taskbar, on the right:
+/* The desktop's two panels (the phone's notification island is shade.c; only ui_date_text
+ * below is shared). Two slide-up panels above the taskbar, on the right:
  *  - Control Center: quick tiles (Network, Do Not Disturb, Animations, Dock, Widgets, Island),
  *    volume and brightness sliders, accent colour, next wallpaper and app shortcuts.
  *  - Notification Center: the time and date, Do Not Disturb, and every notification so far,
@@ -10,6 +11,7 @@
 #include "amdroid/timer.h"
 #include "amdroid/fb.h"
 
+#ifndef PHONE
 #define PN_W 420
 #define PN_H 600
 #define SLIDE_TICKS 12
@@ -82,6 +84,8 @@ static int short_app(int i){
     return app_by_icon(SHORT_ICONS[i]);               /* Terminal is a normal app now */
 }
 
+#endif /* !PHONE */
+
 /* ---- the numbers on the panels ---- */
 static int weekday(int y, int m, int d){                 /* 0 = Sunday */
     static const int t[12] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
@@ -102,6 +106,7 @@ void ui_date_text(char *out, u32 cap){
     ui_copy(out, s, cap);
 }
 
+#ifndef PHONE
 /* "now", "3m", "2h" ... for a notification that arrived at 'at'. */
 static void age_text(char *out, u64 at, u64 now){
     u64 s = now > at ? (now - at) / 100 : 0;
@@ -473,3 +478,4 @@ void pn_draw(rect_t bar, u32 sw, u64 now){
     if(which == PN_CC) draw_cc(R);
     else draw_nc(R, now);
 }
+#endif /* !PHONE */

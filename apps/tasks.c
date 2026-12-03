@@ -260,6 +260,8 @@ static int sel_index(void){
 /* ---- layout ---- */
 
 #define GRAPH_H   132
+/* a short window (800x600 desktop) gets low graphs, so the task list still has rows */
+static u32 graph_h(rect_t b){ return b.h < 460 ? 64 : GRAPH_H; }
 #define TABLE_ROW 40
 /* The 6-column layout needs ~680px (pid 70 + name >=140 + rss 120 + group rss 140 + cpu 100
  * + group cpu 110). Below that the name column collapses and collides with RSS, so a phone-width
@@ -267,9 +269,9 @@ static int sel_index(void){
 static int narrow_layout(rect_t b){ return b.w < 700; }
 static rect_t graph_rect(rect_t b, int which){
     u32 w = (b.w - 16) / 2;
-    return (rect_t){ b.x + (u32)which * (w + 16), b.y + 28, w, GRAPH_H };
+    return (rect_t){ b.x + (u32)which * (w + 16), b.y + 28, w, graph_h(b) };
 }
-static u32 toolbar_y(rect_t b){ return b.y + 28 + GRAPH_H + 16; }
+static u32 toolbar_y(rect_t b){ return b.y + 28 + graph_h(b) + 16; }
 static rect_t new_btn(rect_t b){
     if(narrow_layout(b)) return (rect_t){ b.x + b.w - 232, toolbar_y(b), 112, 40 };
     return (rect_t){ b.x + b.w - 380, toolbar_y(b), 180, 40 };
