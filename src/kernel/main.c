@@ -19,6 +19,12 @@
 #include "amdroid/auth.h"
 #include "amdroid/ext2.h"
 #include "amdroid/pci.h"
+#include "amdroid/blk.h"
+#include "amdroid/tpm.h"
+#include "amdroid/acpi.h"
+#include "amdroid/smp.h"
+#include "amdroid/wireless.h"
+#include "amdroid/iwlwifi.h"
 #include "amdroid/nic.h"
 #include "amdroid/net.h"
 #include "amdroid/vmm.h"
@@ -28,6 +34,7 @@ void shell_login(void);
 
 /* multiboot2 tag parsing for framebuffer */
 static void *fb_addr = NULL;
+static const void *mb_rsdp = NULL;     /* GRUB's copy of the ACPI RSDP (tag 14 or 15) */
 static u32 fb_pitch = 0, fb_w=0, fb_h=0, fb_bpp=0;
 
 static void parse_mb2(u32 magic, u32 mbi){
@@ -40,6 +47,7 @@ static void parse_mb2(u32 magic, u32 mbi){
         u32 type = *(u32*)p;
         u32 size = *(u32*)(p+4);
         if(size==0) break;
+        if((type == 14 || type == 15) && (!mb_rsdp || type == 15)) mb_rsdp = p + 8;   /* ACPI 1.0 / 2.0+ RSDP */
         if(type==8){ /* framebuffer tag */
             fb_addr = (void*)(u64)*(u64*)(p+8);
             fb_pitch = *(u32*)(p+16);
@@ -54,7 +62,7 @@ static void parse_mb2(u32 magic, u32 mbi){
 void kernel_main(u32 magic, u32 mbi){
     console_init();
     gdt_init();
-    console_puts("\n=== am-droid OS ===\n");
+    boot_log("\n=== am-droid OS ===\n");
     console_printf("multiboot magic: 0x%x\n", magic);
 
     parse_mb2(magic, mbi);
@@ -62,23 +70,31 @@ void kernel_main(u32 magic, u32 mbi){
     /* memory */
     pmm_init(mbi);
     heap_init();
-    console_puts("[heap] ready\n");
+    boot_log("[heap] ready\n");
 
     /* interrupts */
     idt_init();
     pic_init();
     timer_init(100);
     keyboard_init();
-    console_puts("[idt/pic/timer/kbd] ready\n");
+    boot_log("[idt/pic/timer/kbd] ready\n");
 
     /* enable interrupts */
     __asm__ volatile("sti");
 
     /* vfs */
     vfs_init();
-    console_puts("[vfs] ready\n");
-    if(fat32_init()==0) console_puts("[fat32] mounted\n");
-    else console_puts("[fat32] no disk\n");
+    boot_log("[vfs] ready\n");
+    acpi_init(mb_rsdp);               /* power off / reset / power button, and the CPU list */
+    smp_init();                       /* the other CPU cores, waiting for parallel jobs */
+    pci_init();                       /* before the disks: SATA and NVMe controllers are PCI devices */
+    blk_init();
+    tpm_init();                       /* TPM 1.2 / 2.0 on the TIS bus; no-op if there is none */
+    wireless_scan_pci();
+    iwlwifi_probe();                  /* Intel Wi-Fi (6000-series) foundation; no-op if not present */
+    if(fat32_init()==0) boot_log("[fat32] mounted\n");
+    else boot_log("[fat32] no disk\n");
+    fat32_autoformat_sd();        /* first boot: clear an unusable/full SD card */
 
     /* framebuffer: on QEMU's VGA, set the screen size (FB_W x FB_H, from the
      * build's GFXMODE; defaults to 1920x1080). */
@@ -97,25 +113,28 @@ void kernel_main(u32 magic, u32 mbi){
     /* framebuffer */
     console_printf("[fb] addr=%p pitch=%u w=%u h=%u bpp=%u\n", fb_addr, fb_pitch, fb_w, fb_h, fb_bpp);
     if(fb_addr){
-        vmm_map_region((u64)fb_addr, (u64)fb_addr, fb_w*fb_h*4 + 0x1000);
-        fb_init(fb_addr, fb_pitch, fb_w, fb_h, fb_bpp);
-        if(fb_ready()){
-            fbcon_init();
-            console_printf("[fb] %ux%u %ubpp OK\n", fb_width(), fb_height(), fb_bpp);
+        /* don't draw into a framebuffer whose pages couldn't all be mapped */
+        if(vmm_map_region((u64)fb_addr, (u64)fb_addr, fb_w*fb_h*4 + 0x1000) != 0){
+            boot_log("[fb] framebuffer map failed (out of page tables)\n");
+        } else {
+            fb_init(fb_addr, fb_pitch, fb_w, fb_h, fb_bpp);
+            if(fb_ready()){
+                fbcon_init();
+                console_printf("[fb] %ux%u %ubpp OK\n", fb_width(), fb_height(), fb_bpp);
+            }
+            else boot_log("[fb] init failed (bpp?)\n");
         }
-        else console_puts("[fb] init failed (bpp?)\n");
     } else {
-        console_puts("[fb] no framebuffer (text mode)\n");
+        boot_log("[fb] no framebuffer (text mode)\n");
     }
 
     /* scheduler */
     sched_init();
-    console_puts("[sched] ready\n");
+    boot_log("[sched] ready\n");
 
-    console_puts("\nType 'help' for commands.\n");
+    boot_log("\nType 'help' for commands.\n");
 
-    if(ext2_mount() == 0) console_puts("[ext2] mounted on the secondary disk\n");
-    pci_init();
+    if(ext2_mount() == 0) boot_log("[ext2] mounted on the secondary disk\n");
     extern int xhci_init(void);
     xhci_init();
     if(nic_init() == 0){
@@ -128,12 +147,20 @@ void kernel_main(u32 magic, u32 mbi){
         }
     }
 
+    /* telephony: binds its UDP ports now, so a call can come in before the Phone app has
+     * ever been opened (it says "no service" by itself when there is no network) */
+    { extern int tel_init(void); tel_init(); }
+
     /* accounts: first boot creates root; then someone must log in */
     fbcon_set_active(1);
+    boot_log("[boot] auth...\n");
     auth_init();
+    boot_log("[boot] auth done\n");
     if(fb_ready()){
         fbcon_set_active(0);
+        boot_log("[boot] gui_login...\n");
         gui_login();                /* graphical login: no password */
+        boot_log("[boot] gui_login returned\n");
     }
     else shell_login();
 
@@ -141,7 +168,7 @@ void kernel_main(u32 magic, u32 mbi){
     int current_vt = fb_ready() ? 1 : 2;
     for(;;){
         if(current_vt == 1 && fb_ready()){
-            console_puts("Launching GUI (Ctrl+Alt+2 for the text shell)...\n");
+            boot_log("Launching GUI (Ctrl+Alt+2 for the text shell)...\n");
             fbcon_set_active(0);
             current_vt = gui_run();
             if(current_vt == 3){                    /* sign out */

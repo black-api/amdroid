@@ -18,8 +18,16 @@ static void ata_wait(u16 b){
     }
 }
 
+/* No controller at all (modern PCs and QEMU's q35 have no legacy IDE ports): the status port
+   floats to 0xFF, which also looks "busy", so waiting on it would spin for seconds. */
+static int ata_absent(u16 b){
+    u8 s = inb(b + 7);
+    return s == 0xFF || s == 0x7F;
+}
+
 int ata_present(int chan){
     u16 b = base_of[chan];
+    if(ata_absent(b)) return 0;
     outb(b + 6, 0xE0);
     ata_wait(b);
     u8 s = inb(b + 7);
@@ -128,6 +136,7 @@ int ata_flush(void){
 /* slave: 0 = master drive, 1 = slave drive on the same channel */
 int ata_dev_present(int chan, int slave){
     u16 b = base_of[chan];
+    if(ata_absent(b)) return 0;
     outb(b + 6, slave ? 0xF0 : 0xE0);
     ata_wait(b);
     u8 s = inb(b + 7);

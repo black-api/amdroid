@@ -17,6 +17,7 @@
 #include "amdroid/fat32.h"
 #include "amdroid/net.h"
 #include "amdroid/console.h"
+#include "amdroid/sha256.h"
 #include <string.h>
 
 /* ---- small helpers ---- */
@@ -250,8 +251,31 @@ static int walk_files(const char *data, u32 len, const pkg_meta_t *m,
         u32 flen = 0;
         while(line < lend && *line >= '0' && *line <= '9') flen = flen * 10 + (u32)(*line++ - '0');
         if(!nn || !have_len){ field_copy(err, errcap, "corrupt package (bad file header)", 33); return -1; }
+
+        /* optional SHA-256 checksum */
+        while(line < lend && *line == ' ') line++;
+        char sha_expected[65]; int sn = 0;
+        while(line < lend && *line != ' ' && *line != '\r' && sn < 64) sha_expected[sn++] = *line++;
+        sha_expected[sn] = 0;
+
         u32 body = j + 1;
         if(body + flen > len){ field_copy(err, errcap, "package is truncated", 20); return -1; }
+
+        if(sn == 64){
+            u8 digest[32];
+            sha256(data + body, flen, digest);
+            static const char hex[] = "0123456789abcdef";
+            for(int k = 0; k < 32; k++){
+                char c1 = sha_expected[2*k], c2 = sha_expected[2*k+1];
+                if(c1 >= 'A' && c1 <= 'Z') c1 = (char)(c1 + 32);
+                if(c2 >= 'A' && c2 <= 'Z') c2 = (char)(c2 + 32);
+                if(c1 != hex[(digest[k] >> 4) & 0xF] || c2 != hex[digest[k] & 0xF]){
+                    field_copy(err, errcap, "corrupt package (SHA-256 mismatch)", 35);
+                    return -1;
+                }
+            }
+        }
+
         if(strcmp(name, m->entry) == 0) *entry_seen = 1;
         if(rep) scan_body(rep, m, data + body, flen);
         i = body + flen;

@@ -689,6 +689,19 @@ void fz_compile_main(const char *name, const char *text){
     }
 }
 
+void fz_front_swap(fz_state_t *st, int save){
+#define SW(field, var) do { if(save) st->field = var; else var = st->field; } while(0)
+    SW(program, fz_program); SW(nglobals, fz_nglobals); SW(glob, fz_glob); SW(nstructs, fz_nstructs);
+    if(save) memcpy(st->structs, fz_structs, sizeof fz_structs); else memcpy(fz_structs, st->structs, sizeof fz_structs);
+    SW(declared, declared); SW(ndeclared, ndeclared); SW(capdeclared, capdeclared);
+    SW(visited, visited); SW(nvisited, nvisited); SW(capvisited, capvisited);
+    SW(fns, fns); SW(nfns, nfns); SW(capfns, capfns);
+    SW(gnames, gnames); SW(ngnames, ngnames); SW(capgnames, capgnames);
+    if(save) st->parser = P; else P = st->parser;
+    SW(cur_rec, cur_rec); SW(errdepth, errdepth);
+#undef SW
+}
+
 void fz_reset(void){
     fz_eval_reset();
     ndeclared = 0; nvisited = 0; nfns = 0; ngnames = 0; fz_nstructs = 0; fz_nglobals = 0;

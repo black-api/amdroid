@@ -107,6 +107,51 @@ void  fz_emit(Sb *sb, Val v, int depth);
 void  fz_arr_push(Arr *a, Val v);
 Arr  *fz_arr_new(void);
 
+/* ---------- one program's interpreter state ----------
+ * Everything the interpreter keeps in globals, so a program running in a window can be
+ * switched out (fz_state_save) while another runs, then switched back in (fz_state_load). */
+typedef struct {
+    /* front.c */
+    Node *program; int nglobals; Val *glob; StructDef structs[FZ_MAX_STRUCTS]; int nstructs;
+    const char **declared; int ndeclared, capdeclared;
+    const char **visited; int nvisited, capvisited;
+    Node **fns; int nfns, capfns;
+    const char **gnames; int ngnames, capgnames;
+    void *parser; void **cur_rec; int errdepth;
+    /* eval.c */
+    Val retval; Val *stack; int stack_cap, sp, depth, max_depth; char *cstack_top;
+    /* run.c */
+    const char *file; int line, error_count; void *jb[5]; int run_status;
+    /* lib.c */
+    u64 rng_state; int rng_seeded; Arr *files_acc;
+    /* gc.c */
+    unsigned char *arena_mem, *arena_lo, *arena_hi; void *freelist; void *blkindex; size_t nblk;
+    void *mstack; size_t nmstack, capmstack; u32 arena_want;
+} fz_state_t;
+void fz_state_save(fz_state_t *s);
+void fz_state_load(const fz_state_t *s);
+void fz_front_swap(fz_state_t *s, int save);
+void fz_eval_swap(fz_state_t *s, int save);
+void fz_run_swap(fz_state_t *s, int save);
+void fz_lib_swap(fz_state_t *s, int save);
+void fz_gc_swap(fz_state_t *s, int save);
+void fz_gc_release(fz_state_t *s);           /* frees a saved state's heap */
+
+/* ---------- programs running in windows (task.c) ---------- */
+struct fz_task;
+extern struct fz_task *fz_task_cur;          /* the windowed program running now, or NULL */
+extern int fz_task_steps;
+void fz_task_check(void);                    /* every so many steps: maybe give the CPU back */
+#define FZ_TICK() do { if(fz_task_cur && ++fz_task_steps >= 512) fz_task_check(); } while(0)
+void fz_task_present(void);                  /* fb_present: a frame is ready */
+void fz_task_sleep(u32 ms);
+void fz_task_wait(void);                     /* nothing to do until the next tick */
+int  fz_task_key(void);                      /* -1 when none */
+int  fz_task_click(void);                    /* 1 when the window was clicked */
+int  fz_task_click_x(void);
+int  fz_task_click_y(void);
+void fz_task_error(const char *msg);
+
 /* ---------- builtins (lib.c) ---------- */
 int  fz_builtin_find(const char *name);
 int  fz_builtin_argc(int id);     /* -1 = any count */

@@ -57,10 +57,12 @@ static void a_draw(rect_t b, int focused){
         "Intel HDA audio, PS/2 and USB keyboards and mice",
         "Processes, signals, per-user permissions",
     };
+    /* a short window (800x600 desktop): small list text, so it all fits above the uptime */
+    u32 fs = b.h < 460 ? 1 : UI_SCALE;
     for(int i = 0; i < 5; i++){
-        ui_fill((rect_t){ b.x, y + 12, 8, 8 }, ui_accent());
+        ui_fill((rect_t){ b.x, y + (fs == 1 ? 4 : 12), 8, 8 }, ui_accent());
         u32 y0 = y;
-        y = wrap_draw((rect_t){ b.x + 24, y0, b.w - 24, b.h }, y, feats[i], C_MUTED, UI_SCALE) + 12;
+        y = wrap_draw((rect_t){ b.x + 24, y0, b.w - 24, b.h }, y, feats[i], C_MUTED, fs) + 12;
     }
     char up[12] = "", line[64] = "";
     ui_uptime(up, timer_ticks());
@@ -75,6 +77,7 @@ static void a_tick(void){                 /* the uptime counts seconds */
 
 const app_t app_about = {
     .name = "About",
+    .home = UI_HOME_HIDDEN,        /* lives inside Settings, not on the home grid */
     .icon = UI_ICO_ABOUT,
     .open = NULL,
     .close = NULL,

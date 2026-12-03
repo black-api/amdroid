@@ -19,6 +19,16 @@ GFX_W := $(word 1,$(subst x, ,$(GFXMODE)))
 GFX_H := $(word 2,$(subst x, ,$(GFXMODE)))
 CFLAGS += -DFB_W=$(GFX_W) -DFB_H=$(GFX_H)
 
+# PHONE=1: the phone build. QEMU's std VGA does not actually take a 600x800 mode
+# (the framebuffer stays 800x600), so the phone build runs at 800x600 but enables
+# the phone-shaped layout (full-width windows, full-width Start menu, OSK).
+ifdef BYPASS
+CFLAGS += -DBYPASS
+endif
+ifdef PHONE
+CFLAGS += -DPHONE
+endif
+
 # make PERF_LOG=1: the GUI writes its redraw counts and times to the serial port every second.
 ifdef PERF_LOG
 CFLAGS += -DGUI_PERF_LOG
@@ -28,10 +38,36 @@ endif
 GUI_SRCS = $(wildcard src/kernel/gui/*.c) $(wildcard apps/*.c)
 
 # The Husser renderer: the web engine (HTML, CSS, layout, images) and the JavaScript
-# interpreter, built for ring 3 as a blob that the kernel embeds and starts as a process.
-HUSSER_ENGINE = src/kernel/web/html.c src/kernel/web/css.c src/kernel/web/layout.c src/kernel/web/jsdom.c src/kernel/web/image.c src/kernel/web/svg.c src/kernel/web/webp.c src/kernel/js/js.c src/kernel/js/regex.c
+# engine, built for ring 3 as a blob that the kernel embeds and starts as a process.
+#
+# JS_ENGINE picks the JavaScript backend:
+#   qjs    (default) the vendored quickjs-ng port (jsdom_qjs.c + out/quickjs sources)
+#   legacy           the hand-written interpreter (jsdom.c + src/kernel/js/js.c, regex.c)
+JS_ENGINE ?= qjs
+
+QJS_DIR  = out/quickjs/src/quickjs-0.18.0
+QJS_DONE = out/quickjs/.done
+QJS_CORE = quickjs libregexp libunicode dtoa
+QJS_OBJS = $(addprefix out/husser/qjs/,$(addsuffix .o,$(QJS_CORE)))
+# The vendored engine compiles freestanding against the shim in shim/qjs (which must win
+# over include/), with CONFIG_ATOMICS off (no threads) and NDEBUG (no asserts/dumps).
+QJS_CFLAGS = -std=gnu11 -ffreestanding -O2 -fno-stack-protector -fno-pie -mno-red-zone -m64 -w \
+             -DNDEBUG -D__STDC_NO_ATOMICS__=1 -D_GNU_SOURCE \
+             -Wno-error=implicit-function-declaration -Wno-error=implicit-int \
+             -Isrc/user/husser/shim/qjs -Isrc/user/husser/shim -Iinclude -I$(QJS_DIR) -MMD -MP
+
+HUSSER_WEB = src/kernel/web/html.c src/kernel/web/css.c src/kernel/web/layout.c src/kernel/web/image.c src/kernel/web/svg.c src/kernel/web/webp.c
+
+ifeq ($(JS_ENGINE),legacy)
+HUSSER_ENGINE     = $(HUSSER_WEB) src/kernel/web/jsdom.c src/kernel/js/js.c src/kernel/js/regex.c
+HUSSER_EXTRA_OBJS =
+else
+HUSSER_ENGINE     = $(HUSSER_WEB) src/kernel/web/jsdom_qjs.c
+HUSSER_EXTRA_OBJS = $(QJS_OBJS) out/husser/qjs_shim.o
+endif
+
 HUSSER_SRCS = src/user/husser/husser.c src/user/husser/heap_shim.c src/user/husser/painter.c $(HUSSER_ENGINE) src/lib/string.c src/lib/klib.c src/lib/kmath.c
-HUSSER_OBJS = $(addprefix out/husser/,$(notdir $(HUSSER_SRCS:.c=.o)))
+HUSSER_OBJS = $(addprefix out/husser/,$(notdir $(HUSSER_SRCS:.c=.o))) $(HUSSER_EXTRA_OBJS)
 HUSSER_CFLAGS = -std=gnu11 -ffreestanding -O2 -fno-stack-protector -fno-pie -mno-red-zone -m64 -w -Isrc/user/husser/shim -Iinclude -MMD -MP
 
 C_SRCS = \
@@ -43,6 +79,7 @@ C_SRCS = \
  src/kernel/fs/vfs.c \
  src/kernel/sched/sched.c \
  src/kernel/shell.c \
+ src/kernel/netscreen.c \
  src/kernel/drivers/serial.c \
  src/kernel/drivers/vga.c \
  src/kernel/drivers/pic.c \
@@ -65,6 +102,7 @@ C_SRCS = \
  src/kernel/fuss/lib.c \
  src/kernel/fuss/run.c \
  src/kernel/fuss/gc.c \
+ src/kernel/fuss/task.c \
  src/kernel/gdt.c \
  src/kernel/memory/vm.c \
  src/kernel/userdemo.c \
@@ -77,13 +115,30 @@ C_SRCS = \
  src/kernel/drivers/pci.c \
  src/kernel/drivers/hda.c \
  src/kernel/drivers/e1000.c \
+ src/kernel/drivers/iwlwifi.c \
+ src/kernel/drivers/iwl_fw.c \
  src/kernel/drivers/virtio_net.c \
  src/kernel/drivers/rtl8169.c \
  src/kernel/drivers/rtl8139.c \
+ src/kernel/drivers/blk.c \
+ src/kernel/acpi.c \
+ src/kernel/smp.c \
+ src/kernel/drivers/ahci.c \
+ src/kernel/drivers/nvme.c \
+ src/kernel/drivers/tpm.c \
+ src/kernel/drivers/sdhci.c \
  src/kernel/drivers/xhci.c \
  src/kernel/net/nic.c \
+ src/kernel/net/wireless.c \
+ src/kernel/net/ieee80211.c \
+ src/kernel/net/wpa_sm.c \
+ src/kernel/net/ccmp.c \
  src/kernel/net/net.c \
+ src/kernel/tel/tel.c \
+ src/kernel/tel/telstore.c \
  src/kernel/crypto/sha256.c \
+ src/kernel/crypto/sha1.c \
+ src/kernel/crypto/aes.c \
  src/kernel/web/image.c \
  src/kernel/web/svg.c \
  src/kernel/web/webp.c \
@@ -93,6 +148,7 @@ C_SRCS = \
 ASM_SRCS = \
  src/boot/boot.asm \
  src/boot/isr_stubs.asm \
+ src/boot/ap.asm \
  src/user/hello.asm \
  src/user/busy.asm \
  src/user/husser/husser_blob.asm \
@@ -136,6 +192,21 @@ vpath %.c src/kernel/web src/kernel/js src/lib src/user/husser
 out/husser/%.o: %.c
 	@mkdir -p out/husser
 	$(CC) $(HUSSER_CFLAGS) -c $< -o $@
+
+# quickjs-ng is vendored (downloaded + checksummed) by tools/quickjs/fetch.sh.
+$(QJS_DONE):
+	bash tools/quickjs/fetch.sh
+
+# The vendored core sources, compiled freestanding against the qjs shim.
+out/husser/qjs/%.o: $(QJS_DIR)/%.c $(QJS_DONE)
+	@mkdir -p out/husser/qjs
+	$(CC) $(QJS_CFLAGS) -c $< -o $@
+
+# The QuickJS DOM backend and libc gap-fill also use the qjs shim (shim/qjs first).
+out/husser/jsdom_qjs.o: HUSSER_CFLAGS := $(QJS_CFLAGS)
+out/husser/jsdom_qjs.o: $(QJS_DONE)
+out/husser/qjs_shim.o:  HUSSER_CFLAGS := $(QJS_CFLAGS)
+out/husser/qjs_shim.o:  $(QJS_DONE)
 
 out/user/husser.elf: $(HUSSER_OBJS) src/user/husser/linker.ld
 	@mkdir -p out/user
@@ -279,6 +350,46 @@ $(ISO): $(KERNEL) grub.cfg
 	sed 's/^set gfxpayload=.*/set gfxpayload=$(GFXMODE)/' grub.cfg > out/iso/boot/grub/grub.cfg
 	grub-mkrescue -o $(ISO) out/iso 2>/dev/null
 
+# The two shipped boots.
+#   amdroid-desktop.iso — the normal desktop (800x600).
+#   amdroid-touch.iso   — the phone build: portrait boot (600x800) with the phone
+#                         layout (full-width windows and the Start menu).
+amdroid-desktop.iso:
+	$(MAKE) out/amdroid.iso GFXMODE=800x600x32
+	cp out/amdroid.iso out/amdroid-desktop.iso
+
+amdroid-touch.iso:
+	$(MAKE) out/amdroid.iso GFXMODE=600x800x32 PHONE=1
+	cp out/amdroid.iso out/amdroid-touch.iso
+
+# The touch build with no first-boot setup and no lock (for testing). Build it on its own, never in the
+# same make -j as amdroid-touch.iso or amdroid-desktop.iso: they share out/amdroid.iso.
+amdroid-bypass.iso:
+	$(MAKE) out/amdroid.iso GFXMODE=600x800x32 PHONE=1 BYPASS=1
+	cp out/amdroid.iso out/amdroid-bypass.iso
+
+# QEMU's std VGA does not display a 600x800 mode; the Bochs display device does.
+# `make run-touch` opens the phone build in a real portrait window.
+run-touch: amdroid-touch.iso
+	qemu-system-x86_64 $(QEMU_ACCEL) $(QEMU_DISPLAY) -vga none \
+	  -device bochs-display,xres=600,yres=800,xmax=600,ymax=800 \
+	  -cdrom out/amdroid-touch.iso -serial stdio -m $(MEM) $(QEMU_AUDIO)
+
+# `make run-phone` is run-touch set up for actually using the phone: the virtual disk
+# (so contacts, the call log and settings survive a reboot), a network card, and the two
+# telephony ports forwarded in from the host so tools/phone/peer.py can ring the phone.
+#   python3 tools/phone/peer.py answer                 pick up a call from the phone
+#   python3 tools/phone/peer.py call 127.0.0.1 \
+#           --sig-port 15060 --aud-port 15004          ring the phone from here
+# The phone's own number is shown on its keypad; this computer is 010000002002.
+run-phone: amdroid-touch.iso
+	qemu-system-x86_64 $(QEMU_ACCEL) $(QEMU_DISPLAY) -vga none -boot d \
+	  -device bochs-display,xres=600,yres=800,xmax=600,ymax=800 \
+	  -cdrom out/amdroid-touch.iso -serial stdio -m $(MEM) $(QEMU_AUDIO) \
+	  -drive file=disk.img,format=raw,if=ide \
+	  -netdev user,id=n0,hostfwd=udp::15060-:5060,hostfwd=udp::15004-:5004 \
+	  -device e1000,netdev=n0
+
 clean:
 	rm -f $(OBJS) $(OBJS:.o=.d) $(KERNEL) $(ISO) $(FLAGS_STAMP)
 	rm -rf out/iso out/husser out/user/husser.elf out/user/husser.bin out/user/husser_defs.inc
@@ -328,9 +439,16 @@ pkgs: $(ADP_FILES) $(PKG_OUT)/BROKEN.ADP
 store-server:
 	python3 tools/store-server.py
 
+store-export:
+	python3 tools/store-export.py
+
 disk.img: $(ADP_FILES) $(PKG_OUT)/BROKEN.ADP
+	@rm -f $@
 	mkfs.fat -C -F 32 -S 512 -s 1 $@ 65536
 	mcopy -o -i $@ $(ADP_FILES) $(PKG_OUT)/BROKEN.ADP ::/
+	@mkdir -p out
+	@echo "black-api.github.io/amdroid-store" > out/STORE.CFG
+	mcopy -o -i $@ out/STORE.CFG ::/
 
 disk: disk.img
 
@@ -341,6 +459,28 @@ run-disk: $(ISO) disk.img
 	qemu-system-x86_64 $(QEMU_ACCEL) $(QEMU_DISPLAY) -cdrom $(ISO) \
 		-drive file=disk.img,format=raw,if=ide,index=0,media=disk \
 		-boot d -serial stdio -m $(MEM) $(QEMU_AUDIO)
+
+# ---- run the OS on a phone (Termux + QEMU, screen over VNC) ----
+# `make run-vnc` serves the desktop on vnc://127.0.0.1:5901 instead of opening a window.
+# `make phone-bundle` packs the ISO with tools/phone/ for adb push to the phone.
+VNC_DISPLAY ?= 1
+run-vnc: $(ISO)
+	qemu-system-x86_64 $(QEMU_ACCEL) -m $(MEM) -smp 1 -cdrom $(ISO) -boot d -vga std \
+		-display vnc=127.0.0.1:$(VNC_DISPLAY) -serial file:out/qemu-serial.log -monitor none \
+		-device qemu-xhci -device usb-tablet \
+		-netdev user,id=n0 -device e1000,netdev=n0
+
+# The phone as the emulator's screen over USB: QEMU runs here, the phone's browser
+# shows the screen and sends touches/keys through `adb reverse` (no app to install).
+usb-display: $(ISO)
+	sh tools/phone/usb-display.sh
+
+phone-bundle: $(ISO)
+	rm -rf out/phone
+	mkdir -p out/phone/amdroid
+	cp $(ISO) tools/phone/run.sh tools/phone/setup.sh tools/phone/README.md out/phone/amdroid/
+	tar -C out/phone -czf out/amdroid-phone.tar.gz amdroid
+	@echo "out/amdroid-phone.tar.gz -> adb push to the phone, then read amdroid/README.md"
 
 # Why the VM is fast or slow on this machine, and where to fix it: `make kvm`
 kvm:
@@ -356,7 +496,7 @@ kvm:
 		lsmod 2>/dev/null | grep -qE '^kvm_(intel|amd)' && echo "  the kvm module is loaded but /dev/kvm is missing or not writable - check its permissions"; \
 	fi; :
 
-.PHONY: all clean run run-hd run-disk disk pkgs store-server userprogs kvm mediatest FORCE
+.PHONY: all clean run run-hd run-disk run-vnc usb-display phone-bundle disk pkgs store-server store-export userprogs kvm mediatest FORCE
 
 # Header dependencies (written by -MMD): a changed header rebuilds the files that use it.
 -include $(OBJS:.o=.d) $(HUSSER_OBJS:.o=.d)

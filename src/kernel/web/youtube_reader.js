@@ -32,37 +32,55 @@ function walk(o, depth){
 }
 var path = w.location.pathname || '/', search = w.location.search || '';
 var query = ''; var m = /[?&]search_query=([^&]*)/.exec(search); if(m) query = decodeURIComponent(m[1].replace(/\+/g, ' '));
-var C = {bg: '#0f0f0f', fg: '#f1f1f1', dim: '#aaaaaa', red: '#ff0000', box: '#272727'};
+var narrow = (w.innerWidth || 800) < 720;
+var C = {bg: '#0f0f0f', fg: '#f1f1f1', dim: '#aaaaaa', red: '#ff0000', box: '#272727', chip: '#222222'};
 var html = '';
-/* the header: logo and search */
-html += '<table width="100%" style="background:' + C.bg + '"><tr><td width="260">' +
-        '<span style="background:' + C.red + ';color:#ffffff;font-weight:bold;padding:2px 10px">&gt;</span> ' +
-        '<a href="/" style="color:' + C.fg + ';font-weight:bold;font-size:24px">YouTube</a></td>' +
-        '<td><input id="q" placeholder="Search" value="' + esc(query) + '"> <input type="button" id="go" value="Search"></td>' +
-        '<td width="300" style="color:' + C.dim + '">read by the am-droid browser</td></tr></table>';
+/* the header: logo and search (compact on portrait phone screens) */
+html += '<table width="100%" style="background:' + C.bg + ';margin-bottom:8px"><tr>' +
+        '<td width="' + (narrow ? '110' : '180') + '">' +
+        '<span style="background:' + C.red + ';color:#ffffff;font-weight:bold;padding:2px 8px">&gt;</span> ' +
+        '<a href="/" style="color:' + C.fg + ';font-weight:bold;font-size:' + (narrow ? '18px' : '22px') + '">YouTube</a></td>' +
+        '<td><input id="q" placeholder="Search YouTube" value="' + esc(query) + '"> <input type="button" id="go" value="Go"></td>' +
+        (narrow ? '' : '<td width="160" style="color:' + C.dim + ';font-size:12px;text-align:right">QuickJS + MSE</td>') +
+        '</tr></table>';
 /* one table per list, one row per video: the columns line up */
 function list(vs, w, h){
   return '<table width="100%">' + vs.map(function(v){
-    return '<tr><td width="' + (w + 16) + '" valign="top" style="padding-bottom:12px">' +
+    return '<tr><td width="' + (w + 12) + '" valign="top" style="padding-bottom:10px">' +
       '<a href="/watch?v=' + v.id + '"><img src="' + thumb(v.id) + '" width="' + w + '" height="' + h + '" alt="' + esc(v.title) + '"></a>' +
-      (v.len ? '<br><span style="background:#000000;color:#ffffff;padding:0 4px">' + esc(v.len) + '</span>' : '') +
+      (v.len ? '<br><span style="background:#000000;color:#ffffff;padding:0 4px;font-size:11px">' + esc(v.len) + '</span>' : '') +
       '</td><td valign="top"><a href="/watch?v=' + v.id + '" style="color:' + C.fg + ';font-weight:bold">' + esc(v.title) + '</a><br>' +
-      '<span style="color:' + C.dim + '">' + esc(v.channel) + '</span><br>' +
-      '<span style="color:' + C.dim + '">' + esc([v.views, v.age].filter(function(s){ return s; }).join(' - ')) + '</span></td></tr>';
+      '<span style="color:' + C.dim + ';font-size:12px">' + esc(v.channel) + '</span><br>' +
+      '<span style="color:' + C.dim + ';font-size:12px">' + esc([v.views, v.age].filter(function(s){ return s; }).join(' - ')) + '</span></td></tr>';
   }).join('') + '</table>';
 }
+/* quality menu: Auto plus the common heights, like the gear on YouTube's own player.
+ * The font has no gear glyph, so the button shows the current choice (as YouTube mobile does)
+ * and a tap opens this menu. */
+var QLABEL = ['Auto', '144p', '240p', '360p', '480p', '720p'], QH = [0, 144, 240, 360, 480, 720];
 function playerHtml(id, alt){
-  /* as on YouTube: the video, and under it one control row (play/pause, the seek bar, the time) */
-  /* the player fills its column (the video is 16:9 of the column's width) */
+  var menu = '<table id="qmenu" width="150" style="display:none;background:#1f1f1f;margin-top:2px">' +
+    '<tr><td style="color:' + C.dim + ';font-size:11px;padding:5px 12px">Quality</td></tr>' +
+    QLABEL.map(function(it, i){
+      return '<tr><td id="qi' + i + '" style="color:' + (i === 0 ? C.red : C.fg) + ';font-size:13px;padding:7px 12px">' + it + '</td></tr>';
+    }).join('') + '</table>';
+  /* video + one control row: Play/Pause, -10, +10, seek bar, time, Mute, and the quality button */
   return '<table id="player" width="100%"><tr><td valign="top"><video id="vid" style="width:100%"></video>' +
-    '<table width="100%" style="margin-top:4px"><tr><td id="play" width="28" style="color:' + C.fg + ';font-size:18px;text-align:center">&#9654;</td>' +
+    '<table width="100%" style="margin-top:4px;background:#181818"><tr>' +
+    '<td id="play" width="36" style="color:' + C.fg + ';font-size:16px;text-align:center;background:#2a2a2a;padding:6px">&#9654;</td>' +
+    '<td id="rw10" width="36" style="color:' + C.fg + ';font-size:12px;text-align:center;padding:6px">-10</td>' +
+    '<td id="fw10" width="36" style="color:' + C.fg + ';font-size:12px;text-align:center;padding:6px">+10</td>' +
     '<td><table width="100%"><tr id="vbar">' + bar() + '</tr></table></td>' +
-    '<td width="150" id="vtime" style="color:' + C.fg + ';text-align:right">0:00</td></tr></table>' +
-    '<div id="vst" style="color:' + C.dim + ';margin-top:2px;font-size:12px">Loading the video...</div></td></tr></table>';
+    '<td width="92" id="vtime" style="color:' + C.fg + ';text-align:right;font-size:12px;padding:0 6px">0:00</td>' +
+    '<td id="mute" width="52" style="color:' + C.fg + ';font-size:11px;text-align:center;padding:6px">Mute</td>' +
+    '<td id="qset" width="56" style="color:' + C.fg + ';font-size:12px;text-align:center;background:#2a2a2a;padding:6px">Auto</td>' +
+    '</tr></table>' + menu +
+    '<div id="vst" style="color:' + C.dim + ';font-size:12px;margin-top:4px">Loading the video...</div>' +
+    '</td></tr></table>';
 }
 /* the seek bar: cells to click (a click carries no position here) */
-var BAR = 48;
-function bar(){ var h = ''; for(var i = 0; i < BAR; i++) h += '<td id="vb' + i + '" style="background:#3a3a3a;font-size:6px">&nbsp;</td>'; return h; }
+var BAR = 48, barState = [];
+function bar(){ var h = ''; for(var i = 0; i < BAR; i++){ barState[i] = 0; h += '<td id="vb' + i + '" style="background:#3a3a3a;font-size:6px">&nbsp;</td>'; } return h; }
 var title = 'YouTube';
 /* /shorts/<id> is a video too, and /watch sometimes arrives without its player data */
 var shortId = (/^\/shorts\/([\w-]{6,})/.exec(path) || [])[1] || '';
@@ -76,36 +94,52 @@ if(vd){
   var date = ''; (function find(o, depth){ if(!o || typeof o !== 'object' || depth > 30 || date) return;
     if(o.videoPrimaryInfoRenderer){ date = txt(o.videoPrimaryInfoRenderer.dateText); return; } for(var k in o) find(o[k], depth + 1); })(data, 0);
   walk(data, 0);
-  /* two columns, as on YouTube: the video and its details, and the videos up next */
-  html += '<table width="100%"><tr><td valign="top" width="64%">' +
-    playerHtml(vid, vd.title) +
-    '<h2 style="color:' + C.fg + '">' + esc(vd.title) + '</h2>' +
-    '<p style="color:' + C.fg + '"><b>' + esc(vd.author) + '</b></p>' +
-    '<p style="color:' + C.dim + '">' + num(vd.viewCount) + ' views' + (date ? ' - ' + esc(date) : '') + '</p>' +
-    '<p style="color:' + C.fg + ';background:' + C.box + ';padding:8px">' + esc(vd.shortDescription || '').replace(/\n/g, '<br>') + '</p>' +
-    '</td><td width="36%" valign="top" style="padding-left:24px">' +
-    '<h3 style="color:' + C.fg + ';margin-top:0">Up next</h3>' + list(vids.slice(0, 15), 168, 94) + '</td></tr></table>';
+  var detailsHtml = '<h2 style="color:' + C.fg + ';margin:8px 0 4px 0">' + esc(vd.title) + '</h2>' +
+    '<p style="color:' + C.fg + ';margin:4px 0"><b>' + esc(vd.author) + '</b> &middot; ' +
+    '<span style="color:' + C.dim + '">' + num(vd.viewCount) + ' views' + (date ? ' - ' + esc(date) : '') + '</span></p>' +
+    '<p style="color:' + C.fg + ';background:' + C.box + ';padding:8px;font-size:13px">' + esc(vd.shortDescription || '').replace(/\n/g, '<br>') + '</p>';
+  var tw = narrow ? 140 : 168, th = narrow ? 79 : 94;
+  var upNextHtml = '<h3 style="color:' + C.fg + ';margin:8px 0">Up next</h3>' + list(vids.slice(0, 15), tw, th);
+  if(narrow){
+    html += playerHtml(vid, vd.title) + detailsHtml + upNextHtml;
+  } else {
+    html += '<table width="100%"><tr><td valign="top" width="64%">' +
+      playerHtml(vid, vd.title) + detailsHtml +
+      '</td><td width="36%" valign="top" style="padding-left:20px">' +
+      upNextHtml + '</td></tr></table>';
+  }
 } else if(path === '/watch' || shortId){
   walk(data, 0);
   /* no player data, but the address has the video id: Play works anyway */
   html += playerHtml(vid, '') +
+          (w.__scriptErr ? '<p style="color:' + C.red + '">Page data script failed: ' + esc(String(w.__scriptErr)) + '</p>' : '') +
           '<h2 style="color:' + C.fg + '">YouTube sent no details for this video</h2>' +
-          '<p style="color:' + C.dim + '">The page arrived without its player data (it may want a sign-in first), but the address has the video id, so the video plays anyway.</p>' +
-          list(vids.slice(0, 15), 168, 94);
+          '<p style="color:' + C.dim + '">The page arrived without its player data, but the address has the video id, so the video plays anyway.</p>' +
+          list(vids.slice(0, 15), narrow ? 140 : 168, narrow ? 79 : 94);
 } else if(path === '/results'){
   walk(data, 0);
   title = query + ' - YouTube';
-  html += '<p style="color:' + C.dim + '">' + vids.length + ' videos for "' + esc(query) + '"</p>' + list(vids, 320, 180);
+  html += (w.__scriptErr ? '<p style="color:' + C.red + '">Page data script failed: ' + esc(String(w.__scriptErr)) + '</p>' : '') +
+          (vids.length ? '' : '<p style="color:' + C.dim + ';font-size:12px">data ' + typeof w.ytInitialData + ' (' + Object.keys(data).length + ' keys), scripts run ' + w.__ytRan + ', empty ' + w.__ytEmpty + '</p>') +
+          '<p style="color:' + C.dim + '">' + vids.length + ' videos for "' + esc(query) + '"</p>' +
+          list(vids, narrow ? 160 : 280, narrow ? 90 : 158);
 } else {
-  var ideas = ['operating system from scratch', 'lofi music', 'how computers work', 'cat videos', 'space documentary'];
-  html += '<h2 style="color:' + C.fg + '">Try searching to get started</h2>' +
-          '<p style="color:' + C.dim + '">YouTube sends no home feed to visitors who are not signed in. Some ideas:</p><ul>' +
-          ideas.map(function(s){ return '<li><a href="/results?search_query=' + encodeURIComponent(s).replace(/%20/g, '+') + '">' + esc(s) + '</a></li>'; }).join('') + '</ul>';
+  var cats = ['trending now', 'lofi beats', 'operating system from scratch', 'how computers work',
+              'space documentary', 'retro gaming', 'science experiments', 'funny cats'];
+  html += '<h2 style="color:' + C.fg + '">Explore YouTube</h2>' +
+          '<p style="color:' + C.dim + '">Search above or pick a topic to get started:</p>' +
+          '<p style="line-height:2.2">' +
+          cats.map(function(s){
+            return '<a href="/results?search_query=' + encodeURIComponent(s).replace(/%20/g, '+') +
+                   '" style="background:' + C.chip + ';color:' + C.fg + ';padding:6px 12px;margin-right:8px">' + esc(s) + '</a> ';
+          }).join('') + '</p>';
 }
 d.title = title;
 d.body.innerHTML = html;
-d.body.style = 'background:' + C.bg + ';color:' + C.fg + ';margin:16px';
-if(d.documentElement) d.documentElement.style = 'background:' + C.bg;
+/* YouTube's own stylesheet paints <html> and <body> white with !important, and the canvas takes <html>'s
+   background first: only an inline !important beats that (checked on the host renderer) */
+d.body.style = 'background:' + C.bg + ' !important;color:' + C.fg + ';margin:16px';
+if(d.documentElement) d.documentElement.style = 'background:' + C.bg + ' !important';
 function go(){ var q = d.getElementById('q'); var v = q && q.value; if(v) w.location.href = '/results?search_query=' + encodeURIComponent(v).replace(/%20/g, '+'); }
 var gb = d.getElementById('go'); if(gb) gb.addEventListener('click', go);
 var qb = d.getElementById('q'); if(qb) qb.addEventListener('keydown', function(e){ if(e.key === 'Enter') go(); });
@@ -120,7 +154,8 @@ var PROXY = 'http://10.0.2.2:8888';
 var vel = d.getElementById('vid');
 if(vel && vid){
   var info = null, ms = null, streams = [], gen = 0, started = false, timer = 0;
-  var pref = {codec: 'h264', height: 360};
+  /* Auto by default: a phone-width page takes 360p, a wide one 720p, so software decode stays smooth. */
+  var pref = {codec: 'h264', height: 360, auto: true};
   var stEl = d.getElementById('vst'), timeEl = d.getElementById('vtime'), pb = d.getElementById('play');
   var PLAY = '\u25B6', PAUSE = '||';
   var lastBar = -1;
@@ -128,10 +163,11 @@ if(vel && vid){
   function clock(t){ t = Math.max(0, Math.floor(t || 0)); var m = Math.floor(t / 60), s2 = t % 60; return m + ':' + (s2 < 10 ? '0' : '') + s2; }
   function family(c){ return /^avc/.test(c) ? 'h264' : /^vp0?9/.test(c) ? 'vp9' : /^av01/.test(c) ? 'av1' : ''; }
   function pick(){
+    var target = pref.auto ? (narrow ? 360 : 720) : pref.height;
     var vs = info.formats.filter(function(f){ return f.kind === 'video' && !f.hdr && MediaSource.isTypeSupported(f.mime + '; codecs="' + f.codecs + '"'); });
     var want = vs.filter(function(f){ return family(f.codecs) === pref.codec; });
     if(!want.length) want = vs.filter(function(f){ return family(f.codecs) === 'h264'; });
-    var fit = want.filter(function(f){ return f.height <= pref.height; });
+    var fit = want.filter(function(f){ return f.height <= target; });
     if(!fit.length) fit = want.slice().sort(function(a, b){ return a.height - b.height; }).slice(0, 1);
     fit.sort(function(a, b){ return b.height - a.height || a.kbps - b.kbps; });
     var v = fit[0];
@@ -256,15 +292,20 @@ if(vel && vid){
   }
   function show(){
     var t = vel.currentTime, dur = vel.duration > 0 ? vel.duration : info ? info.duration : 0;
-    if(timeEl) timeEl.textContent = clock(t) + ' / ' + clock(dur) + (vel.paused ? '' : '');
+    if(timeEl) timeEl.textContent = clock(t) + ' / ' + clock(dur);
     var cell = dur ? Math.min(BAR - 1, Math.floor(t / dur * BAR)) : 0;
-    if(cell !== lastBar){
+    if(cell !== lastBar || !dur){
       lastBar = cell;
       var b = vel.buffered;
       for(var k = 0; k < BAR; k++){
-        var c = d.getElementById('vb' + k), ct = (k + 0.5) / BAR * dur, buf = false;
+        var ct = dur ? (k + 0.5) / BAR * dur : 0, buf = false;
         for(var r = 0; r < b.length; r++) if(ct >= b.start(r) && ct < b.end(r)) buf = true;
-        if(c) c.style = 'font-size:6px;background:' + (k <= cell ? '#ff0000' : buf ? '#777777' : '#3a3a3a');
+        var st = k <= cell ? 2 : buf ? 1 : 0;
+        if(barState[k] !== st){
+          barState[k] = st;
+          var c = d.getElementById('vb' + k);
+          if(c) c.style = 'font-size:6px;background:' + (st === 2 ? '#ff0000' : st === 1 ? '#777777' : '#3a3a3a');
+        }
       }
     }
   }
@@ -274,6 +315,7 @@ if(vel && vid){
         ' + ' + (a ? (a.codecs === 'opus' ? 'Opus' : 'AAC') + ' (itag ' + a.itag + ')' : 'no audio') +
         ' from YouTube, decoded by this OS.');
   }
+  var resumeAt = 0;
   function begin(){
     var p = pick();
     if(!p.v && !p.a){ say('YouTube offers no stream this browser can play.'); return; }
@@ -286,7 +328,8 @@ if(vel && vid){
       if(p.v) streams.push(new Stream(p.v));
       if(p.a) streams.push(new Stream(p.a));
       describe();
-      tick();
+      if(resumeAt > 0){ var t = resumeAt; resumeAt = 0; seek(t); }
+      else tick();
       vel.play();
     }));
     vel.src = URL.createObjectURL(ms);
@@ -319,9 +362,9 @@ if(vel && vid){
         fetch(PROXY + '/ytinfo/' + vid).then(function(r){ if(!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }).then(function(i){
           info = i; begin();
         }).catch(function(e){
-          /* the first ask can take the host a while (yt-dlp): ask again */
-          if(++tries < 4){ say('Still waiting for the stream list...'); setTimeout(ask, 1500); return; }
-          started = false; say('The stream list did not come (is tools/https_proxy.py running?): ' + e.message);
+          /* the first ask can take the host a while (yt-dlp cold start): keep asking for ~20s */
+          if(++tries < 13){ say('Still fetching the stream list... (' + (tries * 1.5 | 0) + 's)'); setTimeout(ask, 1500); return; }
+          started = false; say('The stream list did not come (is tools/https_proxy.py running on the host?): ' + e.message);
         });
       })();
       return;
@@ -338,6 +381,27 @@ if(vel && vid){
   vel.addEventListener('error', function(){ say('Playback failed: ' + (vel.error && vel.error.message || 'unknown error')); });
   if(pb) pb.addEventListener('click', guard(startOrToggle));
   vel.addEventListener('click', guard(startOrToggle));
+  var rw = d.getElementById('rw10'), fw = d.getElementById('fw10'), mu = d.getElementById('mute');
+  if(rw) rw.addEventListener('click', guard(function(){ if(info) seek(vel.currentTime - 10); }));
+  if(fw) fw.addEventListener('click', guard(function(){ if(info) seek(vel.currentTime + 10); }));
+  if(mu) mu.addEventListener('click', guard(function(){ vel.muted = !vel.muted; mu.textContent = vel.muted ? 'Unmute' : 'Mute'; }));
+  /* the quality button opens the menu; a menu row sets the quality and (if playing) reloads at the same spot */
+  var qset = d.getElementById('qset'), qmenu = d.getElementById('qmenu'), qopen = false;
+  function qmenuStyle(open){ return (open ? '' : 'display:none;') + 'background:#1f1f1f;margin-top:2px'; }
+  function closeMenu(){ qopen = false; if(qmenu) qmenu.style = qmenuStyle(false); }
+  if(qset) qset.addEventListener('click', guard(function(){ qopen = !qopen; if(qmenu) qmenu.style = qmenuStyle(qopen); }));
+  QH.forEach(function(h, i){
+    var el = d.getElementById('qi' + i);
+    if(el) el.addEventListener('click', guard(function(){
+      var was = pref.auto ? 0 : pref.height;
+      pref.auto = (h === 0);
+      if(h) pref.height = h;
+      if(qset) qset.textContent = QLABEL[i];
+      QH.forEach(function(_, j){ var e2 = d.getElementById('qi' + j); if(e2) e2.style = 'color:' + (j === i ? C.red : C.fg) + ';font-size:13px;padding:7px 12px'; });
+      closeMenu();
+      if(info && started && was !== h){ resumeAt = vel.currentTime || 0; begin(); }
+    }));
+  });
   d.addEventListener('keydown', guard(function(e){
     if(e.key === ' ' || e.key === 'k') startOrToggle();
     else if(info && e.key === 'ArrowLeft') seek(vel.currentTime - 5);

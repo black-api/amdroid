@@ -14,14 +14,17 @@
 #define BAR_STATS_W 118                /* live CPU / RAM block inside the pill */
 #define BAR_CLOCK_W 108                /* the clock lives inside the pill too */
 
-/* Every app always has its own slot on the taskbar, pinned or not, so
- * opening and closing an app never shifts the bar. */
+/* Pinned apps keep their place on the taskbar; any other app (and an installed app's window)
+ * gets a slot after them only while it is open. Right-click an icon to pin or unpin it. */
 
 int tb_items(item_t *it){
     int n = 0;
     it[n++] = (item_t){ IT_START, 0 };
     it[n++] = (item_t){ IT_SEARCH, 0 };
-    for(int a = 0; a < ui_app_count(); a++) it[n++] = (item_t){ IT_APP, a };
+    for(int a = 0; a < ui_app_count(); a++) if(ui_pinned(a)) it[n++] = (item_t){ IT_APP, a };
+    for(int a = 0; a < ui_app_count(); a++) if(!ui_pinned(a) && win_is_open(a)) it[n++] = (item_t){ IT_APP, a };
+    for(int a = UI_FIRST_WIN; a < UI_FIRST_WIN + UI_NWIN; a++)    /* installed apps, while open */
+        if(win_is_open(a)) it[n++] = (item_t){ IT_APP, a };
     it[n++] = (item_t){ IT_TERM, 0 };
     it[n++] = (item_t){ IT_CC, 0 };
     return n;
@@ -82,21 +85,28 @@ u32 tb_ram_pct(void){ return st_ram_pct; }
  * part of it. */
 #define TIP_H 44
 void tb_damage(int n, rect_t bar, int hover, int hover_amt, int top, int start_open, u64 now){
-    static int sh_hover = -1, sh_amt, sh_top = -1, sh_start, sh_open, sh_pn;
+    static int sh_hover = -1, sh_amt, sh_top = -1, sh_start, sh_open, sh_pn, sh_n;
+    static rect_t sh_bar;
     static u32 sh_cpu, sh_ram;
     static char sh_clock[8];
     tb_stats(now);
     int open = 0;
-    for(int a = 0; a < ui_app_count(); a++) if(win_is_open(a)) open |= 1 << a;
+    for(int a = 0; a < UI_MAX_APPS; a++) if(ui_apps[a] && win_is_open(a)) open |= 1 << a;
     int pn = pn_which();
-    int icons = hover == sh_hover && hover_amt == sh_amt && top == sh_top && start_open == sh_start && open == sh_open && pn == sh_pn;
+    int icons = hover == sh_hover && hover_amt == sh_amt && top == sh_top && start_open == sh_start && open == sh_open && pn == sh_pn
+                && n == sh_n;                     /* an app window came or went: the bar changed size */
     int numbers = st_cpu == sh_cpu && st_ram_pct == sh_ram && ui_streq(st_clock, sh_clock);
     if(icons && numbers) return;
     if(icons){
         /* only the numbers moved: they sit at the right end, after the icons */
         int sx = (int)(bar.x + BAR_PAD + (u32)n * BAR_ITEM);
         gui_damage(sx, (int)bar.y + 2, (int)(bar.x + bar.w) - sx - 16, (int)bar.h - 4);
-    } else gui_damage((int)bar.x - 48, (int)bar.y - TIP_H, (int)bar.w + 96, (int)bar.h + TIP_H);
+    } else {
+        gui_damage((int)bar.x - 48, (int)bar.y - TIP_H, (int)bar.w + 96, (int)bar.h + TIP_H);
+        if(sh_bar.w && n != sh_n)                 /* and where the old, wider or narrower, bar was */
+            gui_damage((int)sh_bar.x - 48, (int)sh_bar.y - TIP_H, (int)sh_bar.w + 96, (int)sh_bar.h + TIP_H);
+    }
+    sh_n = n; sh_bar = bar;
     sh_hover = hover; sh_amt = hover_amt; sh_top = top; sh_start = start_open; sh_open = open; sh_pn = pn;
     sh_cpu = st_cpu; sh_ram = st_ram_pct;
     ui_copy(sh_clock, st_clock, sizeof sh_clock);
@@ -162,11 +172,14 @@ void tb_draw(const item_t *it, int n, rect_t bar, int hover, int hover_amt, int 
 /* ---- Start menu: a search box, then the apps, Terminal and Sign out that match it ---- */
 #define MENU_W    380
 #define MENU_ROW  44
+#define MENU_ROW_SHORT 40     /* row height once the list needs columns */
 #define MENU_TOP  68                   /* the search box */
 #define MENU_SEP  16                   /* the gap (with a line) before Terminal and Sign out */
 #define MENU_PKG_MAX 16
-#define MENU_FIRST_PKG (UI_MAX_APPS + 2)          /* ids at or above this are installed apps */
-#define MENU_ENTRIES (UI_MAX_APPS + 2 + MENU_PKG_MAX)
+/* ids: the apps, then UI_MAX_APPS Terminal, +1 Sign out, +2 Restart, +3 Shut down */
+#define MENU_LAST_FIXED (UI_MAX_APPS + 3)
+#define MENU_FIRST_PKG (UI_MAX_APPS + 4)          /* ids at or above this are installed apps */
+#define MENU_ENTRIES (UI_MAX_APPS + 4 + MENU_PKG_MAX)
 #define QUERY_MAX 20
 
 static char query[QUERY_MAX + 1];
@@ -184,13 +197,13 @@ const char *tb_menu_pkg(int id){
 }
 
 static const char *entry_name(int id){
-    if(id == UI_MAX_APPS) return "Terminal";
     if(id == UI_MAX_APPS + 1) return "Sign out";
+    if(id == UI_MAX_APPS + 2) return "Restart";
+    if(id == UI_MAX_APPS + 3) return "Shut down";
     if(id >= MENU_FIRST_PKG) return g_pkgs[id - MENU_FIRST_PKG].name;
     return ui_apps[id]->name;
 }
 static int menu_icon(int id){
-    if(id == UI_MAX_APPS) return UI_ICO_TERM;
     if(id >= MENU_FIRST_PKG) return g_pkgs[id - MENU_FIRST_PKG].icon;
     return ui_apps[id]->icon;
 }
@@ -212,7 +225,7 @@ static int found(int *ids){
     for(int a = 0; a < apps; a++) if(matches(entry_name(a))) ids[n++] = a;
     for(int k = 0; k < g_npkg; k++)
         if(matches(g_pkgs[k].name) || matches(g_pkgs[k].id)) ids[n++] = MENU_FIRST_PKG + k;
-    for(int id = UI_MAX_APPS; id <= UI_MAX_APPS + 1; id++) if(matches(entry_name(id))) ids[n++] = id;
+    for(int id = UI_MAX_APPS + 1; id <= MENU_LAST_FIXED; id++) if(matches(entry_name(id))) ids[n++] = id;
     return n;
 }
 
@@ -221,13 +234,34 @@ void tb_menu_reset(void){
     g_npkg = pkg_list(g_pkgs, MENU_PKG_MAX);       /* so installed apps are searchable */
 }
 
+/* One column when the whole list fits above the taskbar. On a short screen (800x600) it
+ * flows into as many shorter-rowed columns as it needs, so no entry is off the top. */
+static int menu_cols = 1, menu_per = 0;
 rect_t tb_menu(rect_t bar, u32 sw){
-    u32 h = MENU_TOP + (u32)(ui_app_count() + g_npkg + 2) * MENU_ROW + MENU_SEP + 12;
-    return (rect_t){ (sw - MENU_W) / 2, bar.y - 16 - h, MENU_W, h };
+    u32 h = MENU_TOP + (u32)(ui_app_count() + g_npkg + 4) * MENU_ROW + MENU_SEP + 12;
+    u32 mw = ui_portrait() ? sw : MENU_W;           /* on a phone the Start menu spans the screen */
+    int room = (int)bar.y - 16 - 8;
+    menu_cols = 1;
+    if((int)h > room){
+        int total = ui_app_count() + g_npkg + 3;    /* apps, packages, Sign out, Restart, Shut down */
+        int fit = (room - MENU_TOP - 12) / MENU_ROW_SHORT;
+        if(fit < 1) fit = 1;
+        menu_cols = (total + fit - 1) / fit;
+        menu_per = (total + menu_cols - 1) / menu_cols;
+        h = MENU_TOP + (u32)(menu_per * MENU_ROW_SHORT) + 12;
+        mw = (u32)menu_cols * MENU_W;
+        if(mw > sw - 16 || ui_portrait()) mw = ui_portrait() ? sw : sw - 16;
+    }
+    return (rect_t){ (sw - mw) / 2, bar.y - 16 - h, mw, h };
 }
 /* Row i of the matches. With no search the list is whole, and a gap sets Terminal and
  * Sign out apart. */
 static rect_t menu_row(rect_t m, int i){
+    if(menu_cols > 1){
+        u32 cw = (m.w - 20) / (u32)menu_cols;
+        return (rect_t){ m.x + 10 + (u32)(i / menu_per) * cw,
+                         m.y + MENU_TOP + (u32)(i % menu_per) * MENU_ROW_SHORT, cw - 4, MENU_ROW_SHORT - 4 };
+    }
     u32 extra = !qlen && i >= ui_app_count() + g_npkg ? MENU_SEP : 0;
     return (rect_t){ m.x + 10, m.y + MENU_TOP + (u32)i * MENU_ROW + extra, m.w - 20, MENU_ROW - 4 };
 }
@@ -290,7 +324,7 @@ void tb_menu_draw(rect_t bar, u32 sw, int dy, int mx, int my){
 
     int ids[MENU_ENTRIES], n = found(ids);
     if(!n) ui_text(m.x + 24, m.y + MENU_TOP + 8, "Nothing matches", C_DIM, UI_SCALE);
-    if(!qlen){
+    if(!qlen && menu_cols == 1){
         /* the line between the apps and Terminal / Sign out */
         u32 sep_y = m.y + MENU_TOP + (u32)(ui_app_count() + g_npkg) * MENU_ROW + MENU_SEP / 2 - 2;
         ui_fill((rect_t){ m.x + 20, sep_y, m.w - 40, 1 }, C_SEP);
@@ -304,11 +338,14 @@ void tb_menu_draw(rect_t bar, u32 sw, int dy, int mx, int my){
             ui_rrect(r.x, r.y + 8, 3, r.h - 16, 1, ui_accent());
         }
         u32 ty = r.y + (r.h - UI_CH) / 2;
-        if(id == UI_MAX_APPS + 1){
-            ui_text(r.x + 56, ty, entry_name(id), C_WARN, UI_SCALE);
+        char name[32];                            /* cut to the row: columns can be narrow */
+        u32 room = r.w > 60 ? (r.w - 60) / UI_CW : 1;
+        ui_copy(name, entry_name(id), room + 1 < sizeof name ? room + 1 : sizeof name);
+        if(id >= UI_MAX_APPS + 1 && id <= MENU_LAST_FIXED){
+            ui_text(r.x + 56, ty, name, id == UI_MAX_APPS + 3 ? 0xFF8A8A : C_WARN, UI_SCALE);
         } else {
             ui_icon(menu_icon(id), r.x + 12, r.y + (r.h - 32) / 2, C_TEXT);
-            ui_text(r.x + 56, ty, entry_name(id), C_TEXT, UI_SCALE);
+            ui_text(r.x + 56, ty, name, C_TEXT, UI_SCALE);
         }
     }
 }

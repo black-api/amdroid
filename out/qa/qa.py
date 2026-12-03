@@ -3,7 +3,7 @@ from PIL import Image
 D=os.path.dirname(os.path.abspath(__file__))
 class Q:
     def __init__(s):
-        s.s=socket.socket(socket.AF_UNIX); s.s.connect(D+'/mon.sock'); time.sleep(.3); s.s.settimeout(.5); s.rd()
+        s.s=socket.socket(socket.AF_UNIX); s.s.connect(D+'/'+os.environ.get('QA_MON','mon.sock')); time.sleep(.3); s.s.settimeout(.5); s.rd()
         s.x=s.y=0
     def rd(s):
         try: return s.s.recv(65536).decode(errors='ignore')

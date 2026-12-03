@@ -12,12 +12,16 @@
 #include "amdroid/sched.h"
 #include "amdroid/pkg.h"
 #include "amdroid/fuss.h"
+#include "amdroid/tel.h"
 #include "gui_internal.h"
+#include "amdroid/acpi.h"
 
 static int start_open = 0;
 static int rs_app = -1, rs_gx = 0, rs_gy = 0;      /* a window being resized, and the grab offset */
+#ifndef PHONE
 static int last_title_app = -1;                    /* for double-clicks on a title bar */
 static u64 last_title_at = 0;
+#endif
 static int drag_px = 0, drag_py = 0;               /* where a title-bar drag started */
 static u64 start_opened_at = 0;      /* when the Start menu opened, for its slide */
 static int hov_item = -1;
@@ -29,9 +33,12 @@ int ui_mouse_y(void){ return g_my; }
 int ui_mouse_held(void){ return g_held; }
 void gui_present_all(void){ present_all = 1; }
 
+static int touch_mode = 0;       /* the last pointer event came from a tablet, not a mouse */
+
 static void set_start(int open, u64 now){
     if(open && !start_open){ start_opened_at = now; tb_menu_reset(); }
     start_open = open;
+    osk_show(open && touch_mode);         /* the Start menu is searchable: a finger needs keys, a mouse user has a keyboard */
 }
 
 /* ---- repainting ----
@@ -117,18 +124,44 @@ static void perf_loop(u64 now){
 
 /* Starts an app from the taskbar, the Start menu or a key. Terminal leaves the GUI. */
 /* Runs an installed .adp app full screen until it exits, then repaints. */
-void gui_run_pkg(const char *id){
-    char path[64];
-    if(pkg_entry_path(id, path, sizeof path) != 0) return;
-    mouse_event_t ev; while(mouse_poll(&ev)) { }      /* swallow the launching click */
-    fuss_run_file(path);
-    while(mouse_poll(&ev)) { }                         /* and the exiting click */
-    gui_damage_all();
+void gui_run_pkg(const char *id){ appwin_launch(id); }   /* in a window of its own (appwin.c) */
+
+static void close_all(void);
+
+/* Restart or shut down: every app closes (Notes saves), the settings and the disk are
+ * written, then ACPI turns the machine off or resets it. */
+static void gui_power(int restart){
+    close_all();
+    prefs_flush();
+    tel_flush();                      /* contacts, the call log and the call settings */
+    u32 sw = fb_width(), sh = fb_height();
+    fb_clear_base_clip(); fb_clear_clip();
+    ui_fill((rect_t){ 0, 0, sw, sh }, 0x0B0F12);
+    const char *msg = restart ? "Restarting..." : "Shutting down...";
+    ui_text((sw - ui_text_w(msg, 3)) / 2, sh / 2 - 24, msg, C_TEXT, 3);
+    fb_swap();
+    timer_sleep(400);
+    if(restart) acpi_reboot();
+    acpi_poweroff();
+    /* still here: no ACPI power off on this machine */
+    ui_fill((rect_t){ 0, 0, sw, sh }, 0x0B0F12);
+    const char *safe = "It is now safe to turn off your computer.";
+    ui_text((sw - ui_text_w(safe, 2)) / 2, sh / 2 - 16, safe, C_TEXT, 2);
+    fb_swap();
+    for(;;) __asm__ volatile("hlt");
 }
 
+extern const app_t app_term;
+
 static void launch(int a, u64 now, int *next_vt){
-    if(a == UI_MAX_APPS){ *next_vt = 2; return; }     /* Terminal */
+    if(a == UI_MAX_APPS){                              /* Terminal: a window, not the VT */
+        int t = ui_app_index(&app_term);
+        if(t >= 0) win_open_app(t, now);
+        start_open = 0;
+        return;
+    }
     if(a == UI_MAX_APPS + 1){ *next_vt = 3; return; }  /* Sign out: back to the login screen */
+    if(a == UI_MAX_APPS + 2 || a == UI_MAX_APPS + 3){ start_open = 0; gui_power(a == UI_MAX_APPS + 2); return; }
     const char *pid = tb_menu_pkg(a);                  /* an installed app from the Start menu? */
     if(pid){ start_open = 0; gui_run_pkg(pid); return; }
     win_open_app(a, now);
@@ -138,10 +171,10 @@ static void launch(int a, u64 now, int *next_vt){
 /* Leaving for good (sign out): every app closes properly, so Notes saves and the
  * browser's renderer goes away. */
 static void close_all(void){
-    for(int a = 0; a < ui_app_count(); a++) if(win_is_open(a)) win_close_app(a);
+    for(int a = 0; a < UI_MAX_APPS; a++) if(ui_apps[a] && win_is_open(a)) win_close_app(a);
 }
 
-static void run_item(item_t it, u64 now, int *next_vt){
+static __attribute__((unused)) void run_item(item_t it, u64 now, int *next_vt){
     if(it.kind == IT_START || it.kind == IT_SEARCH){ set_start(!start_open, now); return; }
     if(it.kind == IT_TERM){ launch(UI_MAX_APPS, now, next_vt); return; }
     if(it.kind == IT_CC){ pn_toggle(PN_CC, now); return; }
@@ -154,7 +187,8 @@ static void run_item(item_t it, u64 now, int *next_vt){
 
 enum { A_OPEN = 1, A_CLOSE, A_MIN, A_MAX, A_RESTORE, A_SNAP_L, A_SNAP_R,
        A_TERM, A_APP, A_WALL, A_SORT, A_ABOUT_APP,
-       A_DND, A_ISL_RESET, A_ISL_SET, A_WID_REMOVE, A_WID_RESET, A_WID_TOGGLE, A_WID_SET, A_DOCK_TOGGLE, A_DOCK_SET };
+       A_DND, A_ISL_RESET, A_ISL_SET, A_WID_REMOVE, A_WID_RESET, A_WID_TOGGLE, A_WID_SET, A_DOCK_TOGGLE, A_DOCK_SET,
+       A_PIN, A_UNPIN };
 
 /* Settings, on the page for one of the new features. */
 static void open_settings_page(int page, u64 now, int *next_vt){
@@ -187,6 +221,7 @@ static void on_right_press(rect_t bar, int n, int sw, int sh, int x, int y, u64 
         if(it[hi].kind != IT_APP) return;
         int a = it[hi].app;
         add(m, &k, win_is_open(a) ? (win_is_min(a) ? "Show" : "Bring to front") : "Open", A_OPEN, 0);
+        if(a < ui_app_count()) add(m, &k, ui_pinned(a) ? "Unpin from taskbar" : "Pin to taskbar", ui_pinned(a) ? A_UNPIN : A_PIN, 1);
         if(win_is_open(a)){ add(m, &k, "Close window", A_CLOSE, 1); m[k - 1].danger = 1; }
         cm_open(x, y, m, k, a, (u32)sw, (u32)sh, now);
         return;
@@ -242,6 +277,7 @@ static void on_right_press(rect_t bar, int n, int sw, int sh, int x, int y, u64 
     if(d >= 0){
         desk_select(d);
         add(m, &k, "Open", A_OPEN, 0);
+        add(m, &k, ui_pinned(d) ? "Unpin from taskbar" : "Pin to taskbar", ui_pinned(d) ? A_UNPIN : A_PIN, 1);
         cm_open(x, y, m, k, d, (u32)sw, (u32)sh, now);
         return;
     }
@@ -289,16 +325,118 @@ static void do_action(int action, int a, u64 now, int *next_vt){
         case A_WID_SET:   open_settings_page(3, now, next_vt); break;
         case A_DOCK_TOGGLE: ui_prefs.dock_on = !ui_prefs.dock_on; ui_prefs_changed(); break;
         case A_DOCK_SET:  open_settings_page(2, now, next_vt); break;
+        case A_PIN:       ui_pin(a, 1); break;
+        case A_UNPIN:     ui_pin(a, 0); break;
     }
 }
 
+/* ---- touch ----
+ * A finger is an absolute pointer with one button: a USB tablet, or the VNC screen of a
+ * phone. It has no wheel, so a drag that is mostly up and down scrolls the window under
+ * it. A tap is held back until the finger comes up, so scrolling a list never also presses
+ * whatever the finger started on; a sideways drag still belongs to the app (a slider), and
+ * a long press on the desktop opens the same menu as a right-click there. */
+#define TOUCH_SLOP   10      /* this much movement and the finger is dragging, not tapping */
+#define TOUCH_NOTCH  48      /* pixels of finger travel that make one wheel step */
+#define TOUCH_LONG   50      /* ticks (10 ms each) held still before it is a long press */
+
+static int t_active = 0;         /* a finger is down */
+static int t_app = -1;           /* the window it went down in, or -1 for the desktop */
+static int t_x0 = 0, t_y0 = 0;   /* where it went down */
+static int t_last_y = 0;         /* where it was last, for the scroll */
+static int t_scrolled = 0;       /* it became a scroll: no click when the finger comes up */
+static int t_axis = 0;           /* 2: a sideways drag, the app has it */
+static int t_long = 0;           /* the long press already opened its menu */
+static int t_acc = 0;            /* pixels of scroll not yet turned into wheel steps */
+static u64 t_down_at = 0;        /* when it went down, for the long press */
+
+/* A tap: the app gets the press it has been waiting for. */
+static void touch_click(void){
+    int a = t_app;
+    t_app = -1;
+    if(a < 0 || a >= UI_MAX_APPS || !ui_apps[a] || !ui_apps[a]->click || !win_is_open(a)) return;
+    ui_app_enter(a);
+    ui_apps[a]->click(win_body(a), t_x0, t_y0);
+    ui_app_leave();
+    win_mark_dirty(a);
+}
+
+/* The finger moved. Once it is clearly a drag, up-and-down scrolls, sideways is the app's. */
+static void touch_move(int x, int y){
+    if(t_app < 0){                                   /* the desktop: only the long press matters */
+        int dx = x - t_x0, dy = y - t_y0;
+        if((dx < 0 ? -dx : dx) > TOUCH_SLOP || (dy < 0 ? -dy : dy) > TOUCH_SLOP) t_axis = 2;
+        return;
+    }
+    const app_t *app = ui_apps[t_app];
+    int can_scroll = win_is_open(t_app) && app && (app->scroll || app->scroll_px);
+    if(t_scrolled){
+        int dy = y - t_last_y;
+        t_last_y = y;
+        if(!dy || !can_scroll) return;
+        if(app->scroll_px){
+            /* pixels, the way the app itself would move them */
+            ui_app_enter(t_app);
+            app->scroll_px(win_body(t_app), x, y, -dy);
+            ui_app_leave();
+        } else {
+            t_acc -= dy;
+            int dz = 0;
+            while(t_acc >= TOUCH_NOTCH){ t_acc -= TOUCH_NOTCH; dz++; }
+            while(t_acc <= -TOUCH_NOTCH){ t_acc += TOUCH_NOTCH; dz--; }
+            if(dz){
+                ui_app_enter(t_app);
+                app->scroll(win_body(t_app), x, y, dz);
+                ui_app_leave();
+            }
+        }
+        win_mark_dirty(t_app);
+        return;
+    }
+    int dx = x - t_x0, dy = y - t_y0;
+    int ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
+    if(ax <= TOUCH_SLOP && ay <= TOUCH_SLOP) return;
+    if(ay >= ax && can_scroll){ t_scrolled = 1; t_last_y = y; t_acc = 0; }
+    else { t_axis = 2; touch_click(); }              /* a slider or a drag in the app */
+}
+
+/* Every turn: the long press, and the finger coming up. */
+static void touch_frame(int mx, int my, int held, rect_t bar, int n, int sw, int sh, u64 now){
+    if(!t_active) return;
+    if(!(held & 1)){                                 /* the finger came up */
+        if(!t_scrolled && !t_long) touch_click();    /* a tap */
+        t_active = 0; t_app = -1;
+        return;
+    }
+    if(!t_axis && !t_long && now - t_down_at >= TOUCH_LONG){
+        t_long = 1;
+        if(t_app < 0) on_right_press(bar, n, sw, sh, t_x0, t_y0, now);
+        return;
+    }
+    if(!t_long) touch_move(mx, my);
+}
+
+#ifdef PHONE
+/* The finger that is down belongs to the notification island or its pop-up, so the
+ * shell underneath must not read it as a tap on an icon or a swipe. */
+static int overlay_grab = 0;
+#endif
+
 /* A mouse press at (x, y). */
 static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next_vt){
-    if(cm_is_open()){
-        int action, ctx;
-        if(cm_click(x, y, &action, &ctx)) do_action(action, ctx, now, next_vt);
-        return;                                    /* a click outside only closes the menu */
+    if(osk_press(x, y)) return;                       /* the keyboard covers everything else */
+#ifdef PHONE
+    if(!ph_locked() && !phone_call_wants_screen()){
+        if(pn_which()){                              /* a tap outside the island only closes it */
+            overlay_grab = 1;
+            if(pn_hit(bar, (u32)sw, x, y)) pn_press(bar, (u32)sw, x, y, now);
+            else pn_close();
+            return;
+        }
+        if(isl_hit(x, y)){ overlay_grab = 1; isl_press(x, y); return; }
     }
+#endif
+    /* An open panel owns its press before the phone shell does. */
     if(pn_which()){
         if(pn_hit(bar, (u32)sw, x, y)){
             int a = pn_press(bar, (u32)sw, x, y, now);
@@ -307,6 +445,23 @@ static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next
         }
         pn_close_outside(now);                       /* a click elsewhere closes it, and still does its job */
     }
+#ifdef PHONE
+    if(phone_call_wants_screen()){                  /* the call screen owns every press */
+        phone_call_click((rect_t){ 0, PHONE_STATUS_H, (u32)sw, (u32)fb_height() - PHONE_STATUS_H }, x, y);
+        gui_damage_all();
+        return;
+    }
+    if(ph_recents_active()) return;                 /* the overview decides on release, not on press */
+    if(ph_press(x, y, now, win_top_app())) return;    /* shell: back, status, empty home */
+#endif
+    if(cm_is_open()){
+        int action, ctx;
+        if(cm_click(x, y, &action, &ctx)) do_action(action, ctx, now, next_vt);
+        return;                                    /* a click outside only closes the menu */
+    }
+#ifdef PHONE
+    (void)n;
+#else                                                 /* the phone draws no taskbar or dock */
     if(isl_hit(x, y)){
         isl_press(x, y);                             /* a click or a drag: decided when the button comes up */
         return;
@@ -338,6 +493,7 @@ static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next
         return;
     }
     if(dk_over(x, y)) return;                        /* the dock's own surface */
+#endif
 
     int a = win_at(x, y);
     if(a < 0){
@@ -346,9 +502,21 @@ static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next
         /* the desktop: icons */
         int open = desk_press(x, y, now);
         if(open >= 0) launch(open, now, next_vt);
+        else if(touch_mode){                         /* a long press here opens the desktop menu */
+            t_active = 1; t_app = -1; t_x0 = x; t_y0 = y; t_last_y = y;
+            t_scrolled = 0; t_axis = 0; t_long = 0; t_acc = 0; t_down_at = now;
+        }
         return;
     }
     desk_select(-1);
+#ifdef PHONE
+    /* A phone window has no chrome: no close, maximize or minimize button, no resize
+     * corner and no title bar to drag. Leaving those hit tests in place stole the top of
+     * every app (and the top right corner closed it), which is wrong on a phone and
+     * plainly wrong for an app that draws its own bar there. The shell's gestures do
+     * this job instead. */
+    win_focus(a);
+#else
     rect_t r = win_rect_of(a);
     if(ui_contains(win_close_button(a), x, y)){ win_close_app(a); return; }
     if(ui_contains(win_max_button(a), x, y)){ win_focus(a); win_toggle_max(a); return; }
@@ -374,8 +542,18 @@ static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next
         win_drag_dy = y - (int)r.y;
         return;
     }
+#endif
     const app_t *app = ui_apps[a];
-    if(app->click){ ui_app_enter(a); app->click(win_body(a), x, y); ui_app_leave(); }
+    if(app->click){
+        if(touch_mode && (app->scroll || app->scroll_px)){
+            /* a finger: wait to see whether this is a tap or the start of a drag */
+            t_active = 1; t_app = a; t_x0 = x; t_y0 = y; t_last_y = y;
+            t_scrolled = 0; t_axis = 0; t_long = 0; t_acc = 0; t_down_at = now;
+            win_mark_dirty(a);
+            return;
+        }
+        ui_app_enter(a); app->click(win_body(a), x, y); ui_app_leave();
+    }
     win_mark_dirty(a);
 }
 
@@ -383,6 +561,43 @@ static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next
 static void compose(box_t box, u64 now, const item_t *it, int n, rect_t bar, int hover, int hov_amt, int mx, int my, u32 sw){
     /* a window that covers the whole box hides the wallpaper, the icons and the windows under it */
     int from = win_cover(box.x0, box.y0, box.x1, box.y1, now);
+#ifdef PHONE
+    if(phone_call_wants_screen()){
+        /* A call has to be answerable whatever was on the screen, including the lock
+         * screen, so the shell draws the call itself. Only the call's own controls are
+         * reachable while it is up: the phone stays locked underneath. */
+        phone_call_draw((rect_t){ 0, PHONE_STATUS_H, sw, (u32)fb_height() - PHONE_STATUS_H });
+        ph_draw_status();
+    } else if(ph_locked()){
+        ph_draw_lock();                              /* the lock screen: wallpaper, big clock, swipe-up hint */
+    } else if(ph_drawer_active()){
+        ph_draw_drawer();                            /* every app, A to Z */
+        ph_draw_status();
+    } else if(ph_recents_active()){
+        /* the app overview fills the whole screen with its glass sheet and cached previews, so the
+         * wallpaper, the home icons and every open app window underneath are hidden: don't redraw
+         * them each animation frame (redrawing live apps under the overview is what made it lag). */
+        ph_draw_recents();
+        ph_draw_status();
+    } else {
+        if(from < 0){
+            wall_draw();
+            ph_draw_home(-1);
+        }
+        win_draw_all(now, from < 0 ? 0 : from);
+        ph_draw_status();
+        if(win_top_app() >= 0) ph_draw_app_bar(win_top_app());
+        else ph_draw_dock();
+    }
+    if(!ph_locked() && !phone_call_wants_screen()){
+        pn_draw(bar, sw, now);                       /* the notification island */
+        isl_draw(now);                               /* a notification popping up */
+    }
+    cm_draw(mx, my, now);
+    osk_draw();
+    ui_cursor(mx, my);
+    (void)it; (void)n; (void)hover; (void)hov_amt; (void)mx; (void)my;
+#else
     if(from < 0){
         wall_draw();
         desk_draw();
@@ -395,12 +610,23 @@ static void compose(box_t box, u64 now, const item_t *it, int n, rect_t bar, int
     if(start_open) tb_menu_draw(bar, sw, tb_menu_slide(now, start_opened_at), mx, my);
     pn_draw(bar, sw, now);
     cm_draw(mx, my, now);
+    osk_draw();
     ui_cursor(mx, my);
+#endif
 }
 
 /* A key press: the Start menu's search, then the focused app, then the desktop's own keys. */
 static void on_key(int c, u64 now, int *next_vt){
     int top = win_top_app();
+    if(c == 27 && osk_visible()){ osk_show(0); return; }   /* Esc closes the touch keyboard */
+    if(c >= 32 && c < 127 && osk_visible()){
+        /* a character typed on the on-screen keyboard: no global shortcuts for it */
+        if(top >= 0 && ui_apps[top]->key){
+            ui_app_enter(top); ui_apps[top]->key(c); ui_app_leave();
+            win_mark_dirty(top);
+        }
+        return;
+    }
     if(c == KEY_DICTATE){ dict_toggle(); return; }
     if(c == KEY_VOICE){ dict_command(); return; }
     if(dict_state() == DICT_CONFIRM && (c == '\n' || c == 27)){ dict_confirm(c == '\n', next_vt); return; }
@@ -435,11 +661,16 @@ int gui_run(void){
         return 2;
     }
     mouse_init();
+    t_active = 0; t_app = -1;                 /* gestures do not survive a sign-out */
 
     u32 sw = fb_width(), sh = fb_height();
     scr_w = (int)sw; scr_h = (int)sh;
     prefs_load();
     wall_init(sw, sh);
+    osk_init(sw, sh);
+#ifdef PHONE
+    ph_init(sw, sh);
+#endif
     win_init(sw, sh);
     desk_init(sw, sh);
     wid_init(sw, sh);
@@ -465,20 +696,31 @@ int gui_run(void){
 
     int mx = (int)sw / 2, my = (int)sh / 2;
     int held = 0, next_vt = 0;
-    int apps = ui_app_count();
+    int apps = UI_MAX_APPS;                   /* every slot, the app windows too (NULLs skipped) */
     int cur_x = -1, cur_y = -1;              /* where the pointer was last drawn */
     int move_app = -1, move_x = -1, move_y = -1;
 
     while(!next_vt){
         u64 now = timer_ticks();
+        if(acpi_power_button()) gui_power(0);     /* the power button: a clean shutdown */
         item_t it[TB_MAX_ITEMS];
         int n = tb_items(it);
         rect_t bar = tb_bar(n, sw, sh);
 
         mouse_event_t ev;
         if(mouse_poll(&ev)){
-            mx = mx + ev.dx < 0 ? 0 : (mx + ev.dx >= (int)sw ? (int)sw - 1 : mx + ev.dx);
-            my = my + ev.dy < 0 ? 0 : (my + ev.dy >= (int)sh ? (int)sh - 1 : my + ev.dy);
+            /* a tablet (or a VNC touch) reports where the pointer is; a mouse reports movement */
+            if(ev.abs) touch_mode = 1;
+            else if(ev.dx || ev.dy || ev.wheel || ev.btns || ev.pressed) touch_mode = 0;
+            if(ev.abs){
+                /* a tablet (or a VNC touch) says where the pointer is, so it
+                   lands on the touch instead of accumulating movement */
+                mx = (int)((long)ev.ax * (long)(sw - 1) / 32767);
+                my = (int)((long)ev.ay * (long)(sh - 1) / 32767);
+            } else {
+                mx = mx + ev.dx < 0 ? 0 : (mx + ev.dx >= (int)sw ? (int)sw - 1 : mx + ev.dx);
+                my = my + ev.dy < 0 ? 0 : (my + ev.dy >= (int)sh ? (int)sh - 1 : my + ev.dy);
+            }
             if(ev.pressed & 1) on_press(bar, n, (int)sw, mx, my, now, &next_vt);
             if(ev.pressed & 2) on_right_press(bar, n, (int)sw, (int)sh, mx, my, now);
             held = ev.btns;
@@ -496,15 +738,51 @@ int gui_run(void){
             }
         }
         g_mx = mx; g_my = my; g_held = held;
+        touch_frame(mx, my, held, bar, n, (int)sw, (int)sh, now);
+#ifdef PHONE
+        {
+            int in_bar = win_top_app() >= 0 && my >= PHONE_STATUS_H && my < PHONE_STATUS_H + PHONE_BAR_H;
+            /* A swipe that starts in the padding under the keyboard's last row (no key there)
+             * still belongs to the shell, so "swipe up for home" works while typing. */
+            static int nav_grab = 0, was_down = 0;
+            if((held & 1) && !was_down) nav_grab = osk_visible() && my >= (int)sh - 12;
+            was_down = held & 1;
+            if(pn_which() && (ph_locked() || phone_call_wants_screen())) pn_close();
+            int act = (overlay_grab || phone_call_wants_screen() || (osk_visible() && !in_bar && !nav_grab))
+                      ? 0 : ph_update(mx, my, held & 1, now, win_top_app());
+            if(!(held & 1)) overlay_grab = 0;
+            if(nav_grab && (ph_recents_active() || ph_drawer_active())) osk_show(0);
+            if(act == 1){ osk_show(0); for(int a = 0; a < UI_MAX_APPS; a++) if(ui_apps[a] && win_is_open(a)) win_minimize(a); }
+            else if(act == 2){ osk_show(0); pn_toggle(PN_NC, now); }
+            else if(act == 3){                       /* back: up a level inside the app, else it goes to the background */
+                osk_show(0);
+                int top = win_top_app(), used = 0;
+                if(top >= 0 && ui_apps[top]->back){
+                    ui_app_enter(top); used = ui_apps[top]->back(); ui_app_leave();
+                }
+                if(used) win_mark_dirty(top);
+                else if(top >= 0) win_minimize(top);  /* recents is what closes it */
+            }
+            else if(act == 5){ osk_show(!osk_visible()); }
+            else if(act >= 100 && act < 100 + UI_MAX_APPS) launch(act - 100, now, &next_vt);
+        }
+        if(next_vt) break;
+#endif
+        osk_update(mx, my, touch_mode);
+        osk_tick(now);
+        if(!(held & 1)) osk_release();
         {
             int a = isl_drag(mx, my, held & 1);          /* a click on the island ends here */
             if(a >= 0) launch(a, now, &next_vt);
         }
         wid_update(mx, my, held);
-        pn_update(bar, sw, mx, my, held);
+        {
+            int pn_app = pn_update(bar, sw, mx, my, held);
+            if(pn_app >= 0) launch(pn_app, now, &next_vt);
+        }
         desk_update(mx, my, held & 1);
         for(int a = 0; a < apps; a++)
-            if(win_is_open(a) && ui_apps[a]->tick){ ui_app_enter(a); ui_apps[a]->tick(); ui_app_leave(); }
+            if(ui_apps[a] && win_is_open(a) && ui_apps[a]->tick){ ui_app_enter(a); ui_apps[a]->tick(); ui_app_leave(); }
         if(rs_app >= 0){
             if(held & 1){
                 rect_t r = win_rect_of(rs_app);
@@ -568,6 +846,11 @@ int gui_run(void){
         /* every layer reports what changed since it was last drawn */
         dict_tick(&next_vt);
         if(next_vt) break;
+        tel_tick();                   /* audio and signalling for a call, and the saved phone data */
+#ifdef PHONE
+        ph_tick();
+        ph_damage();
+#endif
         prefs_tick(now);
         isl_update(sw, now, ui_anim_on);
         glass_tick();

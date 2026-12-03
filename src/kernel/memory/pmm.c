@@ -3,16 +3,23 @@
 #include "amdroid/types.h"
 
 #define PAGE_SIZE 4096
-/* the bitmap covers up to 4 GB (128 KiB); the real total comes from the
- * multiboot memory map, never from a constant */
-#define PMM_MAX_MEM (1ull * 1024 * 1024 * 1024)     /* the kernel identity-maps the first 1 GB (boot.asm) */
-#define MAX_PAGES (PMM_MAX_MEM / PAGE_SIZE)         /* 2^20 pages */
-#define BITMAP_BYTES (MAX_PAGES / 8)                /* 128 KiB */
+/* The bitmap covers up to 64 GB (2 MiB); the real total comes from the multiboot memory
+ * map. Physical addresses are used as pointers (identity mapping), so a page is usable only
+ * where it is identity mapped: the first 1 GB (boot.asm) and RAM from 2 GB up (mapped here
+ * with 2 MB pages). 1..2 GB is skipped: every process has its own memory at those virtual
+ * addresses (vm.c), so RAM there could not be reached through its own address. */
+#define PMM_MAX_MEM (64ull * 1024 * 1024 * 1024)
+#define LOW_END     (1ull << 30)                    /* identity mapped by boot.asm */
+#define HIGH_START  (2ull << 30)                    /* identity mapped by pmm_init */
+#define MAX_PAGES (PMM_MAX_MEM / PAGE_SIZE)
+#define BITMAP_BYTES (MAX_PAGES / 8)
 
 static u8 bitmap[BITMAP_BYTES];
 static u64 total_pages = 0;
 static u64 free_pages = 0;
 static u64 alloc_hint = 0;
+static u64 usable_pages = 0;          /* RAM the allocator can hand out (for "total") */
+extern int vmm_map_huge(u64 start, u64 end);
 
 static void bitmap_set(u64 i){ bitmap[i/8] |= (1<<(i%8)); }
 static void bitmap_clear(u64 i){ bitmap[i/8] &= ~(1<<(i%8)); }
@@ -27,6 +34,8 @@ static void mark_free(u64 start_page, u64 num){
 }
 
 void pmm_init(u32 mbi){
+    static u64 high[32][2];            /* RAM ranges from 2 GB, mapped at the end */
+    int nhigh = 0;
     /* zero bitmap => all free initially */
     for(u64 i=0;i<BITMAP_BYTES;i++) bitmap[i]=0;
     free_pages=0; total_pages=0; alloc_hint=0;
@@ -82,10 +91,19 @@ void pmm_init(u32 mbi){
                 u64 len = *(u64*)(e+8);
                 u32 mtype = *(u32*)(e+16);
                 if(mtype==1){
-                    u64 sp = base/PAGE_SIZE;
-                    u64 np = len/PAGE_SIZE;
-                    if(sp+np > total_pages){ if(sp<total_pages) np=total_pages-sp; else np=0; }
-                    mark_free(sp,np);
+                    u64 top = base + len;
+                    if(top > PMM_MAX_MEM) top = PMM_MAX_MEM;
+                    /* below 1 GB: already mapped */
+                    if(base < LOW_END){
+                        u64 e2 = top < LOW_END ? top : LOW_END;
+                        u64 sp = (base + PAGE_SIZE - 1) / PAGE_SIZE, ep = e2 / PAGE_SIZE;
+                        if(ep > sp){ mark_free(sp, ep - sp); usable_pages += ep - sp; }
+                    }
+                    /* from 2 GB: whole 2 MB pages of RAM, mapped once the kernel is reserved */
+                    u64 hb = base < HIGH_START ? HIGH_START : base;
+                    hb = (hb + 0x1FFFFF) & ~0x1FFFFFULL;
+                    u64 he = top & ~0x1FFFFFULL;
+                    if(he > hb && nhigh < 32){ high[nhigh][0] = hb; high[nhigh][1] = he; nhigh++; }
                 }
                 e += entry_size;
             }
@@ -98,6 +116,13 @@ void pmm_init(u32 mbi){
     u64 ks = (u64)__kernel_start / PAGE_SIZE;
     u64 ke = ((u64)__kernel_end + PAGE_SIZE - 1) / PAGE_SIZE;
     mark_used(0, ke); /* reserve up to kernel end (includes low mem) */
+    /* (the kernel image stays in the total: it is RAM in use) */
+    /* now RAM above 2 GB: its page directories come from free low memory, never the kernel's */
+    for(int i = 0; i < nhigh; i++)
+        if(vmm_map_huge(high[i][0], high[i][1]) == 0){
+            mark_free(high[i][0] / PAGE_SIZE, (high[i][1] - high[i][0]) / PAGE_SIZE);
+            usable_pages += (high[i][1] - high[i][0]) / PAGE_SIZE;
+        }
     (void)ks;
     /* also reserve pages for bitmap? bitmap is in BSS (kernel) already covered by kernel region; skip */
 
@@ -135,5 +160,5 @@ void pmm_free_page(void *p){
     }
 }
 
-u64 pmm_total_pages(void){ return total_pages; }
+u64 pmm_total_pages(void){ return usable_pages; }
 u64 pmm_free_pages(void){ return free_pages; }

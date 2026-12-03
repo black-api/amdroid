@@ -138,6 +138,9 @@ static rect_t key_rect(rect_t b, int r, int c){
     u32 w = (b.w - 3 * gap) / 4;
     u32 h = 52;
     u32 top = b.y + 110;
+    /* a short window (800x600 desktop) shrinks the keys instead of cutting off the last row */
+    u32 fit = b.h > 110 + 4 * gap ? (b.h - 110 - 4 * gap) / 5 : 0;
+    if(fit < h) h = fit;
     return (rect_t){ b.x + (u32)c * (w + gap), top + (u32)r * (h + gap), w, h };
 }
 
