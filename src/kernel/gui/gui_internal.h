@@ -151,6 +151,7 @@ int  isl_click(void);                         /* returns the app a clicked notif
 void isl_reset_position(void);
 void isl_close(void);
 void isl_toggle_open(void);
+int  isl_step(int cur, int target);           /* one tick of the island's easing */
 int  ui_mouse_x(void);
 int  ui_mouse_y(void);
 

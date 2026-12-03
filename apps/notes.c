@@ -129,7 +129,7 @@ static void draw_preview(rect_t b){
     if(pscroll > maxs) pscroll = maxs;
     if(pscroll < 0) pscroll = 0;
     pheight = md_draw(text, len, (int)b.x + 12, top - pscroll, (int)b.w - 24, &d);
-    if(len == 0) ui_text(b.x + 12, (u32)top, "(empty note - press Tab to write)", C_DIM, UI_SCALE);
+    if(len == 0) ui_text(b.x + 12, (u32)top, "(empty note - press Edit to write)", C_DIM, UI_SCALE);
 }
 
 static void n_draw(rect_t b, int focused){
@@ -151,7 +151,11 @@ static void n_draw(rect_t b, int focused){
 
     if(preview){
         draw_preview(b);
+#ifdef PHONE
+        ui_text(b.x, b.y + b.h - 24, "Preview - press Edit to change it, swipe to scroll", C_DIM, 1);
+#else
         ui_text(b.x, b.y + b.h - 24, "Preview - Tab to edit, arrows / Page Up / Page Down to scroll", C_DIM, 1);
+#endif
         return;
     }
 

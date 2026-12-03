@@ -800,7 +800,7 @@ static int draw_discover(rect_t c, int y){
     int cx = x;
     for(int k = 0; k < NCATS; k++){
         int cw = tw(cats[k], 1) + 32;
-        if(cx + cw > x + w) break;
+        if(cx + cw > x + w && cx > x){ cx = x; y += 34 + 10; }   /* narrow screen: a second row, none dropped */
         int on = chip == k;
         u32 bg = on ? ui_accent() : (hovered(H_CHIP, k) ? CARD_HI : SURF);
         rr(cx, y, cw, 34, 17, bg);
@@ -913,8 +913,9 @@ static int draw_detail(rect_t c, int y){
         int cx = x + k * cw;
         if(k) box(cx, y + 16, 1, 44, LINE);
         text(cx + (cw - tw(lab[k], 1)) / 2, y + 14, lab[k], DIM, 1);
-        char v[24]; fit(v, sizeof v, val[k], cw - 16, 2);
-        text(cx + (cw - tw(v, 2)) / 2, y + 34, v, TXT, 2);
+        int vs = tw(val[k], 2) > cw - 16 ? 1 : 2;          /* a phone's columns: small type before cutting */
+        char v[24]; fit(v, sizeof v, val[k], cw - 16, vs);
+        text(cx + (cw - tw(v, vs)) / 2, y + (vs == 2 ? 34 : 42), v, TXT, vs);
     }
     y += 76 + 32;
 

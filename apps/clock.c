@@ -52,8 +52,10 @@ static void fmt_stop(char *out, u64 ticks){
     out[p] = 0;
 }
 
-static rect_t start_btn(rect_t b){ return (rect_t){ b.x, b.y + 330, 180, 44 }; }
-static rect_t reset_btn(rect_t b){ return (rect_t){ b.x + 196, b.y + 330, 140, 44 }; }
+/* the buttons sit at 330, or on the bottom edge of a window too short for that (800x600) */
+static u32 btn_y(rect_t b){ return b.y + (b.h < 374 && b.h > 44 ? b.h - 44 : 330); }
+static rect_t start_btn(rect_t b){ return (rect_t){ b.x, btn_y(b), 180, 44 }; }
+static rect_t reset_btn(rect_t b){ return (rect_t){ b.x + 196, btn_y(b), 140, 44 }; }
 
 static void toggle(void){
     u64 now = timer_ticks();

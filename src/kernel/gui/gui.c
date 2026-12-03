@@ -33,10 +33,12 @@ int ui_mouse_y(void){ return g_my; }
 int ui_mouse_held(void){ return g_held; }
 void gui_present_all(void){ present_all = 1; }
 
+static int touch_mode = 0;       /* the last pointer event came from a tablet, not a mouse */
+
 static void set_start(int open, u64 now){
     if(open && !start_open){ start_opened_at = now; tb_menu_reset(); }
     start_open = open;
-    osk_show(open);                       /* the Start menu is searchable: a finger needs keys */
+    osk_show(open && touch_mode);         /* the Start menu is searchable: a finger needs keys, a mouse user has a keyboard */
 }
 
 /* ---- repainting ----
@@ -172,7 +174,7 @@ static void close_all(void){
     for(int a = 0; a < UI_MAX_APPS; a++) if(ui_apps[a] && win_is_open(a)) win_close_app(a);
 }
 
-static void run_item(item_t it, u64 now, int *next_vt){
+static __attribute__((unused)) void run_item(item_t it, u64 now, int *next_vt){
     if(it.kind == IT_START || it.kind == IT_SEARCH){ set_start(!start_open, now); return; }
     if(it.kind == IT_TERM){ launch(UI_MAX_APPS, now, next_vt); return; }
     if(it.kind == IT_CC){ pn_toggle(PN_CC, now); return; }
@@ -338,7 +340,6 @@ static void do_action(int action, int a, u64 now, int *next_vt){
 #define TOUCH_NOTCH  48      /* pixels of finger travel that make one wheel step */
 #define TOUCH_LONG   50      /* ticks (10 ms each) held still before it is a long press */
 
-static int touch_mode = 0;       /* the last pointer event came from a tablet, not a mouse */
 static int t_active = 0;         /* a finger is down */
 static int t_app = -1;           /* the window it went down in, or -1 for the desktop */
 static int t_x0 = 0, t_y0 = 0;   /* where it went down */
@@ -415,9 +416,26 @@ static void touch_frame(int mx, int my, int held, rect_t bar, int n, int sw, int
     if(!t_long) touch_move(mx, my);
 }
 
+#ifdef PHONE
+/* The finger that is down belongs to the notification island or its pop-up, so the
+ * shell underneath must not read it as a tap on an icon or a swipe. */
+static int overlay_grab = 0;
+#endif
+
 /* A mouse press at (x, y). */
 static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next_vt){
     if(osk_press(x, y)) return;                       /* the keyboard covers everything else */
+#ifdef PHONE
+    if(!ph_locked() && !phone_call_wants_screen()){
+        if(pn_which()){                              /* a tap outside the island only closes it */
+            overlay_grab = 1;
+            if(pn_hit(bar, (u32)sw, x, y)) pn_press(bar, (u32)sw, x, y, now);
+            else pn_close();
+            return;
+        }
+        if(isl_hit(x, y)){ overlay_grab = 1; isl_press(x, y); return; }
+    }
+#endif
     /* An open panel owns its press before the phone shell does. */
     if(pn_which()){
         if(pn_hit(bar, (u32)sw, x, y)){
@@ -441,6 +459,9 @@ static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next
         if(cm_click(x, y, &action, &ctx)) do_action(action, ctx, now, next_vt);
         return;                                    /* a click outside only closes the menu */
     }
+#ifdef PHONE
+    (void)n;
+#else                                                 /* the phone draws no taskbar or dock */
     if(isl_hit(x, y)){
         isl_press(x, y);                             /* a click or a drag: decided when the button comes up */
         return;
@@ -472,6 +493,7 @@ static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next
         return;
     }
     if(dk_over(x, y)) return;                        /* the dock's own surface */
+#endif
 
     int a = win_at(x, y);
     if(a < 0){
@@ -567,7 +589,10 @@ static void compose(box_t box, u64 now, const item_t *it, int n, rect_t bar, int
         if(win_top_app() >= 0) ph_draw_app_bar(win_top_app());
         else ph_draw_dock();
     }
-    pn_draw(bar, sw, now);
+    if(!ph_locked() && !phone_call_wants_screen()){
+        pn_draw(bar, sw, now);                       /* the notification island */
+        isl_draw(now);                               /* a notification popping up */
+    }
     cm_draw(mx, my, now);
     osk_draw();
     ui_cursor(mx, my);
@@ -717,11 +742,27 @@ int gui_run(void){
 #ifdef PHONE
         {
             int in_bar = win_top_app() >= 0 && my >= PHONE_STATUS_H && my < PHONE_STATUS_H + PHONE_BAR_H;
-            int act = (phone_call_wants_screen() || (osk_visible() && !in_bar))
+            /* A swipe that starts in the padding under the keyboard's last row (no key there)
+             * still belongs to the shell, so "swipe up for home" works while typing. */
+            static int nav_grab = 0, was_down = 0;
+            if((held & 1) && !was_down) nav_grab = osk_visible() && my >= (int)sh - 12;
+            was_down = held & 1;
+            if(pn_which() && (ph_locked() || phone_call_wants_screen())) pn_close();
+            int act = (overlay_grab || phone_call_wants_screen() || (osk_visible() && !in_bar && !nav_grab))
                       ? 0 : ph_update(mx, my, held & 1, now, win_top_app());
+            if(!(held & 1)) overlay_grab = 0;
+            if(nav_grab && (ph_recents_active() || ph_drawer_active())) osk_show(0);
             if(act == 1){ osk_show(0); for(int a = 0; a < UI_MAX_APPS; a++) if(ui_apps[a] && win_is_open(a)) win_minimize(a); }
-            else if(act == 2) pn_toggle(PN_NC, now);
-            else if(act == 3){ osk_show(0); if(win_top_app() >= 0) win_minimize(win_top_app()); } /* back backgrounds the app; recents closes it */
+            else if(act == 2){ osk_show(0); pn_toggle(PN_NC, now); }
+            else if(act == 3){                       /* back: up a level inside the app, else it goes to the background */
+                osk_show(0);
+                int top = win_top_app(), used = 0;
+                if(top >= 0 && ui_apps[top]->back){
+                    ui_app_enter(top); used = ui_apps[top]->back(); ui_app_leave();
+                }
+                if(used) win_mark_dirty(top);
+                else if(top >= 0) win_minimize(top);  /* recents is what closes it */
+            }
             else if(act == 5){ osk_show(!osk_visible()); }
             else if(act >= 100 && act < 100 + UI_MAX_APPS) launch(act - 100, now, &next_vt);
         }

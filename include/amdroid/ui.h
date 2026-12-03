@@ -205,6 +205,8 @@ typedef struct app {
     int  home;                                /* home-grid visibility: UI_HOME_* (0 = always) */
     int  nochrome;                            /* the phone build: the app draws its own bars and
                                                * fills the screen (no shell title bar above it) */
+    int  (*back)(void);                       /* the phone build: the shell's back arrow; return 1
+                                               * when the app went back a level itself (optional) */
 } app_t;
 /* Which apps appear on the phone home grid. NORMAL: always. HIDDEN: never (moved into Settings).
  * DEV: only in Developer Mode. ROOT: only when developer + rooted + unlocked (e.g. Terminal). */

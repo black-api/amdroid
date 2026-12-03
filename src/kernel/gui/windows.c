@@ -149,6 +149,8 @@ static void place(int a){
     u32 h = avail * 90 / 100;
     if(h < 560) h = avail < 560 ? avail : 560;
     if(h > 720) h = 720;
+    u32 room = work_area().h;                        /* short screens (800x600): never under the taskbar */
+    if(h > room) h = room;
     int off = cascade * 36;
     cascade = (cascade + 1) % 5;
     int x = (scr_w - (int)w) / 2 + off - 72;

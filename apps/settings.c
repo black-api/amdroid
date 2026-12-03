@@ -1,5 +1,7 @@
 /* Settings: a list of pages on the left, the page's controls on the right (scrolls when the
- * window is short). Every control is described once, in page_body(), which is run three
+ * window is short). The phone build instead starts on a full-width list; tapping a row opens
+ * that page, and the back arrow returns to the list. The desktop-only pages (island, dock,
+ * widgets) are not in the phone's list. Every control is described once, in page_body(), which is run three
  * ways: to draw, to handle a click and to follow a slider that is being dragged - so what
  * you see is always what you hit. */
 #include "amdroid/ui.h"
@@ -12,13 +14,31 @@ extern int browser_adblock, browser_sort_downloads;     /* apps/browser.c */
 
 /* P_DEVELOPER must stay last: it is shown only when Developer Mode is on. */
 enum { P_APPEARANCE, P_ISLAND, P_DOCK, P_WIDGETS, P_SOUND, P_BROWSER, P_NETWORK, P_ABOUT, P_LOCK, P_DEVELOPER, P_N };
+#ifndef PHONE
 static const char *PAGE_NAME[P_N] = { "Appearance", "Dynamic Island", "Dock", "Widgets", "Sound & screen", "Browser", "Network", "About", "Lock", "Developer" };
 static int npages(void){ return ui_prefs.dev_mode ? P_N : P_N - 1; }   /* hide Developer unless unlocked */
+#endif
 
 static int page = P_APPEARANCE;
 static int scroll = 0, content_h = 0;
 static int drag_id = -1;                     /* the slider being dragged */
 static int next_id = 0;
+#ifdef PHONE
+static int in_list = 1;                      /* the list of pages, or one page */
+static const struct { int page; const char *name, *sub; } PH_ROW[] = {
+    { P_APPEARANCE, "Appearance",     "Colour, wallpaper, glass, motion" },
+    { P_SOUND,      "Sound & screen", "Volume and brightness" },
+    { P_LOCK,       "Lock screen",    "PIN, pattern or password" },
+    { P_NETWORK,    "Network",        "Connection and address" },
+    { P_BROWSER,    "Browser",        "Ad blocking and downloads" },
+    { P_ABOUT,      "About phone",    "Device and build number" },
+    { P_DEVELOPER,  "Developer",      "Root and OEM unlock" },      /* last: only in Developer Mode */
+};
+#define PH_NROW ((int)(sizeof PH_ROW / sizeof PH_ROW[0]))
+static int ph_rows(void){ return ui_prefs.dev_mode ? PH_NROW : PH_NROW - 1; }
+static rect_t ph_row(rect_t b, int i){ return (rect_t){ b.x + 8, b.y + 8 + (u32)i * 88, b.w - 16, 80 }; }
+#define PH_TITLE_H 68
+#endif
 
 enum { M_DRAW, M_CLICK, M_DRAG };
 typedef struct {
@@ -29,9 +49,14 @@ typedef struct {
 
 void ui_settings_page(int p){
     if(p >= 0 && p < P_N){ page = p; scroll = 0; }
+#ifdef PHONE
+    in_list = 0;
+#endif
 }
 
+#ifndef PHONE
 static int side_w(rect_t b){ return b.w < 560 ? 150 : 190; }
+#endif
 
 /* ---- the pieces ---- */
 static rect_t take(ctx_t *c, int h){
@@ -53,9 +78,23 @@ static void heading(ctx_t *c, const char *t){
     rect_t r = take(c, 30);
     if(c->mode == M_DRAW && seen(c, r)) ui_text(r.x, r.y + 8, t, ui_accent(), 1);
 }
+/* a line of explanation, wrapped to the pane (a phone's is narrow) */
 static void note(ctx_t *c, const char *t){
-    rect_t r = take(c, 28);
-    if(c->mode == M_DRAW && seen(c, r)) ui_text(r.x, r.y + 6, t, C_MUTED, 1);
+    char line[96];
+    u32 cpl = c->pane.w / ui_text_w("m", 1);
+    if(cpl < 8) cpl = 8;
+    if(cpl > sizeof line - 1) cpl = sizeof line - 1;
+    do{
+        u32 n = 0, cut = 0;
+        while(n < cpl && t[n]){ if(t[n] == ' ') cut = n; n++; }
+        if(t[n] && t[n] != ' ' && cut) n = cut;            /* break between words */
+        for(u32 i = 0; i < n; i++) line[i] = t[i];
+        line[n] = 0;
+        t += n;
+        while(*t == ' ') t++;
+        rect_t r = take(c, *t ? 20 : 28);
+        if(c->mode == M_DRAW && seen(c, r)) ui_text(r.x, r.y + 6, line, C_MUTED, 1);
+    }while(*t);
 }
 static void gap(ctx_t *c, int h){ c->y += h; }
 
@@ -346,10 +385,21 @@ static void page_body(ctx_t *c){
 }
 
 static rect_t pane_of(rect_t b){
+#ifdef PHONE
+    return (rect_t){ b.x + 12, b.y + PH_TITLE_H, b.w - 32, b.h - PH_TITLE_H };   /* under the page's name */
+#else
     u32 sw = (u32)side_w(b);
     return (rect_t){ b.x + sw + 20, b.y, b.w - sw - 20 - 10, b.h };
+#endif
 }
-static rect_t page_rect(rect_t b, int i){ return (rect_t){ b.x, b.y + (u32)i * 46, (u32)side_w(b) - 6, 42 }; }
+#ifndef PHONE
+/* the rows close up in a short window (800x600), so the last pages stay reachable */
+static rect_t page_rect(rect_t b, int i){
+    u32 step = b.h / (u32)npages();
+    if(step > 46) step = 46;
+    return (rect_t){ b.x, b.y + (u32)i * step, (u32)side_w(b) - 6, step - 4 };
+}
+#endif
 
 static void clamp_scroll(rect_t pane){
     int max = content_h - (int)pane.h + 8;
@@ -360,16 +410,33 @@ static void clamp_scroll(rect_t pane){
 
 static void s_draw(rect_t b, int focused){
     (void)focused;
+#ifdef PHONE
+    if(in_list){
+        for(int i = 0; i < ph_rows(); i++){
+            rect_t r = ph_row(b, i);
+            ui_rrect(r.x, r.y, r.w, r.h, 16, C_CARD);
+            ui_text(r.x + 22, r.y + 14, PH_ROW[i].name, C_TEXT, UI_SCALE);
+            ui_text(r.x + 22, r.y + 52, PH_ROW[i].sub, C_MUTED, 1);
+            int cx = (int)(r.x + r.w) - 32, cy = (int)(r.y + r.h / 2);     /* the > */
+            ui_line(cx, cy - 9, cx + 9, cy, 3, C_DIM);
+            ui_line(cx + 9, cy, cx, cy + 9, 3, C_DIM);
+        }
+        return;
+    }
+    for(int i = 0; i < PH_NROW; i++)
+        if(PH_ROW[i].page == page) ui_text(b.x + 12, b.y + 12, PH_ROW[i].name, C_TEXT, 3);
+#else
     /* the page list */
     for(int i = 0; i < npages(); i++){
         rect_t r = page_rect(b, i);
         if(i == page){
             ui_rrect(r.x, r.y, r.w, r.h, 12, C_CARD_HI);
-            ui_rrect(r.x + 6, r.y + 11, 4, 20, 2, ui_accent());
+            ui_rrect(r.x + 6, r.y + (r.h - 20) / 2, 4, 20, 2, ui_accent());
         }
-        ui_text(r.x + 20, r.y + 13, PAGE_NAME[i], i == page ? C_TEXT : C_MUTED, 1);
+        ui_text(r.x + 20, r.y + (r.h - 16) / 2, PAGE_NAME[i], i == page ? C_TEXT : C_MUTED, 1);
     }
     ui_fill((rect_t){ b.x + (u32)side_w(b) + 6, b.y, 1, b.h }, C_SEP);
+#endif
 
     ctx_t c = { .pane = pane_of(b), .mode = M_DRAW };
     clamp_scroll(c.pane);
@@ -388,8 +455,16 @@ static void s_draw(rect_t b, int focused){
 }
 
 static void s_click(rect_t b, int x, int y){
+#ifdef PHONE
+    if(in_list){
+        for(int i = 0; i < ph_rows(); i++)
+            if(ui_contains(ph_row(b, i), x, y)){ page = PH_ROW[i].page; scroll = 0; in_list = 0; ui_redraw(); }
+        return;
+    }
+#else
     for(int i = 0; i < npages(); i++)
         if(ui_contains(page_rect(b, i), x, y)){ if(page != i){ page = i; scroll = 0; } return; }
+#endif
     ctx_t c = { .pane = pane_of(b), .mode = M_CLICK, .cx = x, .cy = y };
     page_body(&c);
 }
@@ -405,6 +480,9 @@ static void s_move(rect_t b, int x, int y){
 
 static void s_scroll(rect_t b, int x, int y, int dz){
     (void)x; (void)y;
+#ifdef PHONE
+    if(in_list) return;
+#endif
     scroll += dz * 48;
     clamp_scroll(pane_of(b));
 }
@@ -412,13 +490,31 @@ static void s_scroll(rect_t b, int x, int y, int dz){
 /* A finger: the pane follows it pixel for pixel. */
 static void s_scroll_px(rect_t b, int x, int y, int dy){
     (void)x; (void)y;
+#ifdef PHONE
+    if(in_list) return;
+#endif
     scroll += dy;
     clamp_scroll(pane_of(b));
 }
 
+#ifdef PHONE
+static int s_back(void){
+    if(in_list) return 0;
+    in_list = 1; drag_id = -1;
+    ui_redraw();
+    return 1;
+}
+/* closed from the open-apps screen: the next visit starts at the list */
+static void s_close(void){ in_list = 1; drag_id = -1; scroll = 0; }
+#endif
+
 static int s_key(int c){
+#ifdef PHONE
+    if(c == 27) return s_back();
+#else
     if(c == KEY_DOWN){ if(page < npages() - 1){ page++; scroll = 0; } return 1; }
     if(c == KEY_UP){ if(page > 0){ page--; scroll = 0; } return 1; }
+#endif
     if(c == KEY_PGDN){ scroll += 240; return 1; }
     if(c == KEY_PGUP){ scroll -= 240; if(scroll < 0) scroll = 0; return 1; }
     if(c == 'a' || c == 'A'){ ui_anim_on = !ui_anim_on; ui_prefs_changed(); return 1; }
@@ -430,7 +526,12 @@ const app_t app_settings = {
     .name = "Settings",
     .icon = UI_ICO_SETTINGS,
     .open = NULL,
+#ifdef PHONE
+    .close = s_close,
+    .back = s_back,
+#else
     .close = NULL,
+#endif
     .draw = s_draw,
     .key = s_key,
     .click = s_click,
