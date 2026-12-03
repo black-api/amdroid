@@ -73,18 +73,19 @@
   }
   /* short windows: a section grows with its words instead of letting them run into the next one */
   @media (min-width: 640px) and (max-height: 899px) { main > section, footer.closing { height: auto !important; min-height: calc(var(--h, 1) * 100svh) !important; } }
+  .brandmark { display: block; width: 30px; height: 30px; }
   /* the commands */
   .cmd { margin: var(--s-3) 0 var(--s-5); padding: var(--s-3) 0; border-block: 1px solid var(--line); font: 400 14px/1.7 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
 <!-- type: software
-     deal: hero collage, nav-centre, close-type, footer-columns, rhythm surface-pairs, buttons solid, mark ring, ground sage
+     deal: hero collage, nav-centre, close-type, footer-columns, rhythm surface-pairs, buttons solid, mark wings (chosen by the owner), ground sage
      moments: line-carries-colour (#phone); the first dealt marquee-row was dealt again: it ran past the page edge and had no real words to carry -->
 <header class="nav nav--centre">
   <div class="wrap nav__bar">
     <a class="skip-link" href="#top">Skip to content</a>
-    <a class="nav__logo" href="#top"><span class="mark" data-mark="ring" aria-hidden="true"></span>Am-Droid</a>
+    <a class="nav__logo" href="#top"><img class="brandmark" src="mark.svg" alt="" width="30" height="30">Am-Droid</a>
     <nav class="nav__links" aria-label="Main">
       <div class="nav__item"><a class="nav__link" href="#desktop">Desktop</a></div>
       <div class="nav__item"><a class="nav__link" href="#phone">Phone</a></div>
@@ -186,7 +187,7 @@
     <div class="closing__links">
       <div class="grid">
         <div class="span-4 stack-4">
-          <a class="nav__logo" href="#top"><span class="mark" data-mark="ring" aria-hidden="true"></span>Am-Droid</a>
+          <a class="nav__logo" href="#top"><img class="brandmark" src="mark.svg" alt="" width="30" height="30">Am-Droid</a>
           <p class="footer__lede">An operating system written from scratch for 64-bit PCs.</p>
         </div>
         <div class="span-2 footer__col"><h3>Tour</h3><ul><li><a href="#desktop">Desktop</a></li><li><a href="#phone">Phone</a></li></ul></div>
