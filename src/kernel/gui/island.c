@@ -74,9 +74,9 @@ void ui_notify(int app, const char *title, const char *body){
 }
 
 /* ---- looks, from the preferences ---- */
-static const int IDLE_W[3] = { 190, 240, 300 }, IDLE_H[3] = { 40, 46, 54 }, CARD_W[3] = { 560, 640, 720 };
+static const int __attribute__((unused)) IDLE_W[3] = { 190, 240, 300 }, IDLE_H[3] = { 40, 46, 54 }, CARD_W[3] = { 560, 640, 720 };
 static int note_ticks(void){ return ui_prefs.isl_secs * 100; }
-static int card_w(void){ return CARD_W[ui_prefs.isl_size]; }
+static int __attribute__((unused)) card_w(void){ return CARD_W[ui_prefs.isl_size]; }
 /* The resting pill's width: the stats face needs room for its longest text ("CPU 100%  RAM 100%"). */
 static int idle_w(void){
     int w = IDLE_W[ui_prefs.isl_size];
@@ -85,11 +85,16 @@ static int idle_w(void){
 }
 
 typedef struct { u32 fill, edge, fg, muted, dim, rule, bar_back; int has_edge; } look_t;
+#ifdef PHONE
+#define ISL_STYLE ISL_STYLE_BLACK        /* the phone has no island settings: always the black one */
+#else
+#define ISL_STYLE ui_prefs.isl_style
+#endif
 static look_t look(void){
-    if(ui_prefs.isl_style == ISL_STYLE_ACCENT)
+    if(ISL_STYLE == ISL_STYLE_ACCENT)
         return (look_t){ ui_accent(), 0, 0x0B0F12, 0x1E2A33, 0x34444F, 0x2B3944, 0x4A6B7E, 0 };
     look_t l = { 0x000000, ui_accent(), C_TEXT, C_MUTED, C_DIM, 0x2A2F33, 0x22282C, 0 };
-    if(ui_prefs.isl_style == ISL_STYLE_OUTLINE) l.has_edge = 1;
+    if(ISL_STYLE == ISL_STYLE_OUTLINE) l.has_edge = 1;
     return l;
 }
 
@@ -107,8 +112,8 @@ static void idle_text(char *out, u32 cap){
     if(ui_prefs.isl_idle == ISL_IDLE_NAME) ui_copy(out, "am-droid", cap);
 }
 
-/* One timer tick of easing towards the target size. */
-static int step_to(int cur_v, int target){
+/* One timer tick of easing towards the target size (the phone's shade uses it too). */
+int isl_step(int cur_v, int target){
     int d = target - cur_v;
     if(d == 0) return cur_v;
     int s = d / 6;
@@ -116,16 +121,59 @@ static int step_to(int cur_v, int target){
     return cur_v + s;
 }
 
-static int open_height(void){ return 128 + 24 + (nhist ? (nhist > NOTE_KEEP ? NOTE_KEEP : nhist) * 56 : 40); }
+static int __attribute__((unused)) open_height(void){ return 128 + 24 + (nhist ? (nhist > NOTE_KEEP ? NOTE_KEEP : nhist) * 56 : 40); }
 
 /* ---- where it is ---- */
-static int pos_cx(void){ return ui_prefs.isl_x >= 0 ? ui_prefs.isl_x : scr_w / 2; }
-static int pos_top(void){ return ui_prefs.isl_y >= 0 ? ui_prefs.isl_y : ISL_TOP; }
+static int __attribute__((unused)) pos_cx(void){ return ui_prefs.isl_x >= 0 ? ui_prefs.isl_x : scr_w / 2; }
+static int __attribute__((unused)) pos_top(void){ return ui_prefs.isl_y >= 0 ? ui_prefs.isl_y : ISL_TOP; }
 
 /* ---- dragging ---- */
 static int pressing = 0, dragging = 0;
 static int press_x, press_y, grab_dx, grab_dy;
 
+#ifdef PHONE
+/* On the phone there is no resting island: a pill appears at the top, grows into the
+ * notification's card, folds back into a pill and is gone. */
+#define PH_PILL_W 120
+#define PH_PILL_H 28
+void isl_update(u32 sw, u64 now, int animate){
+    scr_w = (int)sw;
+    scr_h = (int)fb_height();
+    u64 steps = now - last_now > 8 ? 8 : now - last_now;
+    last_now = now;
+    int call = phone_call_wants_screen();
+    if(call || pn_which()){ nqueue = 0; showing = 0; }      /* both already say it; it is in the list */
+    if(call || ph_locked()){                                /* locked: queued ones wait for the unlock */
+        showing = 0; pressing = 0; isl_w = isl_h = 0;
+        box = (rect_t){ 0, 0, 0, 0 };
+        return;
+    }
+    if(pressing) shown_at = now;                            /* it stays while a finger is on it */
+    if(showing && now - shown_at >= (u64)note_ticks()) showing = 0;
+    int dict = dict_state() != DICT_IDLE;
+    if(dict && showing) shown_at = now;
+    if(!showing && nqueue > 0 && !dict && !pn_which()){
+        cur = queue[0];
+        for(int i = 1; i < nqueue; i++) queue[i - 1] = queue[i];
+        nqueue--;
+        showing = 1;
+        shown_at = now;
+    }
+    int want = showing || dict;
+    tgt_w = want ? scr_w - 20 : PH_PILL_W;
+    tgt_h = want ? 92 : PH_PILL_H;
+    if(!isl_w && want){ isl_w = PH_PILL_W; isl_h = PH_PILL_H; }
+    if(isl_w){
+        if(!animate){ isl_w = tgt_w; isl_h = tgt_h; }
+        else for(u64 k = 0; k < steps; k++){
+            isl_w = isl_step(isl_w, tgt_w);
+            isl_h = isl_step(isl_h, tgt_h);
+        }
+        if(!want && isl_w <= PH_PILL_W + 6 && isl_h <= PH_PILL_H + 6) isl_w = isl_h = 0;
+    }
+    box = isl_w ? (rect_t){ (u32)(scr_w - isl_w) / 2, 8, (u32)isl_w, (u32)isl_h } : (rect_t){ 0, 0, 0, 0 };
+}
+#else
 void isl_update(u32 sw, u64 now, int animate){
     scr_w = (int)sw;
     if(!scr_h) scr_h = (int)fb_height();
@@ -149,8 +197,8 @@ void isl_update(u32 sw, u64 now, int animate){
     tgt_w = tw; tgt_h = th;
     if(animate){
         for(u64 k = 0; k < steps; k++){
-            isl_w = step_to(isl_w, tw);
-            isl_h = step_to(isl_h, th);
+            isl_w = isl_step(isl_w, tw);
+            isl_h = isl_step(isl_h, th);
         }
     } else {
         isl_w = tw; isl_h = th;
@@ -163,6 +211,7 @@ void isl_update(u32 sw, u64 now, int animate){
     if(top > scr_h - isl_h - 6) top = scr_h - isl_h - 6;
     box = (rect_t){ (u32)left, (u32)top, (u32)isl_w, (u32)isl_h };
 }
+#endif
 
 /* The icon of a notification: its app's, or a bell. */
 static void note_icon(int app, u32 x, u32 y, u32 size, u32 tile, u32 glyph){
@@ -230,6 +279,7 @@ void isl_damage(u64 now){
 
 void isl_draw(u64 now){
     rect_t b = box;
+    if(!b.w) return;                                  /* the phone's, when nothing is announced */
     if(!fb_clip_hits((i32)b.x - 4, (i32)b.y - 4, (i32)b.w + 10, (i32)b.h + 14)) return;
     look_t lk = look();
     u32 rad = b.h / 2 > 30 ? 30 : b.h / 2;
@@ -238,8 +288,8 @@ void isl_draw(u64 now){
         ui_rrect(b.x, b.y, b.w, b.h, rad, lk.edge);
         if(b.w > 8 && b.h > 8) ui_rrect(b.x + 2, b.y + 2, b.w - 4, b.h - 4, rad > 2 ? rad - 2 : rad, lk.fill);
     } else ui_rrect(b.x, b.y, b.w, b.h, rad, lk.fill);
-    u32 tile = ui_prefs.isl_style == ISL_STYLE_ACCENT ? 0x0B0F12 : ui_accent();
-    u32 glyph = ui_prefs.isl_style == ISL_STYLE_ACCENT ? ui_accent() : C_BAR;
+    u32 tile = ISL_STYLE == ISL_STYLE_ACCENT ? 0x0B0F12 : ui_accent();
+    u32 glyph = ISL_STYLE == ISL_STYLE_ACCENT ? ui_accent() : C_BAR;
 
     int m = mode();
     if(m == 3){
@@ -306,7 +356,7 @@ void isl_draw(u64 now){
         u32 left = note_left(now);
         ui_fill((rect_t){ b.x + 92, b.y + b.h - 10, full - 20, 2 }, lk.bar_back);
         if(left > 20) ui_fill((rect_t){ b.x + 92, b.y + b.h - 10, left - 20, 2 },
-                              ui_prefs.isl_style == ISL_STYLE_ACCENT ? 0x0B0F12 : ui_accent());
+                              ISL_STYLE == ISL_STYLE_ACCENT ? 0x0B0F12 : ui_accent());
     } else if(m == 1 && ui_prefs.isl_idle != ISL_IDLE_HIDDEN){
         char t[32];
         idle_text(t, sizeof t);
@@ -352,6 +402,17 @@ static void settle(void){
  * finishes the click or the drag. Returns the app a clicked notification opens, or -1. */
 int isl_drag(int mx, int my, int held){
     if(!pressing) return -1;
+#ifdef PHONE
+    if(held) return -1;                               /* decided when the finger lifts */
+    pressing = 0;
+    int dx = mx - press_x, dy = my - press_y;
+    if(!showing) return -1;
+    if(dy > 40){ showing = 0; pn_toggle(PN_NC, timer_ticks()); return -1; }   /* pulled down: the whole list */
+    if(dy < -24 || dx > 80 || dx < -80){ showing = 0; return -1; }            /* flicked away */
+    if(dx > DRAG_SLOP || dx < -DRAG_SLOP || dy > DRAG_SLOP || dy < -DRAG_SLOP) return -1;
+    showing = 0;
+    return cur.app;                                   /* a tap opens its app */
+#endif
     if(held){
         int dx = mx - press_x, dy = my - press_y;
         if(!dragging && (dx > DRAG_SLOP || dx < -DRAG_SLOP || dy > DRAG_SLOP || dy < -DRAG_SLOP)) dragging = 1;

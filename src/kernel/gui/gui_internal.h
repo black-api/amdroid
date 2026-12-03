@@ -7,10 +7,62 @@
 void gui_damage(int x, int y, int w, int h);
 void gui_damage_all(void);
 
+/* ---- osk.c: the touch keyboard ---- */
+void osk_init(u32 w, u32 h);
+void osk_show(int on);
+int  osk_visible(void);
+int  osk_contains(int x, int y);
+void osk_draw(void);
+void osk_damage(void);
+int  osk_press(int x, int y);                 /* 1 when the press was on the keyboard */
+void osk_update(int x, int y, int touch);
+void osk_tick(u64 now);
+void osk_release(void);
+
+/* ---- phone.c: home screen and shell gestures (the touch build) ---- */
+#define PHONE_STATUS_H 40
+#define PHONE_BAR_H    56
+#define PHONE_NAV_H    18        /* the gesture strip the nav pill sits in */
+#ifdef PHONE
+void ph_init(u32 w, u32 h);
+void ph_damage(void);
+void ph_tick(void);
+void ph_draw_home(int sel);
+void ph_draw_dock(void);
+void ph_draw_status(void);
+int  ph_locked(void);
+/* lockscreen.c: lock methods + first-boot setup */
+void lk_init(u32 w, u32 h);
+int  lk_setup_active(void);
+int  lk_auth_active(void);
+int  lk_method(void);                         /* 0 swipe, 1 PIN, 2 pattern, 3 password */
+const char *lk_method_hint(void);
+void lk_cover(void);
+void lk_begin_auth(void);
+void lk_draw(void);
+int  lk_input(int x, int y, int down, u64 now);
+void lk_reset(void);
+const char *lk_method_name(void);
+void lk_start_change(void);
+void ph_lock_now(void);
+void ph_draw_lock(void);
+void ph_draw_app_bar(int a);
+int  ph_press(int x, int y, u64 now, int top_app);
+int  ph_update(int x, int y, int down, u64 now, int top_app); /* 0 none, 1 home, 2 notifications, 3 back, 4 scroll, 100+app */
+int  ph_recents_active(void);
+void ph_draw_recents(void);
+int  ph_drawer_active(void);
+u32  ph_home_sig(void);                       /* changes when the home screen's look changes */
+void ph_draw_drawer(void);
+void ph_draw_nav(void);                       /* the gesture strip at the bottom */
+void close_all_home(void);
+#endif
+
 /* ---- prefs.c ---- */
 void prefs_load(void);
 void prefs_tick(u64 now);
-void prefs_touch(void);                       /* saved soon, without repainting everything */
+void prefs_touch(void);
+void prefs_flush(void);                       /* write the settings now (before power off) */                       /* saved soon, without repainting everything */
 
 /* ---- wallpaper.c ---- */
 void wall_init(u32 w, u32 h);
@@ -99,6 +151,7 @@ int  isl_click(void);                         /* returns the app a clicked notif
 void isl_reset_position(void);
 void isl_close(void);
 void isl_toggle_open(void);
+int  isl_step(int cur, int target);           /* one tick of the island's easing */
 int  ui_mouse_x(void);
 int  ui_mouse_y(void);
 
@@ -110,7 +163,7 @@ void pn_close(void);
 void pn_close_outside(u64 now);               /* a click outside closed it */
 int  pn_hit(rect_t bar, u32 sw, int x, int y);
 int  pn_press(rect_t bar, u32 sw, int x, int y, u64 now);   /* an app to open (UI_MAX_APPS = Terminal), or -1 */
-void pn_update(rect_t bar, u32 sw, int mx, int my, int held);
+int  pn_update(rect_t bar, u32 sw, int mx, int my, int held); /* app to launch on release, or -1 */
 void pn_scroll(int dz);
 int  pn_key(int c);
 void pn_damage(rect_t bar, u32 sw, u64 now);

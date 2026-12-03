@@ -9,6 +9,7 @@
 #include "amdroid/types.h"
 #include "amdroid/timer.h"
 #include "amdroid/pmm.h"
+#include "amdroid/smp.h"
 #include "amdroid/keyboard.h"
 #include "amdroid/fuss.h"
 
@@ -29,6 +30,11 @@ int userdemo_run(void);
 #include "amdroid/sched.h"
 #include "amdroid/fbcon.h"
 #include "amdroid/fat32.h"
+#include "amdroid/pkg.h"
+#include "amdroid/tpm.h"
+#ifdef PHONE
+void lk_reset(void);        /* lockscreen.c */
+#endif
 #include <string.h>
 
 static char linebuf[256];
@@ -44,8 +50,8 @@ static int hist_n = 0;
 static int hist_idx = 0;       /* while browsing: index into hist, hist_n = the live line */
 
 static const char *cmd_names[] = {
-    "help", "ls", "cat", "echo", "pwd", "free", "uptime", "clear", "uname", "reboot",
-    "diskls", "diskcat", "fuss", "gui", "userdemo", "run", "ps", "kill", "date", "hussertest", 0
+    "help", "ls", "cat", "echo", "pwd", "free", "uptime", "clear", "uname", "reboot", "shutdown",
+    "diskls", "diskcat", "fuss", "gui", "userdemo", "run", "ps", "kill", "date", "hussertest", "pkg", "tpm", "lockreset", 0
 };
 
 /* Redraws the input line after the cursor's old place. Backspace moves the
@@ -339,6 +345,13 @@ static void show_proc(int pid, const char *name, const char *state, void *arg){
     console_printf("  %3d  %-8s %s\n", pid, state, name);
 }
 
+/* Another computer's desktop on this screen, until Esc: the Second Screen. */
+extern int netscreen_run(const char *spec);
+static void cmd_screen(const char *arg){
+    /* no argument: the address DISPLAY.CFG remembers from the last time */
+    netscreen_run(arg);
+}
+
 static void cmd_help(void){
     console_puts("Commands:\n");
     console_puts("  help        - show this help\n");
@@ -347,19 +360,25 @@ static void cmd_help(void){
     console_puts("  echo <text> - print text\n");
     console_puts("  pwd         - print working dir\n");
     console_puts("  free        - memory info\n");
+    console_puts("  memtest     - write and check every free page of RAM\n");
+    console_puts("  cpus        - CPU cores, and a quick parallel speed test\n");
     console_puts("  uptime      - ticks\n");
     console_puts("  clear       - clear screen\n");
     console_puts("  reboot      - reboot\n");
+    console_puts("  shutdown    - power off (ACPI)\n");
     console_puts("  uname       - OS info\n");
     console_puts("  diskls      - list FAT32 root\n");
     console_puts("  diskcat <f> - read FAT32 file\n");
     console_puts("  gui         - launch graphical UI\n");
+    console_puts("  screen [<ip>[:port]] - another computer's desktop, full screen (Esc to leave)\n");
     console_puts("  fuss <file> - run a Fuss program (.fas) from the disk\n");
     console_puts("  userdemo    - run a built-in ring 3 program\n");
     console_puts("  run <file>  - run a static ELF program from the disk\n");
     console_puts("  ps          - list processes\n");
     console_puts("  kill [-N] <pid> - send a signal (default: terminate)\n");
     console_puts("  date        - show the real-time clock\n");
+    console_puts("  tpm         - show the TPM (1.2 or 2.0) and its vendor ID\n");
+    console_puts("  lockreset   - forget the phone lock and run the first-boot setup again\n");
     console_puts("  whoami      - show the current user\n");
     console_puts("  record <s> <FILE.WAV> - record from the sound card input (root)\n");
     console_puts("  dictate [s]          - speak into the microphone, get the text\n");
@@ -370,6 +389,7 @@ static void cmd_help(void){
     console_puts("  fsck        - free clusters that no file uses (after a crash)\n");
     console_puts("  usbumount   - back to the boot disk\n");
     console_puts("  mkdir <path> - make a directory on the disk\n");
+    console_puts("  pkg [cmd]   - package manager: list, available, info, install, remove\n");
     console_puts("  install a.b.c.d port /path NAME - download a program to the disk (root)\n");
     console_puts("  ifconfig    - show the network interface\n");
     console_puts("  ping <ip>   - ICMP echo\n");
@@ -543,8 +563,55 @@ int shell_run(void){
         else if(strcmp(cmd,"scribe")==0) cmd_scribe(arg);
         else if(strcmp(cmd,"dictate")==0) cmd_dictate(arg);
         else if(strcmp(cmd,"ask")==0) cmd_ask(arg);
+        else if(strcmp(cmd,"screen")==0) cmd_screen(arg);
         else if(strcmp(cmd,"echo")==0) console_printf("%s\n", arg);
         else if(strcmp(cmd,"pwd")==0) console_puts("/\n");
+        else if(strcmp(cmd,"cpus")==0){
+            /* how many cores run, and the same sum done on one core and then on all of them */
+            extern u64 sched_tsc(void);
+            static u64 sums[64];
+            struct { u64 n; } job = { 400000000ULL };
+            void part(void *arg, int p, int np){
+                u64 n = ((u64 *)arg)[0], lo = n * (u64)p / (u64)np, hi = n * (u64)(p + 1) / (u64)np, s = 0;
+                for(u64 i = lo; i < hi; i++) s += i * i ^ (i >> 3);
+                sums[p] = s;
+            }
+            u64 t0 = timer_ticks();
+            part(&job, 0, 1);
+            u64 one = sums[0];
+            u64 t1 = timer_ticks();
+            smp_parallel(part, &job);
+            u64 t2 = timer_ticks();
+            u64 all = 0;
+            for(int i = 0; i < smp_cpus(); i++) all += sums[i];
+            console_printf("%d CPU core(s). One core: %u ms, all cores: %u ms (%s)\n", smp_cpus(),
+                           (u32)((t1 - t0) * 10), (u32)((t2 - t1) * 10), all == one ? "same result" : "RESULTS DIFFER");
+        }
+        else if(strcmp(cmd,"memtest")==0){
+            /* takes every free page, writes a pattern into each, reads it back, gives them back */
+            /* "memtest 64": every page is taken, every 64th written and checked (quicker) */
+            static void *pages[1 << 22];              /* up to 16 GB of pages */
+            u64 n = 0, bad = 0, top = 0, tested = 0, step = 1;
+            if(arg && *arg >= '1' && *arg <= '9'){ step = 0; for(const char *c = arg; *c >= '0' && *c <= '9'; c++) step = step * 10 + (u64)(*c - '0'); }
+            void *p;
+            while(n < (1 << 22) && (p = pmm_alloc_page())){
+                u64 a = (u64)(unsigned long)p;
+                if(a > top) top = a;
+                if(n % step == 0){ u64 *w = p; for(int i = 0; i < 512; i++) w[i] = a ^ ((u64)i * 0x9E3779B97F4A7C15ULL); }
+                pages[n++] = p;
+            }
+            for(u64 k = 0; k < n; k++){
+                if(k % step == 0){
+                    u64 *w = pages[k], a = (u64)(unsigned long)pages[k];
+                    tested++;
+                    for(int i = 0; i < 512; i++) if(w[i] != (a ^ ((u64)i * 0x9E3779B97F4A7C15ULL))){ bad++; break; }
+                }
+                pmm_free_page(pages[k]);
+            }
+            console_printf("memtest: %llu MB free taken, %llu MB written and checked, highest page at %llu MB, %llu bad pages\n",
+                           (unsigned long long)(n * 4096 / (1024 * 1024)), (unsigned long long)(tested * 4096 / (1024 * 1024)),
+                           (unsigned long long)(top / (1024 * 1024)), (unsigned long long)bad);
+        }
         else if(strcmp(cmd,"free")==0) console_printf("total pages: %llu free: %llu\n",
             (unsigned long long)pmm_total_pages(), (unsigned long long)pmm_free_pages());
         else if(strcmp(cmd,"uptime")==0) console_printf("ticks: %llu\n", (unsigned long long)timer_ticks());
@@ -592,6 +659,9 @@ int shell_run(void){
             else console_puts("beep\n");
         }
         else if(strcmp(cmd,"ifconfig")==0){
+            extern const char *wireless_wifi(void); extern const char *wireless_bt(void);
+            if(wireless_wifi()[0]) console_printf("wifi: %s (no driver yet)\n", wireless_wifi());
+            if(wireless_bt()[0]) console_printf("bluetooth: %s (no driver yet)\n", wireless_bt());
             if(!net_up()) console_puts("no network card\n");
             else {
                 u32 ip, gw; u8 mac[6];
@@ -695,6 +765,87 @@ int shell_run(void){
                 if(!auth_may(p, 1)) console_puts("mkdir: permission denied\n");
                 else if(fat32_mkdir(p) != 0) console_puts("mkdir: cannot create (exists, bad name or disk full)\n");
                 else { auth_claim(p); console_puts("ok\n"); }
+            }
+        }
+        else if(strcmp(cmd,"pkg")==0){
+            /* pkg [list|available|install <file>|remove <id>|info <id>] */
+            char sub[16], p1[64];
+            const char *q = arg ? arg : "";
+            take_word(&q, sub, sizeof sub);
+            take_word(&q, p1, sizeof p1);
+            if(!sub[0] || strcmp(sub, "help") == 0){
+                console_puts("usage: pkg <command> [args]\n");
+                console_puts("  pkg list               - list installed packages\n");
+                console_puts("  pkg available          - list .adp packages on disk root\n");
+                console_puts("  pkg info <ID>          - show package details\n");
+                console_puts("  pkg install <FILE.ADP> - install package from disk\n");
+                console_puts("  pkg remove <ID>        - remove an installed package\n");
+            }
+            else if(strcmp(sub, "list") == 0){
+                pkg_meta_t list[PKG_MAX_APPS];
+                int n = pkg_list(list, PKG_MAX_APPS);
+                if(n == 0) console_puts("no packages installed\n");
+                else {
+                    console_printf("%-10s %-16s %-8s %s\n", "ID", "NAME", "VERSION", "AUTHOR");
+                    for(int i = 0; i < n; i++)
+                        console_printf("%-10s %-16s %-8s %s\n", list[i].id, list[i].name, list[i].version, list[i].author);
+                }
+            }
+            else if(strcmp(sub, "available") == 0){
+                char names[PKG_MAX_APPS][16];
+                int n = pkg_available(names, PKG_MAX_APPS);
+                if(n == 0) console_puts("no .adp files found on disk root\n");
+                else {
+                    console_puts("available packages on disk:\n");
+                    for(int i = 0; i < n; i++) console_printf("  %s\n", names[i]);
+                }
+            }
+            else if(strcmp(sub, "info") == 0){
+                if(!p1[0]) console_puts("usage: pkg info <ID>\n");
+                else {
+                    for(int i = 0; p1[i]; i++) if(p1[i] >= 'a' && p1[i] <= 'z') p1[i] = (char)(p1[i] - 32);
+                    pkg_meta_t list[PKG_MAX_APPS];
+                    int n = pkg_list(list, PKG_MAX_APPS);
+                    int found = -1;
+                    for(int i = 0; i < n; i++) if(strcmp(list[i].id, p1) == 0){ found = i; break; }
+                    if(found < 0) console_printf("pkg: '%s' is not installed\n", p1);
+                    else {
+                        console_printf("ID:          %s\n", list[found].id);
+                        console_printf("Name:        %s\n", list[found].name);
+                        console_printf("Version:     %s\n", list[found].version);
+                        console_printf("Author:      %s\n", list[found].author);
+                        console_printf("Entry:       %s\n", list[found].entry);
+                        console_printf("Requires:    %s\n", list[found].requires);
+                        console_printf("Permissions: %s\n", list[found].perms[0] ? list[found].perms : "(none)");
+                        console_printf("Description: %s\n", list[found].desc);
+                    }
+                }
+            }
+            else if(strcmp(sub, "install") == 0){
+                if(!p1[0]) console_puts("usage: pkg install <FILE.ADP>\n");
+                else {
+                    for(int i = 0; p1[i]; i++) if(p1[i] >= 'a' && p1[i] <= 'z') p1[i] = (char)(p1[i] - 32);
+                    pkg_meta_t out;
+                    char err[104] = "";
+                    console_printf("installing %s...\n", p1);
+                    if(pkg_install_file(p1, &out, err, sizeof err) != 0){
+                        console_printf("pkg: install failed: %s\n", err[0] ? err : "unknown error");
+                    } else {
+                        console_printf("installed %s (%s v%s) successfully\n", out.id, out.name, out.version);
+                    }
+                }
+            }
+            else if(strcmp(sub, "remove") == 0){
+                if(!p1[0]) console_puts("usage: pkg remove <ID>\n");
+                else {
+                    for(int i = 0; p1[i]; i++) if(p1[i] >= 'a' && p1[i] <= 'z') p1[i] = (char)(p1[i] - 32);
+                    if(!pkg_installed(p1)) console_printf("pkg: '%s' is not installed\n", p1);
+                    else if(pkg_remove(p1) != 0) console_printf("pkg: could not remove %s\n", p1);
+                    else console_printf("removed package %s\n", p1);
+                }
+            }
+            else {
+                console_printf("pkg: unknown subcommand '%s' (try 'pkg help')\n", sub);
             }
         }
         else if(strcmp(cmd,"install")==0){
@@ -840,6 +991,18 @@ int shell_run(void){
             else if(auth_chmod(q, mode) != 0) console_puts("chmod: not allowed\n");
             else console_puts("ok\n");
         }
+        else if(strcmp(cmd,"lockreset")==0){
+#ifdef PHONE
+            lk_reset();
+            console_puts("lock removed: the setup runs the next time the phone screen is shown\n");
+#else
+            console_puts("lockreset: only the touch build has a lock screen\n");
+#endif
+        }
+        else if(strcmp(cmd,"tpm")==0){
+            if(tpm_present()) console_printf("TPM %u.%u TIS present, vendor 0x%x\n",tpm_version()/10,tpm_version()%10,tpm_vendor_id());
+            else console_puts("no usable TPM 1.2/2.0 TIS device detected\n");
+        }
         else if(strcmp(cmd,"date")==0){
             rtc_time_t t; rtc_read(&t);
             console_printf("%u-%02u-%02u %02u:%02u:%02u UTC\n", t.year, t.month, t.day, t.hour, t.min, t.sec);
@@ -919,7 +1082,15 @@ int shell_run(void){
             int vt = gui_run();
             if(vt != 2) keyboard_request_vt(vt);   /* hand the switch back to the VT loop */
         }
-        else if(strcmp(cmd,"reboot")==0){ /* triple fault / reboot via keyboard controller */
+        else if(strcmp(cmd,"shutdown")==0 || strcmp(cmd,"poweroff")==0){
+            extern void acpi_poweroff(void);
+            console_puts("powering off...\n");
+            acpi_poweroff();
+            console_puts("ACPI power off is not available on this machine\n");
+        }
+        else if(strcmp(cmd,"reboot")==0){ /* ACPI reset register, then the fallbacks */
+            extern void acpi_reboot(void);
+            acpi_reboot();
             __asm__ volatile("cli");
             /* pulse reset */
             unsigned char good=0x02;

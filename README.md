@@ -51,6 +51,20 @@ make
 
 Produces `out/amdroid.iso` and `out/amdroid.elf`.
 
+Two builds are shipped:
+
+```sh
+make amdroid-desktop.iso   # out/amdroid-desktop.iso — the desktop, 800x600
+make amdroid-touch.iso     # out/amdroid-touch.iso — the phone build, 600x800
+make run-touch             # boot the phone build in a portrait QEMU window
+```
+
+The phone build is a real phone shell: a status bar, a grid of app icons, a
+bottom dock, full-screen apps with a back arrow, swipe up from the bottom to go
+home, and a swipe down from the top for notifications. It keeps the OSK and the
+tap/drag gestures of the desktop build. QEMU's std VGA cannot display a
+600x800 mode, so `run-touch` uses the Bochs display device with that size.
+
 ## Run in QEMU
 
 ```sh
@@ -68,6 +82,29 @@ With a disk image:
 ```sh
 qemu-system-x86_64 -cdrom out/amdroid.iso -hda disk.img -boot d -m 256M -serial stdio
 ```
+
+## Run on your phone
+
+amdroid is not an Android app and does not build an APK; it boots from an ISO.
+The quickest route keeps the emulator on the PC: `make usb-display` shows it in
+the phone's browser over USB, with an absolute tablet so touches land where they
+are made, and nothing to install on the phone. Swipe up or down in a window to
+scroll it — the OS treats the tablet as a finger, so there is no wheel to hunt for.
+
+It can also run on the phone itself under Termux, with the screen in a VNC viewer
+app. On ARM there is no KVM, so that is emulated and slower than on a PC.
+
+```sh
+make GFXMODE=1280x720x32 phone-bundle   # out/amdroid-phone.tar.gz
+```
+
+Push the bundle to the phone, then in Termux unpack it and run `./amdroid/setup.sh`:
+that installs QEMU, unpacks the ISO, creates a persistent disk and writes
+`~/amdroid/boot.sh`. Run it and connect a VNC viewer to `127.0.0.1:5901` (the
+launcher also asks Android to open the viewer). Details, including how to keep a
+disk with your installed apps, are in [tools/phone/README.md](tools/phone/README.md).
+`make run-vnc` boots the same way on the host, which is handy for checking the
+view before pushing.
 
 ## Run on real hardware
 
@@ -111,6 +148,12 @@ Apps are `.adp` packages (Fuss programs, see `tools/adp-build.py`) installed ont
 2. Boot with a disk: `make run-disk`
 3. Open App Store. In QEMU's user network the host is `10.0.2.2:8642`, the default;
    a file `STORE.CFG` in the disk root (`host` or `host:port`) points it elsewhere.
+
+Installed apps open in windows of their own (up to four at once), from the store, the Library
+or the Start menu: each runs its Fuss program on its own stack with its own heap, gets a slice
+of time every tick, draws into its window (scaled when the window is resized) and gets the keys
+while its window is in front. An app that ends or fails closes its window; an error is shown
+as a notification.
 
 Packages in the disk root show up under Library > On this disk. Every package is checked before
 it installs (structure, platform version, a scan for undeclared dangerous calls).

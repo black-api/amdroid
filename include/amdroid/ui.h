@@ -53,6 +53,7 @@ u32         ui_wall_swatch(int i);          /* a colour to preview it with */
 /* ---- desktop preferences (prefs.c): the Dynamic Island, the dock, widgets, sound, display ----
  * Settings and the Control Center change these, then call ui_prefs_changed(): the screen is
  * repainted and the values are saved to AMDROID.CFG a moment later. */
+#define UI_PH_DOCK 4                 /* app slots in the phone's dock */
 #define UI_NWIDGETS 5
 enum { WID_CLOCK, WID_SYSTEM, WID_CALENDAR, WID_NETWORK, WID_NOTES };
 enum { ISL_IDLE_NAME, ISL_IDLE_CLOCK, ISL_IDLE_STATS, ISL_IDLE_HIDDEN, ISL_IDLE_N };
@@ -81,7 +82,23 @@ typedef struct {
     int glass;               /* on / off */
     int glass_blur;          /* 0 soft, 1 medium, 2 strong */
     int glass_tint;          /* 0 clear, 1 frosted, 2 dark */
+    /* Taskbar: the built-in apps pinned to it (1 << app index); others show only while open */
+    int tb_pins;
+    /* On-screen keyboard colour theme (0..UI_KBD_THEMES-1) */
+    int kbd_theme;
+    /* Developer mode (Android-style): dev_mode unlocked by tapping the build number 7x; root and
+     * unlock are the toggles inside Developer options. Terminal needs all three; Tasks needs dev_mode. */
+    int dev_mode, dev_root, dev_unlock;
+    /* The phone's dock: which app sits in each slot (an index into ui_apps, -1 for empty).
+     * The icon drawn and the app opened both come from here, so they cannot disagree. */
+    int ph_dock[UI_PH_DOCK];
 } ui_prefs_t;
+#define UI_KBD_THEMES 4          /* Night, Light, Ocean, Rose (see osk.c) */
+int  ui_pinned(int a);                       /* app a has a fixed place on the taskbar */
+void ui_pin(int a, int on);
+void ui_keyboard_show(int on);               /* on-screen keyboard, for touch devices */
+int  ui_portrait(void);                      /* the phone boot: framebuffer taller than wide */
+int  ui_keyboard_visible(void);
 extern ui_prefs_t ui_prefs;
 void ui_prefs_changed(void);
 int  ui_mouse_held(void);                    /* the mouse buttons now down (bit 0 = left) */
@@ -159,7 +176,13 @@ rect_t ui_button(rect_t b, u32 w);         /* a button at the top right of the b
 enum { UI_ICO_START, UI_ICO_SEARCH, UI_ICO_FILES, UI_ICO_TASKS,
        UI_ICO_SETTINGS, UI_ICO_ABOUT, UI_ICO_TERM,
        UI_ICO_CALC, UI_ICO_CLOCK, UI_ICO_NOTES, UI_ICO_NET, UI_ICO_BROWSER,
-       UI_ICO_STORE, UI_ICO_VIDEO, UI_ICO_CC };
+       UI_ICO_STORE, UI_ICO_VIDEO, UI_ICO_CC,
+       /* the phone set: the dialer, the call screen, the shell's status bar */
+       UI_ICO_PHONE, UI_ICO_CALL_IN, UI_ICO_CALL_OUT, UI_ICO_CALL_MISSED, UI_ICO_HANGUP,
+       UI_ICO_CONTACTS, UI_ICO_STAR, UI_ICO_DIALPAD, UI_ICO_MIC, UI_ICO_MIC_OFF,
+       UI_ICO_SPEAKER, UI_ICO_PAUSE, UI_ICO_PLUS, UI_ICO_BACKSPACE, UI_ICO_CHECK,
+       UI_ICO_TRASH, UI_ICO_PENCIL, UI_ICO_APPS, UI_ICO_LOCK, UI_ICO_BATTERY,
+       UI_ICO_ETH, UI_ICO_CLOSE, UI_ICO_MORE, UI_ICO_MESSAGE };
 
 /* ---- apps ----
  * open/close are optional (NULL). draw is called every frame with the
@@ -176,11 +199,35 @@ typedef struct app {
     void (*move)(rect_t body, int x, int y);  /* the pointer moved, for the focused window; (-1, -1) when it left */
     void (*tick)(void);                       /* every timer tick while the app is open, even minimized (optional) */
     void (*scroll)(rect_t body, int x, int y, int dz);   /* the wheel over the window: dz > 0 is down (optional) */
+    void (*scroll_px)(rect_t body, int x, int y, int dy); /* a finger dragged over the window: dy px of
+                                                           * scrolling, down positive (optional; without it the
+                                                           * GUI turns the drag into wheel steps) */
+    int  home;                                /* home-grid visibility: UI_HOME_* (0 = always) */
+    int  nochrome;                            /* the phone build: the app draws its own bars and
+                                               * fills the screen (no shell title bar above it) */
+    int  (*back)(void);                       /* the phone build: the shell's back arrow; return 1
+                                               * when the app went back a level itself (optional) */
 } app_t;
+/* Which apps appear on the phone home grid. NORMAL: always. HIDDEN: never (moved into Settings).
+ * DEV: only in Developer Mode. ROOT: only when developer + rooted + unlocked (e.g. Terminal). */
+enum { UI_HOME_NORMAL = 0, UI_HOME_HIDDEN = 2, UI_HOME_DEV = 1, UI_HOME_ROOT = 3 };
+
+/* ---- the Phone app's call screen (apps/phone.c) ----
+ * A call has to be answered whatever is on the screen, so the phone shell draws this
+ * itself instead of waiting for the app to be opened. One implementation, two callers. */
+void phone_call_draw(rect_t area);
+int  phone_call_click(rect_t area, int x, int y);   /* 1 when the press was used */
+int  phone_call_wants_screen(void);
+void phone_show_number(const char *number);         /* open the keypad with it typed in */
 
 /* The apps, in the order of their keys (1, 2, 3, ...). NULL-terminated. */
-#define UI_MAX_APPS 12
+#define UI_MAX_APPS 17
 extern const app_t *const ui_apps[UI_MAX_APPS + 1];
+/* Installed (.adp) apps run in windows of their own: these slots of ui_apps, after the
+ * built-in apps and a NULL (so ui_app_count() and the lists of apps do not include them). */
+#define UI_FIRST_WIN 13
+#define UI_NWIN      4
+int appwin_launch(const char *id);          /* opens an installed app in a window; 0 on success */
 int ui_app_count(void);
 
 /* ---- how the screen is doing, over the last second (for the Tasks app) ---- */

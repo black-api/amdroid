@@ -13,6 +13,7 @@ out/*
 !out/qa/
 out/qa/*
 !out/qa/boot.sh
+!out/qa/touch.sh
 !out/qa/qa.py
 !out/qa/webtest/
 out/qa/webtest/*
@@ -30,3 +31,9 @@ ThimbleLM/needle/*.log
 # stray screenshots
 /s0.png
 /s1.png
+out/quickjs/
+
+# personal notes and local scratch (not part of the OS)
+/common-user-iq.md
+/scratchpad/
+/session-log.md

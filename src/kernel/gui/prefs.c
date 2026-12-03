@@ -8,7 +8,11 @@
 #include "amdroid/reel.h"
 #include "amdroid/timer.h"
 
-#define PREFS_MAGIC 0x41445003          /* "ADP" + layout version 3 */
+#define PREFS_MAGIC 0x41445007          /* "ADP" + layout version 7 (adds ph_dock) */
+#define PREFS_MAGIC_V6 0x41445006       /* version 6: without ph_dock */
+#define PREFS_MAGIC_V5 0x41445005       /* version 5: without the dev_* fields */
+#define PREFS_MAGIC_V4 0x41445004       /* version 4: without kbd_theme and dev_* */
+#define PREFS_MAGIC_V3 0x41445003       /* version 3: without tb_pins, kbd_theme and dev_* */
 #define PREFS_FILE  "AMDROID.CFG"
 #define SAVE_DELAY  150                 /* 1.5 s after the last change */
 
@@ -25,8 +29,11 @@ static void defaults(void){
         .wid_on = 0, .wid_mask = (1 << WID_CLOCK) | (1 << WID_SYSTEM) | (1 << WID_CALENDAR),
         .volume = 80, .brightness = 100,
         .glass = 0, .glass_blur = 1, .glass_tint = 1,
+        .tb_pins = -1,                  /* set from the app names below, once the apps are known */
+        .kbd_theme = 0,                 /* Night */
     };
     for(int i = 0; i < UI_NWIDGETS; i++) ui_prefs.wid_x[i] = ui_prefs.wid_y[i] = -1;
+    for(int i = 0; i < UI_PH_DOCK; i++) ui_prefs.ph_dock[i] = -1;   /* filled in from the icons below */
 }
 
 static int clampv(int v, int lo, int hi){ return v < lo ? lo : v > hi ? hi : v; }
@@ -46,7 +53,13 @@ static void sanitize(void){
     p->glass = p->glass ? 1 : 0;
     p->glass_blur = clampv(p->glass_blur, 0, 2);
     p->glass_tint = clampv(p->glass_tint, 0, 2);
+    p->kbd_theme = clampv(p->kbd_theme, 0, UI_KBD_THEMES - 1);
+    p->dev_mode = p->dev_mode ? 1 : 0;
+    p->dev_root = p->dev_root ? 1 : 0;
+    p->dev_unlock = p->dev_unlock ? 1 : 0;
     p->wid_mask &= (1 << UI_NWIDGETS) - 1;
+    for(int i = 0; i < UI_PH_DOCK; i++)
+        if(p->ph_dock[i] < -1 || p->ph_dock[i] >= UI_FIRST_WIN) p->ph_dock[i] = -1;
 }
 
 static void apply(void){
@@ -60,11 +73,73 @@ void prefs_load(void){
     defaults();
     ui_prefs_t tmp;
     u32 size = 0;
-    if(fat32_read_path(PREFS_FILE, &tmp, sizeof tmp, &size) == 0 && size == sizeof tmp && tmp.magic == PREFS_MAGIC){
-        ui_prefs = tmp;
-        sanitize();
+    if(fat32_read_path(PREFS_FILE, &tmp, sizeof tmp, &size) == 0){
+        u32 devsz = 3 * (u32)sizeof tmp.dev_mode, kbdsz = (u32)sizeof tmp.kbd_theme, pinsz = (u32)sizeof tmp.tb_pins;
+        u32 docksz = (u32)sizeof tmp.ph_dock;
+        /* Anything written before version 7 was written when the apps had different
+         * indices (the Phone app was added at the front), so the saved taskbar pins and
+         * dock no longer mean what they meant: they are worked out again from the icons. */
+        if(size == sizeof tmp && tmp.magic == PREFS_MAGIC){ ui_prefs = tmp; sanitize(); }
+        else if(size == sizeof tmp - docksz && tmp.magic == PREFS_MAGIC_V6){
+            tmp.magic = PREFS_MAGIC;
+            tmp.tb_pins = -1;
+            for(int i = 0; i < UI_PH_DOCK; i++) tmp.ph_dock[i] = -1;
+            ui_prefs = tmp;
+            sanitize();
+        }
+        else if(size == sizeof tmp - docksz - devsz && tmp.magic == PREFS_MAGIC_V5){
+            tmp.magic = PREFS_MAGIC;      /* a v5 file: developer mode defaults to off */
+            tmp.dev_mode = tmp.dev_root = tmp.dev_unlock = 0;
+            tmp.tb_pins = -1;
+            for(int i = 0; i < UI_PH_DOCK; i++) tmp.ph_dock[i] = -1;
+            ui_prefs = tmp;
+            sanitize();
+        }
+        else if(size == sizeof tmp - docksz - devsz - kbdsz && tmp.magic == PREFS_MAGIC_V4){
+            tmp.magic = PREFS_MAGIC;      /* a v4 file: keyboard theme and dev mode default */
+            tmp.kbd_theme = 0;
+            tmp.dev_mode = tmp.dev_root = tmp.dev_unlock = 0;
+            tmp.tb_pins = -1;
+            for(int i = 0; i < UI_PH_DOCK; i++) tmp.ph_dock[i] = -1;
+            ui_prefs = tmp;
+            sanitize();
+        }
+        else if(size == sizeof tmp - docksz - devsz - kbdsz - pinsz && tmp.magic == PREFS_MAGIC_V3){
+            tmp.magic = PREFS_MAGIC;      /* an older file: pins, theme and dev mode get the defaults */
+            tmp.tb_pins = -1;
+            tmp.kbd_theme = 0;
+            tmp.dev_mode = tmp.dev_root = tmp.dev_unlock = 0;
+            for(int i = 0; i < UI_PH_DOCK; i++) tmp.ph_dock[i] = -1;
+            ui_prefs = tmp;
+            sanitize();
+        }
+    }
+    if(ui_prefs.tb_pins == -1){
+        /* a short bar to start with: Files, App Store, Settings, Notes, Browser */
+        static const int icons[] = { UI_ICO_FILES, UI_ICO_STORE, UI_ICO_SETTINGS, UI_ICO_NOTES, UI_ICO_BROWSER };
+        int pins = 0;
+        for(int a = 0; a < ui_app_count(); a++)
+            for(u32 k = 0; k < sizeof icons / sizeof icons[0]; k++) if(ui_apps[a]->icon == icons[k]) pins |= 1 << a;
+        ui_prefs.tb_pins = pins;
+    }
+    /* The dock: Phone, Browser, Files, Settings, found by their icons so the slot and the
+     * app can never disagree (which is what the old hard-coded icon list got wrong). */
+    if(ui_prefs.ph_dock[0] == -1){
+        static const int want[UI_PH_DOCK] = { UI_ICO_PHONE, UI_ICO_BROWSER, UI_ICO_FILES, UI_ICO_SETTINGS };
+        for(int k = 0; k < UI_PH_DOCK; k++){
+            ui_prefs.ph_dock[k] = -1;
+            for(int a = 0; a < ui_app_count(); a++)
+                if(ui_apps[a] && ui_apps[a]->icon == want[k]){ ui_prefs.ph_dock[k] = a; break; }
+        }
     }
     apply();
+}
+
+int ui_pinned(int a){ return a >= 0 && a < ui_app_count() && ((ui_prefs.tb_pins >> a) & 1); }
+void ui_pin(int a, int on){
+    if(a < 0 || a >= ui_app_count()) return;
+    if(on) ui_prefs.tb_pins |= 1 << a; else ui_prefs.tb_pins &= ~(1 << a);
+    ui_prefs_changed();
 }
 
 void ui_prefs_changed(void){
@@ -81,6 +156,11 @@ void prefs_tick(u64 now){
         dirty = 0;
         fat32_write_path(PREFS_FILE, &ui_prefs, sizeof ui_prefs);   /* no disk: the settings last until reboot */
     }
+}
+
+/* Before power off: whatever changed is written now. */
+void prefs_flush(void){
+    if(dirty){ dirty = 0; fat32_write_path(PREFS_FILE, &ui_prefs, sizeof ui_prefs); }
 }
 
 /* Changes that move something only a little (dragging the island, a widget) save too, but

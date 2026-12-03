@@ -227,21 +227,34 @@ void fb_blit_over_scaled(i32 x, i32 y, u32 dw, u32 dh, u32 sw, u32 sh, const u32
 }
 
 /* Drawing can be pointed at another buffer for a while (to prepare a picture once and
- * reuse it), then back at the screen. */
-static struct { u32 *buf; u32 w, h, bx0, by0, bx1, by1, cx0, cy0, cx1, cy1, d0, d1; } screen;
+ * reuse it), then back at the screen.
+ *
+ * These nest. Drawing into a buffer often needs a picture that is itself made in a
+ * buffer: the glass backdrop is drawn into one, and an icon on it may have to be
+ * rasterized into one of its own first. With a single saved state the inner
+ * fb_target_screen() put drawing back on the real screen while the outer caller still
+ * believed it was filling its buffer, and the rest of that drawing landed on the screen
+ * in pieces. So the saved states are a stack. */
+#define TARGET_DEPTH 4
+static struct { u32 *buf; u32 w, h, bx0, by0, bx1, by1, cx0, cy0, cx1, cy1, d0, d1; } tstack[TARGET_DEPTH];
+static int tdepth = 0;
 void fb_target(u32 *buf, u32 w, u32 h){
-    screen.buf = backbuf; screen.w = fb_w; screen.h = fb_h;
-    screen.bx0 = bx0; screen.by0 = by0; screen.bx1 = bx1; screen.by1 = by1;
-    screen.cx0 = cx0; screen.cy0 = cy0; screen.cx1 = cx1; screen.cy1 = cy1;
-    screen.d0 = dirty_y0; screen.d1 = dirty_y1;
+    if(tdepth >= TARGET_DEPTH) return;               /* too deep: keep drawing where we are */
+    tstack[tdepth].buf = backbuf; tstack[tdepth].w = fb_w; tstack[tdepth].h = fb_h;
+    tstack[tdepth].bx0 = bx0; tstack[tdepth].by0 = by0; tstack[tdepth].bx1 = bx1; tstack[tdepth].by1 = by1;
+    tstack[tdepth].cx0 = cx0; tstack[tdepth].cy0 = cy0; tstack[tdepth].cx1 = cx1; tstack[tdepth].cy1 = cy1;
+    tstack[tdepth].d0 = dirty_y0; tstack[tdepth].d1 = dirty_y1;
+    tdepth++;
     backbuf = buf; fb_w = w; fb_h = h;
     fb_clear_base_clip();
 }
 void fb_target_screen(void){
-    backbuf = screen.buf; fb_w = screen.w; fb_h = screen.h;
-    bx0 = screen.bx0; by0 = screen.by0; bx1 = screen.bx1; by1 = screen.by1;
-    cx0 = screen.cx0; cy0 = screen.cy0; cx1 = screen.cx1; cy1 = screen.cy1;
-    dirty_y0 = screen.d0; dirty_y1 = screen.d1;
+    if(tdepth <= 0) return;
+    tdepth--;
+    backbuf = tstack[tdepth].buf; fb_w = tstack[tdepth].w; fb_h = tstack[tdepth].h;
+    bx0 = tstack[tdepth].bx0; by0 = tstack[tdepth].by0; bx1 = tstack[tdepth].bx1; by1 = tstack[tdepth].by1;
+    cx0 = tstack[tdepth].cx0; cy0 = tstack[tdepth].cy0; cx1 = tstack[tdepth].cx1; cy1 = tstack[tdepth].cy1;
+    dirty_y0 = tstack[tdepth].d0; dirty_y1 = tstack[tdepth].d1;
 }
 
 void fb_fill_rect(u32 x, u32 y, u32 w, u32 h, u32 color){

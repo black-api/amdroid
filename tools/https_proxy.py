@@ -265,6 +265,14 @@ def yt_range(url, a, b):
         time.sleep(0.5 * (attempt + 1))
     raise RuntimeError("the stream did not answer: " + last)
 
+def _dump(path, kind, data):
+    """AMDROID_PROXY_DUMP=<dir>: keep what the guest asked for and what it was sent (YouTube pages only)."""
+    d = os.environ.get("AMDROID_PROXY_DUMP")
+    if d and "youtube.com" in path:
+        os.makedirs(d, exist_ok=True)
+        open(os.path.join(d, kind + "-" + re.sub(r"\W", "_", path)[:70] + ".txt"), "wb").write(data)
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "am-droid-https-proxy"
     protocol_version = "HTTP/1.0"
@@ -296,6 +304,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             threading.Thread(target=yt_prefetch, args=(m.group(1),), daemon=True).start()
         accept = self.headers.get("Accept") or "text/html,text/plain;q=0.9,*/*;q=0.5"
         cookie = self.headers.get("Cookie")
+        _dump(self.path, "req", str(self.headers).encode())
         key = accept.split(",")[0] + " " + url
         hit = CACHE.get(key) if method == "GET" else None
         if hit:
@@ -350,6 +359,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_error(400, "use /ytinfo/<id> or /ytm/<id>/<itag>?r=a-b")
 
     def answer(self, code, ctype, final_url, body, cache, set_cookies=()):
+        _dump(self.path, "resp", body)
         self.send_response(code)
         for c in set_cookies:
             self.send_header("Set-Cookie", c)

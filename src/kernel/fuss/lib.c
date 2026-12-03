@@ -24,6 +24,11 @@ typedef struct { const char *name; int argc; bfn_t fn; } BDef;
 
 static u64 rng_state;
 static int rng_seeded;
+static Arr *files_acc;
+void fz_lib_swap(fz_state_t *st, int save){
+    if(save){ st->rng_state = rng_state; st->rng_seeded = rng_seeded; st->files_acc = files_acc; }
+    else { rng_state = st->rng_state; rng_seeded = st->rng_seeded; files_acc = st->files_acc; }
+}
 
 static u64 rng_next(void){
     if(!rng_seeded){ rng_state = timer_ticks() * 2654435761ULL + 1; rng_seeded = 1; }
@@ -183,6 +188,9 @@ BI(range){
 
 /* ----- input, time, environment ----- */
 static int getkey(void){
+    if(fz_task_cur){                            /* in a window: keys come from its queue */
+        for(;;){ int k = fz_task_key(); if(k >= 0) return k; fz_task_wait(); }
+    }
     for(;;){
         if(serial_has_input()) return serial_getc();
         if(keyboard_has_input()) return keyboard_getchar();
@@ -205,7 +213,14 @@ BI(input){
 }
 BI(ticks){ UNUSED_ARGS; return fz_num((double)timer_ticks()); }
 BI(time){ UNUSED_ARGS; return fz_num((double)(timer_ticks() / 100)); }   /* seconds since boot */
-BI(sleep_ms){ UNUSED_ARGS; timer_sleep((u64)fz_numof(a[0])); return fz_num(0); }
+BI(sleep_ms){
+    UNUSED_ARGS;
+    double ms = fz_numof(a[0]);
+    if(ms < 0) ms = 0;
+    if(fz_task_cur) fz_task_sleep((u32)ms);    /* in a window: the desktop runs meanwhile */
+    else timer_sleep((u64)ms);
+    return fz_num(0);
+}
 BI(env){ UNUSED_ARGS; return fz_strv(""); }
 
 /* ----- files (FAT32 root, read-only) ----- */
@@ -228,7 +243,6 @@ BI(file_exists){
     return fz_bool(fat32_read_path(canon, NULL, 0, &size) == 0);
 }
 
-static Arr *files_acc;
 static void files_cb(const char *name, int is_dir, u32 size){
     (void)size;
     if(!is_dir) fz_arr_push(files_acc, fz_strv(fz_strdup(name)));
@@ -333,10 +347,16 @@ BI(fb_text){
                  (u32)(long long)fz_numof(a[3]), (u32)(long long)fz_numof(a[4]));
     return fz_num(0);
 }
-BI(fb_present){ UNUSED_ARGS; need_fb(); fb_swap(); return fz_num(0); }
+BI(fb_present){
+    UNUSED_ARGS; need_fb();
+    if(fz_task_cur) fz_task_present();          /* in a window: the frame goes to the window */
+    else fb_swap();
+    return fz_num(0);
+}
 /* Non-blocking key read for full-screen apps: a key code, or -1 when none is waiting. */
 BI(poll_key){
     UNUSED_ARGS;
+    if(fz_task_cur) return fz_num((double)fz_task_key());
     if(serial_has_input()) return fz_num((double)serial_getc());
     if(keyboard_has_input()) return fz_num((double)keyboard_getchar());
     proc_yield();
@@ -346,6 +366,7 @@ BI(poll_key){
  * else 0. Lets full-screen apps offer a reliable mouse exit. */
 BI(poll_click){
     UNUSED_ARGS;
+    if(fz_task_cur) return fz_num((double)fz_task_click());
     mouse_event_t ev;
     if(mouse_poll(&ev) && ev.pressed) return fz_num(1);
     return fz_num(0);

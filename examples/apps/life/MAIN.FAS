@@ -124,7 +124,7 @@ while running {
     }
     fb_text(ox, 40, "LIFE", alive, bg)
     fb_text(ox, 64, "Generation " + str(gen), white, bg)
-    fb_text(ox + cols * cell - 400, 64, "Space pause  R reseed  G glider gun  Esc quit", muted, bg)
+    fb_text(ox + cols * cell - 360, 40, "Space pause  R reseed  G glider gun  Esc quit", muted, bg)
     fb_present()
     sleep_ms(30)
 }

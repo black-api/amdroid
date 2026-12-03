@@ -3,6 +3,7 @@
  * kept. A glass panel is that picture under it, tinted; because it never depends on what was
  * drawn there a moment ago, repainting only part of a window gives exactly the same pixels. */
 #include "gui_internal.h"
+#include "amdroid/smp.h"
 #include "amdroid/fb.h"
 #include "amdroid/heap.h"
 
@@ -42,9 +43,58 @@ static const int BLUR_R[3] = { 2, 4, 7 };                       /* at 1/DS size 
 static const u32 TINT_A[3] = { 96, 140, 196 };                  /* 0..256: how much tint over the blur */
 static const u32 TINT_C[3] = { 0x22303C, 0x1A242D, 0x0D1217 };  /* clear glass is bluish, dark glass nearly black */
 
+
+/* One core's share of a stage of build(): rows [lo, hi) of the small picture (shrink,
+ * horizontal blur), columns [lo, hi) (vertical blur), or rows of the full picture (grow). */
+typedef struct { int stage, rad; } gjob_t;
+static void gpart(void *arg, int p, int np){
+    gjob_t *j = arg;
+    u32 n = j->stage == 2 ? sw : j->stage == 3 ? lh : sh;
+    u32 lo = (u32)((u64)n * (u32)p / (u32)np), hi = (u32)((u64)n * (u32)(p + 1) / (u32)np);
+    if(j->stage == 0){                                   /* shrink: average DS x DS blocks */
+        for(u32 y = lo; y < hi; y++)
+            for(u32 x = 0; x < sw; x++){
+                u32 r = 0, g = 0, b = 0, c2 = 0;
+                for(u32 yy = y * DS; yy < y * DS + DS && yy < lh; yy++)
+                    for(u32 xx = x * DS; xx < x * DS + DS && xx < lw; xx++){
+                        u32 c = layer[yy * lw + xx];
+                        r += (c >> 16) & 255; g += (c >> 8) & 255; b += c & 255; c2++;
+                    }
+                small_a[y * sw + x] = ((r / c2) << 16) | ((g / c2) << 8) | (b / c2);
+            }
+    } else if(j->stage == 1){                            /* blur along rows */
+        box(small_a + (long)lo * sw, small_b + (long)lo * sw, (int)sw, (int)(hi - lo), 1, (int)sw, j->rad);
+    } else if(j->stage == 2){                            /* blur along columns */
+        box(small_b + lo, small_a + lo, (int)sh, (int)(hi - lo), (int)sw, 1, j->rad);
+    } else {                                             /* grow back (bilinear) */
+        for(u32 y = lo; y < hi; y++){
+            int fy = clampi((int)(y * 256 / DS) - 128, 0, (int)(sh - 1) * 256);
+            int y0 = fy >> 8, ty = fy & 255, y1 = y0 + 1 < (int)sh ? y0 + 1 : y0;
+            for(u32 x = 0; x < lw; x++){
+                int fx = clampi((int)(x * 256 / DS) - 128, 0, (int)(sw - 1) * 256);
+                int x0 = fx >> 8, tx = fx & 255, x1 = x0 + 1 < (int)sw ? x0 + 1 : x0;
+                u32 c00 = small_a[y0 * sw + x0], c10 = small_a[y0 * sw + x1];
+                u32 c01 = small_a[y1 * sw + x0], c11 = small_a[y1 * sw + x1];
+                u32 out = 0;
+                for(int sft = 0; sft <= 16; sft += 8){
+                    int a = (int)((c00 >> sft) & 255), b = (int)((c10 >> sft) & 255);
+                    int c = (int)((c01 >> sft) & 255), d = (int)((c11 >> sft) & 255);
+                    int top = a * (256 - tx) + b * tx, bot = c * (256 - tx) + d * tx;
+                    out |= (u32)((top * (256 - ty) + bot * ty) >> 16) << sft;
+                }
+                layer[y * lw + x] = out;
+            }
+        }
+    }
+}
+
 static u32 glass_sig(void){
     u32 h = (u32)ui_wall_index() * 131u + (u32)ui_accent_index() * 17u + (u32)ui_prefs.glass_blur;
+#ifdef PHONE
+    return h * 1000003u + ph_home_sig();
+#else
     return h * 1000003u + desk_signature();
+#endif
 }
 
 static int build(void){
@@ -59,47 +109,24 @@ static int build(void){
         lw = w; lh = h;
         if(!layer || !small_a || !small_b){ failed = 1; layer = NULL; return 0; }
     }
-    /* the desktop as it is without windows */
+    /* what is really behind the glass, with no windows on it */
     fb_target(layer, lw, lh);
     wall_draw();
+#ifdef PHONE
+    ph_draw_home(-1);               /* on a phone that is the home screen, not desktop icons */
+#else
     desk_draw_plain();
+#endif
     fb_target_screen();
-    /* shrink (average DS x DS blocks) */
-    for(u32 y = 0; y < sh; y++)
-        for(u32 x = 0; x < sw; x++){
-            u32 r = 0, g = 0, b = 0, n = 0;
-            for(u32 yy = y * DS; yy < y * DS + DS && yy < lh; yy++)
-                for(u32 xx = x * DS; xx < x * DS + DS && xx < lw; xx++){
-                    u32 c = layer[yy * lw + xx];
-                    r += (c >> 16) & 255; g += (c >> 8) & 255; b += c & 255; n++;
-                }
-            small_a[y * sw + x] = ((r / n) << 16) | ((g / n) << 8) | (b / n);
-        }
-    /* blur: three passes each way come close to a gaussian */
-    int rad = BLUR_R[clampi(ui_prefs.glass_blur, 0, 2)];
-    for(int pass = 0; pass < 3; pass++){
-        box(small_a, small_b, (int)sw, (int)sh, 1, (int)sw, rad);
-        box(small_b, small_a, (int)sh, (int)sw, (int)sw, 1, rad);
+    /* shrink, blur and grow back: every stage is split by rows (or columns) across the CPU
+     * cores, each stage finishing before the next starts */
+    gjob_t j = { 0, BLUR_R[clampi(ui_prefs.glass_blur, 0, 2)] };
+    j.stage = 0; smp_parallel(gpart, &j);
+    for(int pass = 0; pass < 3; pass++){                 /* three passes each way: close to a gaussian */
+        j.stage = 1; smp_parallel(gpart, &j);
+        j.stage = 2; smp_parallel(gpart, &j);
     }
-    /* grow back (bilinear) over the same buffer */
-    for(u32 y = 0; y < lh; y++){
-        int fy = clampi((int)(y * 256 / DS) - 128, 0, (int)(sh - 1) * 256);
-        int y0 = fy >> 8, ty = fy & 255, y1 = y0 + 1 < (int)sh ? y0 + 1 : y0;
-        for(u32 x = 0; x < lw; x++){
-            int fx = clampi((int)(x * 256 / DS) - 128, 0, (int)(sw - 1) * 256);
-            int x0 = fx >> 8, tx = fx & 255, x1 = x0 + 1 < (int)sw ? x0 + 1 : x0;
-            u32 c00 = small_a[y0 * sw + x0], c10 = small_a[y0 * sw + x1];
-            u32 c01 = small_a[y1 * sw + x0], c11 = small_a[y1 * sw + x1];
-            u32 out = 0;
-            for(int sft = 0; sft <= 16; sft += 8){
-                int a = (int)((c00 >> sft) & 255), b = (int)((c10 >> sft) & 255);
-                int c = (int)((c01 >> sft) & 255), d = (int)((c11 >> sft) & 255);
-                int top = a * (256 - tx) + b * tx, bot = c * (256 - tx) + d * tx;
-                out |= (u32)((top * (256 - ty) + bot * ty) >> 16) << sft;
-            }
-            layer[y * lw + x] = out;
-        }
-    }
+    j.stage = 3; smp_parallel(gpart, &j);
     built_sig = glass_sig();
     have = 1;
     return 1;
@@ -126,4 +153,7 @@ void glass_tick(void){
     u32 s = glass_sig();
     if(seen_on && s != seen_sig) gui_damage_all();
     seen_sig = s; seen_on = 1;
+    /* Build it here, between repaints, rather than letting the first glass panel of a
+     * repaint build it halfway through one: building draws a whole screen of its own. */
+    glass_backdrop();
 }

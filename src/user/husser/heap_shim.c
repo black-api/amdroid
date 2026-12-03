@@ -87,3 +87,11 @@ void *krealloc(void *ptr, size_t size){
     kfree(ptr);
     return n;
 }
+
+/* The usable bytes in a block (its payload size). QuickJS's GC asks for this to track
+ * how much memory it holds. */
+size_t heap_usable_size(void *ptr){
+    if(!ptr) return 0;
+    blk_t *b = (blk_t *)((u8 *)ptr - HDR);
+    return b->size;
+}

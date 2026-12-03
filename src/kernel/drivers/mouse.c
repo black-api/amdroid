@@ -10,6 +10,7 @@ static int mouse_cycle = 0;
 static signed char mouse_bytes[4];
 static int packet_len = 3;             /* 4 when the mouse has a wheel */
 static int acc_x = 0, acc_y = 0, acc_wheel = 0, acc_btns = 0, acc_pressed = 0, acc_got = 0;
+static int acc_abs = 0, acc_abs_x = 0, acc_abs_y = 0;
 
 static void mouse_wait(u8 type){
     int timeout=100000;
@@ -111,6 +112,16 @@ void mouse_inject(int dx, int dy, int btns){
     acc_got = 1;
 }
 
+/* An absolute pointer (a USB tablet): ax/ay are the position itself, so the
+   cursor goes exactly where the screen was touched instead of drifting. */
+void mouse_abs_inject(int x, int y, int btns){
+    acc_abs = 1;
+    acc_abs_x = x;
+    acc_abs_y = y;
+    buttons(btns);
+    acc_got = 1;
+}
+
 /* Drain every pending mouse packet in one call, so the cursor does not lag
    one packet per frame. Only bytes flagged as aux (status bit 5) are read;
    keyboard bytes are left in the buffer for the keyboard driver.
@@ -125,6 +136,7 @@ int mouse_poll(mouse_event_t *ev){
     if(!acc_got) return 0;
     ev->dx = acc_x; ev->dy = acc_y; ev->wheel = acc_wheel;
     ev->btns = acc_btns; ev->pressed = acc_pressed;
-    acc_x = acc_y = acc_wheel = acc_pressed = acc_got = 0;
+    ev->abs = acc_abs; ev->ax = acc_abs_x; ev->ay = acc_abs_y;
+    acc_x = acc_y = acc_wheel = acc_pressed = acc_got = acc_abs = 0;
     return 1;
 }

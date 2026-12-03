@@ -17,6 +17,21 @@ int fz_error_count;
 static void *jb[5];
 static int run_status;
 
+void fz_run_swap(fz_state_t *st, int save){
+    if(save){ st->file = fz_file; st->line = fz_line; st->error_count = fz_error_count; st->run_status = run_status;
+              memcpy(st->jb, jb, sizeof jb); }
+    else { fz_file = st->file; fz_line = st->line; fz_error_count = st->error_count; run_status = st->run_status;
+           memcpy(jb, st->jb, sizeof jb); }
+}
+
+void fz_state_save(fz_state_t *s){
+    fz_front_swap(s, 1); fz_eval_swap(s, 1); fz_run_swap(s, 1); fz_lib_swap(s, 1); fz_gc_swap(s, 1);
+}
+void fz_state_load(const fz_state_t *s){
+    fz_state_t *m = (fz_state_t *)s;          /* the swap functions only read it when loading */
+    fz_front_swap(m, 0); fz_eval_swap(m, 0); fz_run_swap(m, 0); fz_lib_swap(m, 0); fz_gc_swap(m, 0);
+}
+
 void fz_finish(int code){
     run_status = code;
     __builtin_longjmp(jb, 1);
@@ -70,6 +85,7 @@ void fz_report(const char *file, int line, const char *fmt, ...){
     va_end(ap);
     if(file && line > 0) console_printf("fuss: %s:%d: %s\n", file, line, msg);
     else console_printf("fuss: %s\n", msg);
+    if(fz_task_cur && !fz_error_count) fz_task_error(msg);     /* the first one is shown */
     fz_error_count++;
 }
 
@@ -83,6 +99,7 @@ void fz_die(const char *fmt, ...){
         console_printf("fuss: %s:%d: %s\n", fz_file, fz_line, msg);
     else
         console_printf("fuss: %s\n", msg);
+    if(fz_task_cur) fz_task_error(msg);
     fz_finish(1);
 }
 

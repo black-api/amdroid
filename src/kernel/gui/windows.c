@@ -39,8 +39,14 @@ int  win_is_max(int a){ return is_max[a]; }
 
 /* The screen above the taskbar: what maximized and snapped windows fill. */
 static rect_t work_area(void){
+#ifdef PHONE
+    /* On a phone an app fills the screen between the status bar and the gesture area the
+     * nav pill lives in. */
+    return (rect_t){ 0, PHONE_STATUS_H, (u32)scr_w, (u32)(scr_h - PHONE_STATUS_H - PHONE_NAV_H) };
+#else
     /* Below the Dynamic Island (top 14 + height 44 + gap) and above the taskbar. */
     return (rect_t){ 0, 72, (u32)scr_w, (u32)(scr_h - 48 - 2 * 12 - 8 - 72) };
+#endif
 }
 
 static int clampi_(int v, int lo, int hi){ return v < lo ? lo : (v > hi ? hi : v); }
@@ -59,7 +65,14 @@ rect_t win_rect_of(int a){ return rects[a]; }
 
 rect_t win_body(int a){
     rect_t r = rects[a];
+#ifdef PHONE
+    /* An app that draws its own bars (the Phone app) gets the whole window; the others sit
+     * under the shell's title bar with a margin, as a desktop window does. */
+    if(a >= 0 && a < UI_MAX_APPS && ui_apps[a] && ui_apps[a]->nochrome) return r;
+    return (rect_t){ r.x + 8, r.y + PHONE_BAR_H, r.w - 16, r.h - PHONE_BAR_H - 8 };
+#else
     return (rect_t){ r.x + UI_PAD, r.y + UI_TITLE_H + 12, r.w - 2 * UI_PAD, r.h - UI_TITLE_H - 12 - UI_PAD };
+#endif
 }
 rect_t win_close_button(int a){
     rect_t r = rects[a];
@@ -121,13 +134,23 @@ int win_top_app(void){
 
 /* A window size and place that depends on the screen; cascades a little. */
 static void place(int a){
-    u32 w = (u32)scr_w * 5 / 10;
-    if(w < 720) w = 720;
-    if(w > 980) w = 980;
+#ifdef PHONE
+    u32 w = (u32)scr_w;                     /* a phone app is full screen */
+#else
+    u32 w = ui_portrait() ? (u32)scr_w : (u32)scr_w * 5 / 10;
+    if(!ui_portrait()){ if(w < 720) w = 720; if(w > 980) w = 980; }
+#endif
+#ifdef PHONE
+    rect_t area = work_area();
+    rects[a] = area;                        /* full screen, no cascade */
+    return;
+#else
     u32 avail = (u32)scr_h - 48 - 2 * 12 - 24;      /* screen minus taskbar and margins */
     u32 h = avail * 90 / 100;
     if(h < 560) h = avail < 560 ? avail : 560;
     if(h > 720) h = 720;
+    u32 room = work_area().h;                        /* short screens (800x600): never under the taskbar */
+    if(h > room) h = room;
     int off = cascade * 36;
     cascade = (cascade + 1) % 5;
     int x = (scr_w - (int)w) / 2 + off - 72;
@@ -137,6 +160,7 @@ static void place(int a){
     if(ymax < ymin) ymax = ymin;
     y = clampi_(y, ymin, ymax);
     rects[a] = (rect_t){ (u32)clampi_(x, 0, scr_w - (int)w), (u32)y, w, h };
+#endif
 }
 
 /* Windows stay open while the user is away in the text shell. */
@@ -154,7 +178,7 @@ typedef struct { int on; int dy; u64 start; rect_t r; } ghost_t;
 static ghost_t ghost[UI_MAX_APPS];
 
 void win_open_app(int a, u64 now){
-    if(a < 0 || a >= ui_app_count()) return;
+    if(a < 0 || a >= UI_MAX_APPS || !ui_apps[a]) return;
     ghost[a].on = 0;
     if(!is_open[a]){
         if(has_mem[a]) rects[a] = remembered[a];   /* where it was last time */
@@ -231,33 +255,61 @@ void win_move(int a, int x, int y){
 /* The title button under the pointer: 0 minimize, 1 maximize, 2 close, or -1. Only for
  * the window the pointer is really on, not one covered there by another. */
 static int hot_button(int a, rect_t r){
+#ifdef PHONE
+    (void)a; (void)r; return -1;
+#else
     if(ptr_x < 0 || win_at(ptr_x, ptr_y) != a) return -1;
     for(int k = 0; k < 3; k++){
         rect_t bt = { r.x + r.w - 124 + (u32)k * 40, r.y + 6, 36, 36 };
         if(ui_contains(bt, ptr_x, ptr_y)) return k;
     }
     return -1;
+#endif
 }
 
 static void chrome(int a, rect_t r, int focused, int with_body){
     if(!fb_clip_hits((i32)r.x, (i32)r.y, (i32)r.w + SHADOW_X, (i32)r.h + SHADOW_Y)) return;
     int hot_k = with_body ? hot_button(a, r) : -1;
-    /* the shadow: only its right and bottom edges show past the window */
-    fb_set_clip(r.x + r.w - 16, r.y, 16 + SHADOW_X, r.h + SHADOW_Y);
-    ui_rrect(r.x + SHADOW_X, r.y + SHADOW_Y, r.w, r.h, 16, C_SHADOW);
-    fb_set_clip(r.x, r.y + r.h - 16, r.w, 16 + SHADOW_Y);
-    ui_rrect(r.x + SHADOW_X, r.y + SHADOW_Y, r.w, r.h, 16, C_SHADOW);
-    fb_clear_clip();
-    if(!ui_glass_panel(r.x, r.y, r.w, r.h, 16)){
+    /* An app that fills the screen itself gets no surface and no shadow under it: it would
+     * only be painted over, and the shadow would reach into the gesture strip. */
+    int bare = ui_apps[a] && ui_apps[a]->nochrome;
+#ifndef PHONE
+    bare = 0;
+#endif
+    if(!bare){
+        /* the shadow: only its right and bottom edges show past the window */
+        fb_set_clip(r.x + r.w - 16, r.y, 16 + SHADOW_X, r.h + SHADOW_Y);
+        ui_rrect(r.x + SHADOW_X, r.y + SHADOW_Y, r.w, r.h, 16, C_SHADOW);
+        fb_set_clip(r.x, r.y + r.h - 16, r.w, 16 + SHADOW_Y);
+        ui_rrect(r.x + SHADOW_X, r.y + SHADOW_Y, r.w, r.h, 16, C_SHADOW);
+        fb_clear_clip();
+#ifdef PHONE
+        /* Glass is for something floating over what is behind it. A phone app fills the
+         * screen, so there is nothing behind it but the home screen, and making it
+         * see-through only leaves the app's own text sitting on a ghost of the app grid.
+         * The dock, the app drawer and the overview still use glass, because those really
+         * do float. */
         ui_rrect(r.x, r.y, r.w, r.h, 16, C_WIN);
         ui_rrect(r.x, r.y, r.w, 1, 0, C_WIN_EDGE);
+#else
+        if(!ui_glass_panel(r.x, r.y, r.w, r.h, 16)){
+            ui_rrect(r.x, r.y, r.w, r.h, 16, C_WIN);
+            ui_rrect(r.x, r.y, r.w, 1, 0, C_WIN_EDGE);
+        }
+#endif
     }
 
     const app_t *app = ui_apps[a];
+#ifdef PHONE
+    /* the status bar and the app bar (back arrow, name) are drawn by phone.c */
+    (void)app; (void)focused;
+#else
     ui_icon(app->icon, r.x + 14, r.y + (UI_TITLE_H - 32) / 2, focused ? ui_accent() : C_MUTED);
     ui_text(r.x + 56, r.y + (UI_TITLE_H - UI_CH) / 2, app->name,
             focused ? C_TEXT : C_MUTED, UI_SCALE);
     ui_fill((rect_t){ r.x + 1, r.y + UI_TITLE_H, r.w - 2, 1 }, C_SEP);
+#endif
+#ifndef PHONE
     /* minimize, maximize/restore and close, with hover */
     for(int k = 0; k < 3; k++){
         rect_t bt = { r.x + r.w - 124 + (u32)k * 40, r.y + 6, 36, 36 };
@@ -287,13 +339,16 @@ static void chrome(int a, rect_t r, int focused, int with_body){
             }
         }
     }
+#endif
 
     /* the resize corner */
+#ifndef PHONE
     ui_fill((rect_t){ r.x + r.w - 8, r.y + r.h - 8, 3, 3 }, C_MUTED);
     ui_fill((rect_t){ r.x + r.w - 13, r.y + r.h - 8, 3, 3 }, C_MUTED);
     ui_fill((rect_t){ r.x + r.w - 8, r.y + r.h - 13, 3, 3 }, C_MUTED);
+#endif
     if(with_body && app->draw){
-        rect_t b = { r.x + UI_PAD, r.y + UI_TITLE_H + 12, r.w - 2 * UI_PAD, r.h - UI_TITLE_H - 12 - UI_PAD };
+        rect_t b = win_body(a);
         /* the app can only paint inside its body: nothing runs off the window */
         fb_set_clip(b.x, b.y, b.w, b.h);
         ui_app_enter(a);
@@ -326,7 +381,7 @@ static rect_t ghost_rect(int a, u64 now){
 }
 static rect_t snap_rect(int zone){
     rect_t w = work_area();
-    if(zone == 3) return w;
+    if(zone == 3 || ui_portrait()) return w;     /* on a phone the windows span the screen */
     return (rect_t){ zone == 1 ? 0 : w.w / 2, w.y, w.w / 2, w.h };
 }
 
@@ -343,7 +398,7 @@ void win_damage(u64 now){
     int top = win_top_app();
     for(int a = 0; a < UI_MAX_APPS; a++){
         shown_t s = { 0 }, *o = &shown[a];
-        if(a < ui_app_count() && is_open[a] && !is_min[a]){
+        if(ui_apps[a] && is_open[a] && !is_min[a]){
             s.vis = 1;
             s.r = drawn_rect(a, now);
             s.focused = a == top;
@@ -413,8 +468,8 @@ void win_draw_all(u64 now, int from){
         ui_fill((rect_t){ p.x, p.y, p.w, 3 }, c); ui_fill((rect_t){ p.x, p.y + p.h - 3, p.w, 3 }, c);
         ui_fill((rect_t){ p.x, p.y, 3, p.h }, c); ui_fill((rect_t){ p.x + p.w - 3, p.y, 3, p.h }, c);
     }
-    for(int a = 0; a < ui_app_count(); a++)
-        if(ghost[a].on) chrome(a, ghost_rect(a, now), 0, 0);
+    for(int a = 0; a < UI_MAX_APPS; a++)
+        if(ui_apps[a] && ghost[a].on) chrome(a, ghost_rect(a, now), 0, 0);
 }
 
 /* For apps (the task manager). */
