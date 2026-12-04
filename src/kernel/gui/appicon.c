@@ -181,5 +181,7 @@ void ui_app_icon(int icon, int x, int y, int size){
 void ui_app_icon_stretch(int icon, int x, int y, int size, int from){
     if(size < 4 || from < 4 || from > 160 || !fb_clip_hits(x, y, size, size)) return;
     const u32 *px = picture(icon, from);
-    if(px) fb_blit_over_scaled(x, y, (u32)size, (u32)size, (u32)from, (u32)from, px);
+    if(!px) return;
+    fb_blit_over_scaled(x, y, (u32)size, (u32)size, (u32)from, (u32)from, px);
+    if(icon == UI_ICO_ABOUT && x >= 0 && y >= 0) ui_logo(x + size / 8, y + size / 8, size * 3 / 4);
 }

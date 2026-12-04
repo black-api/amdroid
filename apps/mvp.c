@@ -1,10 +1,11 @@
 /* MVP — Mad Vid Player: a video player.
  *
  * Plays two kinds of file:
- *  - MP4 (fragmented, as video sites serve it) and WebM, with H.264, VP9 or AV1 video and
- *    AAC or Opus sound: MVP feeds the file to Reel, the media process, a piece at a time as
- *    playback goes (the way a page feeds MSE), and Reel decodes it; the kernel's side of
- *    Reel keeps the picture on the sound card's clock. Extensions .MP4 .M4V .M4A .WEB .MKV.
+ *  - MP4 and WebM, with H.264, VP9 or AV1 video and AAC or Opus sound: MVP feeds the file
+ *    to Reel, the media process, a piece at a time as playback goes (the way a page feeds
+ *    MSE), and Reel decodes it; the kernel's side of Reel keeps the picture on the sound
+ *    card's clock. An ordinary MP4 (not the fragmented kind video sites serve) is turned
+ *    into fragments on the way (mp4flat.c). Extensions .MP4 .M4V .M4A .WEB .MKV.
  *  - AVI with Motion-JPEG video and PCM audio: every frame decoded by the OS's own JPEG
  *    decoder, the sound to the HD Audio driver, the audio clock keeping them in sync.
  *
@@ -19,6 +20,7 @@
 #include "amdroid/keyboard.h"
 #include "amdroid/fb.h"
 #include "amdroid/reel.h"
+#include "amdroid/mp4flat.h"
 #include "string.h"
 
 int  jpeg_decode_rgb(const u8 *data, u32 len, u32 **px, u32 *w, u32 *h);   /* web/image.c */
@@ -89,6 +91,13 @@ static u32 rm_off = 0;                      /* bytes of it handed to Reel so far
 static int rm_eos = 0;                      /* all of it handed over */
 static u32 rm_err_seq = 0;
 static rect_t rm_pic = { 0, 0, 0, 0 };      /* where the last picture was drawn */
+/* an ordinary MP4: what goes to Reel is made by mp4flat, one piece (init or fragment) at a time */
+static mp4flat_t *flat = NULL;
+static const u8 *piece = NULL;
+static u32 piece_len = 0, piece_off = 0;
+static int piece_owned = 0;                 /* a fragment, to be freed */
+static int init_state = 0;                  /* the init segment: 0 not yet, 1 going, 2 gone */
+static i64 flat_from = 0;                   /* fragments have been made from here on */
 #define RM_PIECE (512u * 1024)              /* read and appended at a time */
 #define RM_AHEAD 30000000                   /* keep this much (us) buffered ahead */
 
@@ -205,8 +214,15 @@ static void make_thumb(int i){
 }
 
 /* ---- opening an AVI ---- */
+static void drop_piece(void){
+    if(piece_owned) kfree((void *)piece);
+    piece = NULL; piece_len = piece_off = 0; piece_owned = 0;
+}
+
 static void close_video(void){
     if(rm){ reel_end(&app_mvp); rm = 0; }
+    drop_piece();
+    if(flat){ mp4flat_close(flat); flat = NULL; }
     if(audio_on){ hda_stream_stop(); audio_on = 0; }
     if(job){ jpeg_job_abort(job); job = NULL; job_frame = -1; }
     if(have_video) fat32_close(&vf);
@@ -372,10 +388,11 @@ static void pause_clock(void){
     pos_us = now_us();
     if(audio_on){ hda_stream_stop(); audio_on = 0; }
 }
+static void rm_seek(i64 t);
 static void set_playing(int p){
     if(p == playing) return;
     if(rm){
-        if(p){ if(reel_ended()) reel_seek(0); reel_play(); }
+        if(p){ if(reel_ended()) rm_seek(0); reel_play(); }
         else reel_pause();
         playing = p;
         ui_redraw();
@@ -389,7 +406,6 @@ static void set_playing(int p){
     }
     ui_redraw();
 }
-static void rm_seek(i64 t);
 static void seek_to(i64 t){
     if(t < 0) t = 0;
     if(duration_us() && (u64)t > duration_us()) t = (i64)duration_us();
@@ -506,18 +522,49 @@ static i64 buffered_start(void){
     return m && m->sb[0].nranges ? m->sb[0].ranges[0] : -1;
 }
 
+/* enough is buffered ahead of the playhead */
+static int fed_enough(void){
+    const volatile reel_shm_t *m = reel_header();
+    if(!m || !m->sb[0].have_init) return 0;
+    i64 now = reel_time(), end = buffered_end(now);
+    return end >= 0 && end - now > RM_AHEAD;
+}
+
+/* an ordinary MP4: the init segment, then fragments, made as they are needed
+ * (now: hand over the next one however much is already buffered) */
+static void feed_flat(int now){
+    if(reel_queued_bytes() >= 2 * RM_PIECE) return;
+    if(piece_off >= piece_len){
+        drop_piece();
+        if(rm_eos) return;
+        if(!init_state){
+            piece = mp4flat_init(flat, &piece_len);
+            init_state = 1;
+        } else {
+            init_state = 2;
+            if(!now && fed_enough()) return;
+            u8 *frag;
+            u32 len;
+            int r = mp4flat_next(flat, &frag, &len);
+            if(r == 0){ if(!reel_append_pending(0)){ reel_eos(); rm_eos = 1; } return; }
+            if(r < 0){ ui_copy(err, "Reading the file failed.", sizeof err); rm_eos = 1; ui_redraw(); return; }
+            piece = frag; piece_len = len; piece_owned = 1;
+        }
+    }
+    u32 n = piece_len - piece_off;
+    if(n > RM_PIECE) n = RM_PIECE;
+    if(reel_append(0, piece + piece_off, n) == 0) piece_off += n;
+}
+
 static void feed_media(void){
     if(!rm) return;
+    if(flat){ feed_flat(0); return; }
     if(rm_off >= vf.size){
         if(!rm_eos && !reel_append_pending(0)){ reel_eos(); rm_eos = 1; }
         return;
     }
     if(reel_queued_bytes() >= 2 * RM_PIECE) return;       /* Reel is still on the last pieces */
-    const volatile reel_shm_t *m = reel_header();
-    if(m && m->sb[0].have_init){
-        i64 now = reel_time(), end = buffered_end(now);
-        if(end >= 0 && end - now > RM_AHEAD) return;
-    }
+    if(fed_enough()) return;
     u32 n = vf.size - rm_off;
     if(n > RM_PIECE) n = RM_PIECE;
     if(n > rdcap){
@@ -532,8 +579,25 @@ static void feed_media(void){
 }
 
 /* inside what is buffered: at once. Ahead of it: the data comes as the file is read on.
- * Behind it (Reel forgets what is long played): the file is fed again from the start. */
+ * Behind it (Reel forgets what is long played): the file is fed again from the start.
+ * An ordinary MP4 has an index, so outside the buffer it goes straight to the place. */
 static void rm_seek(i64 t){
+    if(flat){
+        if(t < flat_from || buffered_end(t) < 0){
+            if(init_state == 2){                 /* (a half-sent init segment must finish) */
+                drop_piece();
+                reel_abort(0);
+                reel_remove(0, -((i64)1 << 60), (i64)1 << 60);
+            }
+            mp4flat_seek(flat, t);
+            flat_from = t;
+            rm_eos = 0;
+            /* data before the seek: Reel must not think the stream has ended */
+            if(init_state == 2) feed_flat(1);
+        }
+        reel_seek(t);
+        return;
+    }
     i64 start = buffered_start();
     if(start >= 0 && t + 200000 < start){
         reel_abort(0);
@@ -543,7 +607,16 @@ static void rm_seek(i64 t){
     reel_seek(t);
 }
 
+static int flat_read(void *ctx, u32 off, void *buf, u32 len){
+    (void)ctx;
+    return read_at(off, buf, len);
+}
+
 static void open_media(void){
+    const char *why = NULL;
+    flat = mp4flat_open(flat_read, NULL, vf.size, &why);
+    if(why){ ui_copy(err, why, sizeof err); close_video(); return; }
+    init_state = 0; flat_from = 0;
     if(reel_begin(&app_mvp) != 0){
         ui_copy(err, "The media process could not start (out of memory?).", sizeof err);
         close_video();
@@ -574,6 +647,11 @@ static void rm_tick(void){
         if(!err[0]) ui_copy(err, "The media process stopped.", sizeof err);
         close_video(); scan_library(); ui_redraw();
         return;
+    }
+    /* paused or played from outside (the island's live ball): follow it */
+    if(rm && have_video && reel_owned_by(&app_mvp) && !reel_ended() && playing != (reel_playing() != 0)){
+        playing = reel_playing() != 0;
+        ui_redraw();
     }
     if(playing && reel_ended()){ reel_pause(); playing = 0; ui_redraw(); }
 }
@@ -733,7 +811,11 @@ static void draw_player(rect_t b){
         if(reel_picture(&pw, &ph)){
             rm_pic = (rect_t){ b.x + (b.w > pw ? (b.w - pw) / 2 : 0), b.y + (pic_h > ph ? (pic_h - ph) / 2 : 0), pw, ph };
             reel_blit(rm_pic.x, rm_pic.y, pw, ph);
-        } else ui_text(b.x + b.w / 2 - 80, b.y + pic_h / 2 - 16, m && !m->has_video && m->has_audio ? "(sound only)" : "Loading...", C_MUTED, UI_SCALE);
+        } else {
+            const char *s = err[0] ? err : m && !m->has_video && m->has_audio ? "(sound only)" : "Loading...";
+            u32 w = ui_text_w(s, UI_SCALE);
+            ui_text(w + 32 < b.w ? b.x + (b.w - w) / 2 : b.x + 16, b.y + pic_h / 2 - 16, s, err[0] ? C_WARN : C_MUTED, UI_SCALE);
+        }
     } else if(frame_px){
         scale_to(b.w, pic_h);
         if(scaled) fb_blit_over((i32)(b.x + (b.w - sw) / 2), (i32)(b.y + (pic_h - sh) / 2), sw, sh, scaled);
@@ -765,20 +847,29 @@ static void draw_player(rect_t b){
     ui_text(pr.x + 56, pr.y + 2, tm, C_TEXT, UI_SCALE);
 
     /* volume, and what the player is doing */
-    char info[64] = "";
-    if(muted) ui_cat(info, "Muted");
-    else { char n[8]; ui_num((u32)volume, n); ui_cat(info, "Vol "); ui_cat(info, n); ui_cat(info, "%"); }
+    char info[96] = "", vol[16] = "";
+    if(muted) ui_cat(vol, "Muted");
+    else { char n[8]; ui_num((u32)volume, n); ui_cat(vol, "Vol "); ui_cat(vol, n); ui_cat(vol, "%"); }
+    ui_cat(info, vol);
+    u32 time_end = pr.x + 56 + ui_text_w(tm, UI_SCALE) + 24;
+    u32 avail = bar.x + bar.w - 16 > time_end ? bar.x + bar.w - 16 - time_end : 0;
     if(rm){
         const volatile reel_shm_t *m = reel_header();
-        char n[12];
+        char n[12], codec[12] = "", size[32] = "", state[40] = "";
         if(m){
-            if(m->has_video){ ui_cat(info, "   "); ui_cat(info, codec_name(m->sb[0].kind == 1 ? m->sb[0].codec : 0)); }
-            if(m->has_video){ ui_cat(info, " "); ui_num(m->video_h, n); ui_cat(info, n); ui_cat(info, "p "); ui_num(fps_shown, n); ui_cat(info, n); ui_cat(info, " fps"); }
-            if(m->dropped){ ui_cat(info, " "); ui_num((u32)m->dropped, n); ui_cat(info, n); ui_cat(info, " late"); }
-            if(!m->has_audio) ui_cat(info, " (no audio)");
-            else if(!hda_present()) ui_cat(info, " (no sound card)");
-            if(reel_stalled()) ui_cat(info, " buffering");
+            if(m->has_video){
+                ui_cat(codec, "   "); ui_cat(codec, codec_name(m->sb[0].kind == 1 ? m->sb[0].codec : 0));
+                ui_cat(size, " "); ui_num(m->video_h, n); ui_cat(size, n); ui_cat(size, "p "); ui_num(fps_shown, n); ui_cat(size, n); ui_cat(size, " fps");
+                if(m->dropped){ ui_cat(size, " "); ui_num((u32)m->dropped, n); ui_cat(size, n); ui_cat(size, " late"); }
+            }
+            if(!m->has_audio) ui_cat(state, " (no audio)");
+            else if(!hda_present()) ui_cat(state, " (no sound card)");
+            if(reel_stalled()) ui_cat(state, " buffering");
         }
+        /* as much as fits beside the time: all of it, then less */
+        ui_cat(info, codec); ui_cat(info, size); ui_cat(info, state);
+        if(ui_text_w(info, UI_SCALE) > avail){ info[0] = 0; ui_cat(info, vol); ui_cat(info, size); ui_cat(info, state); }
+        if(ui_text_w(info, UI_SCALE) > avail){ info[0] = 0; ui_cat(info, vol); ui_cat(info, state); }
     } else if(!has_audio) ui_cat(info, " (no audio)");
     else if(!audio_on && playing) ui_cat(info, " (no sound card)");
     if(!rm){   /* what the decoder is doing */
@@ -790,6 +881,8 @@ static void draw_player(rect_t b){
         ui_num(decode_ms_avg, n); ui_cat(info, n); ui_cat(info, " ms ");
         ui_num(fps_shown, n); ui_cat(info, n); ui_cat(info, " fps");
     }
+    if(ui_text_w(info, UI_SCALE) > avail){ info[0] = 0; ui_cat(info, vol); }
+    if(ui_text_w(info, UI_SCALE) > avail) info[0] = 0;
     rect_t right = { bar.x, pr.y, bar.w - 16, 32 };
     ui_text_right(right, pr.y + 2, info, C_MUTED, UI_SCALE);
     /* the file name in whatever room is left between the time and the info */

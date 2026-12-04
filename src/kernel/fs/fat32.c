@@ -697,6 +697,17 @@ int fat32_read_at(fat32_file_t *f, u32 off, void *buf, u32 len){
         u32 ci = pos / f->cluster_bytes, in = pos % f->cluster_bytes;
         if(ci >= f->nclusters) break;
         u32 sec = in / 512, so = in % 512;
+        if(so == 0 && len - done >= 512 && !on_usb){
+            /* whole sectors: straight into the caller's buffer, as many in one command as
+               lie together (one command per sector is what made video files crawl) */
+            u32 want = (len - done) / 512, n = sectors_per_cluster - sec, k = ci;
+            if(want > 128) want = 128;
+            while(n < want && k + 1 < f->nclusters && f->chain[k + 1] == f->chain[k] + 1){ n += sectors_per_cluster; k++; }
+            if(n > want) n = want;
+            if(vol_read(cluster_to_lba(f->chain[ci]) + sec, n, out + done) != 0) return -1;
+            done += n * 512;
+            continue;
+        }
         if(read_sector(cluster_to_lba(f->chain[ci]) + sec) != 0) return -1;
         u32 take = 512 - so;
         if(take > len - done) take = len - done;

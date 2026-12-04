@@ -4,10 +4,10 @@
  * app that is open. Click to open, raise or minimize. */
 #include "gui_internal.h"
 #include "amdroid/fb.h"
+#include "amdroid/appicon.h"
 
 #define PAD 8                               /* gap between tiles, and around them */
 #define EDGE_GAP 10                         /* between the dock and the screen edge */
-#define BOTTOM_RESERVE 80                   /* the taskbar and its margin */
 #define FADE_STEP 24                        /* lens strength gained or lost per tick */
 
 static int scr_w, scr_h;
@@ -39,8 +39,17 @@ static int lens(int dist, int slot){
 static void layout(layout_t *L){
     int n = ui_app_count();
     L->n = n;
-    int b = base_size(), bm = max_size(b), slot = b + PAD, vert = vertical();
-    int mid = vert ? scr_h / 2 - 24 : scr_w / 2;
+    int vert = vertical();
+#ifndef PHONE
+    rect_t wa = lay_work();
+#else
+    rect_t wa = { 0, 0, (u32)scr_w, (u32)scr_h - 80 };
+#endif
+    int b = base_size();
+    int fit = n ? ((int)(vert ? wa.h : wa.w) - 2 * PAD) / n - PAD : b;   /* many apps: smaller tiles */
+    if(b > fit) b = fit < 24 ? 24 : fit;
+    int bm = max_size(b), slot = b + PAD;
+    int mid = vert ? (int)(wa.y + wa.h / 2) : (int)(wa.x + wa.w / 2);
     int pill0 = mid - (PAD + n * slot) / 2;               /* the dock's start with no lens */
     int s[UI_MAX_APPS], cm[UI_MAX_APPS];
     int total = PAD;
@@ -66,10 +75,10 @@ static void layout(layout_t *L){
     }
     int thick = b + 2 * PAD;
     if(vert){
-        int x = ui_prefs.dock_edge == DOCK_RIGHT ? scr_w - EDGE_GAP - thick : EDGE_GAP;
+        int x = ui_prefs.dock_edge == DOCK_RIGHT ? (int)(wa.x + wa.w) - EDGE_GAP - thick : (int)wa.x + EDGE_GAP;
         L->pill = (rect_t){ (u32)x, (u32)start, (u32)thick, (u32)total };
     } else {
-        L->pill = (rect_t){ (u32)start, (u32)(scr_h - BOTTOM_RESERVE - thick), (u32)total, (u32)thick };
+        L->pill = (rect_t){ (u32)start, (u32)((int)(wa.y + wa.h) - thick), (u32)total, (u32)thick };
     }
     int pos = start + PAD;
     for(int i = 0; i < n; i++){
@@ -188,6 +197,7 @@ void dk_damage(u64 now){
     for(int a = 0; a < L.n; a++){ if(win_is_open(a)) open |= 1 << a; }
     w[k++] = (u32)mag; w[k++] = (u32)(mag ? ptr_along : 0); w[k++] = (u32)(hover_item + 1);
     w[k++] = (u32)open; w[k++] = (u32)(win_top_app() + 2); w[k++] = (u32)ui_accent_index();
+    w[k++] = L.pill.x << 16 | L.pill.y;                /* the free area moved */
     w[k++] = (u32)(ui_prefs.dock_edge | ui_prefs.dock_size << 4 | ui_prefs.dock_zoom << 8 | L.n << 12);
     u32 sig = hash_words(w, k);
     if(!sh_on || sig != sh_sig){
@@ -211,10 +221,8 @@ void dk_draw(void){
     for(int i = 0; i < L.n; i++){
         rect_t t = L.t[i];
         int open = win_is_open(i);
-        ui_rrect(t.x, t.y, t.w, t.h, t.w * 28 / 100, i == hover_item ? C_HOVER : C_CARD);
-        u32 col = i == top ? ui_accent() : open ? C_TEXT : C_MUTED;
-        u32 sz = t.w * 62 / 100;
-        ui_icon_scaled(ui_apps[i]->icon, t.x + (t.w - sz) / 2, t.y + (t.h - sz) / 2, sz, col);
+        /* one picture per app, stretched: the lens makes many sizes */
+        ui_app_icon_stretch(ui_apps[i]->icon, (int)t.x, (int)t.y, (int)t.w, 112);
         if(open){                                         /* a dot on the side of the screen edge */
             int dx, dy;
             if(!vertical()){ dx = (int)t.x + (int)t.w / 2; dy = (int)p.y + (int)p.h - 4; }

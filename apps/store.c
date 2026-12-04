@@ -354,7 +354,7 @@ static void load_config(void){
     while(got && (buf[got-1] == '\n' || buf[got-1] == '\r' || buf[got-1] == ' ')) buf[--got] = 0;
     if(!got) return;
 
-    /* "https://host..." or port 443 means HTTPS; anything else is plain HTTP */
+    /* "https://host...", port 443 or a bare github.io name means HTTPS; anything else is plain HTTP */
     srv_https = 0;
     u32 skip = 0;
     if(got > 8 && !strncmp(buf, "https://", 8)){ srv_https = 1; skip = 8; }
@@ -367,6 +367,9 @@ static void load_config(void){
     u32 n = 0;
     while(n < got && buf[n] != ':' && buf[n] != '/' && n < sizeof srv_host - 1){ srv_host[n] = buf[n]; n++; }
     srv_host[n] = 0;
+    /* GitHub Pages answers plain HTTP only with "use HTTPS", and disks made before the OS had
+       HTTPS name the store without a scheme: there, a bare name means HTTPS */
+    if(!skip && !(n < got && buf[n] == ':') && n > 10 && !strncmp(srv_host + n - 10, ".github.io", 10)) srv_https = 1;
     srv_port = srv_https ? 443 : 80;
     srv_base[0] = 0;
 
@@ -500,6 +503,11 @@ static int job_progress(void){
     if(!job.body || !job.total) return 80;
     u32 got = job.len - job.body;
     return clampi((int)((u64)got * 1000 / job.total), 80, 1000);
+}
+
+/* For the live ball: 0..100 while a package is coming down, else -1. */
+int store_progress(void){
+    return job.kind == K_PKG && (job.state == J_CONNECT || job.state == J_RECV) ? job_progress() / 10 : -1;
 }
 
 /* ------------------------------------------------------------------ UI state */

@@ -89,7 +89,11 @@ static int ata_read_at(u16 b, u32 lba, u8 count, void *buf, u8 drv){
         int bad = 0;
         for(int s=0;s<count;s++){
             if(ata_drq(b) != 0){ bad = 1; break; }
-            for(int i=0;i<256;i++) dst[s*256+i] = inw(b);
+            /* the sector in one string instruction: a virtual machine moves it at once, not
+               word by word (about ten times faster there) */
+            u16 *to = dst + s*256;
+            u32 words = 256;
+            __asm__ volatile("rep insw" : "+D"(to), "+c"(words) : "d"(b) : "memory");
             ata_wait(b);
         }
         if(!bad) return 0;

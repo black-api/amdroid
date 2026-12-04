@@ -433,7 +433,11 @@ static void sig_in(u32 src, u16 sport, const u8 *d, u32 n){
         sig_send(src, "RINGING", "");
         audio_start();
         { int np; const step_t *p = ring_of(tel_prefs.ringtone, &np); tone_pattern(p, np, tel_prefs.ring_volume); }
-        ui_notify(-1, "Incoming call", call.name[0] ? call.name : call.number);
+        int phone = -1;
+#ifndef PHONE                                   /* on the desktop, clicking the card opens Phone */
+        for(int k = 0; k < ui_app_count(); k++) if(ui_apps[k]->icon == UI_ICO_PHONE) phone = k;
+#endif
+        ui_notify(phone, "Incoming call", call.name[0] ? call.name : call.number);
         gui_damage_all();
         return;
     }
