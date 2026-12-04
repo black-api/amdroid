@@ -260,7 +260,7 @@ void fb_target_screen(void){
 void fb_fill_rect(u32 x, u32 y, u32 w, u32 h, u32 color){
     if(!ready) return;
     u32 x0, y0, x1, y1;
-    cut(&x0, &y0, &x1, &y1, x, y, w, h, cx0, cy0, cx1, cy1);
+    cut(&x0, &y0, &x1, &y1, (i32)x, (i32)y, w, h, cx0, cy0, cx1, cy1);   /* x, y may be off the left or top */
     if(x1 <= x0) return;
     for(u32 yy = y0; yy < y1; yy++) fill_row(backbuf + (u64)yy * fb_w + x0, x1 - x0, color);
     touch(y0, y1);
@@ -295,7 +295,7 @@ void fb_glass_rect(i32 x, i32 y, u32 w, u32 h, const u8 *mask, const u32 *bd, u3
 void fb_blend_rect(u32 x, u32 y, u32 w, u32 h, u32 color, u32 a){
     if(!ready || !a) return;
     u32 x0, y0, x1, y1;
-    cut(&x0, &y0, &x1, &y1, x, y, w, h, cx0, cy0, cx1, cy1);
+    cut(&x0, &y0, &x1, &y1, (i32)x, (i32)y, w, h, cx0, cy0, cx1, cy1);   /* x, y may be off the left or top */
     if(x1 <= x0) return;
     for(u32 yy = y0; yy < y1; yy++){
         u32 *p = backbuf + (u64)yy * fb_w + x0;
@@ -428,6 +428,8 @@ void fb_present(u32 x, u32 y, u32 w, u32 h){
     }
 }
 
+const u32 *fb_backbuffer(void){ return ready ? backbuf : NULL; }
+
 /* Shows the rows that were drawn to since the last call. */
 void fb_swap(void){
     if(!ready || dirty_y1 <= dirty_y0) return;
@@ -451,4 +453,29 @@ void fb_blit(const u32 *src){
     for(u32 y = cy0; y < cy1; y++)
         memcpy(backbuf + (u64)y * fb_w + cx0, src + (u64)y * fb_w + cx0, (size_t)(cx1 - cx0) * 4);
     touch(cy0, cy1);
+}
+
+void fb_blit_fade(const u32 *a, const u32 *b, u32 y, u32 h, u32 t){
+    if(!ready || !a || !b) return;
+    u32 x0, y0, x1, y1;
+    cut(&x0, &y0, &x1, &y1, 0, y, fb_w, h, cx0, cy0, cx1, cy1);
+    if(x1 <= x0) return;
+    for(u32 yy = y0; yy < y1; yy++){
+        u64 at = (u64)yy * fb_w + x0;
+        u32 n = x1 - x0, *p = backbuf + at;
+        if(t == 0) memcpy(p, a + at, n * 4);
+        else if(t >= 256) memcpy(p, b + at, n * 4);
+        else {                                       /* four pixels a step */
+            const __m128i wa = _mm_set1_epi16((short)(256 - t)), wb = _mm_set1_epi16((short)t), z = _mm_setzero_si128();
+            u32 i = 0;
+            for(; i + 4 <= n; i += 4){
+                __m128i pa = _mm_loadu_si128((const __m128i*)(a + at + i)), pb = _mm_loadu_si128((const __m128i*)(b + at + i));
+                __m128i lo = _mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(pa, z), wa), _mm_mullo_epi16(_mm_unpacklo_epi8(pb, z), wb));
+                __m128i hi = _mm_add_epi16(_mm_mullo_epi16(_mm_unpackhi_epi8(pa, z), wa), _mm_mullo_epi16(_mm_unpackhi_epi8(pb, z), wb));
+                _mm_storeu_si128((__m128i*)(p + i), _mm_packus_epi16(_mm_srli_epi16(lo, 8), _mm_srli_epi16(hi, 8)));
+            }
+            for(; i < n; i++) p[i] = mix(a[at + i], b[at + i], t);
+        }
+    }
+    touch(y0, y1);
 }

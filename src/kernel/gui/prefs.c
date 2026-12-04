@@ -8,7 +8,8 @@
 #include "amdroid/reel.h"
 #include "amdroid/timer.h"
 
-#define PREFS_MAGIC 0x41445007          /* "ADP" + layout version 7 (adds ph_dock) */
+#define PREFS_MAGIC 0x41445008          /* "ADP" + layout version 8 (adds the wallpaper) */
+#define PREFS_MAGIC_V7 0x41445007       /* version 7: without wall_* */
 #define PREFS_MAGIC_V6 0x41445006       /* version 6: without ph_dock */
 #define PREFS_MAGIC_V5 0x41445005       /* version 5: without the dev_* fields */
 #define PREFS_MAGIC_V4 0x41445004       /* version 4: without kbd_theme and dev_* */
@@ -58,6 +59,9 @@ static void sanitize(void){
     p->dev_root = p->dev_root ? 1 : 0;
     p->dev_unlock = p->dev_unlock ? 1 : 0;
     p->wid_mask &= (1 << UI_NWIDGETS) - 1;
+    p->wall_id = clampv(p->wall_id, 0, 63);
+    p->wall_fit = p->wall_fit ? 1 : 0;
+    p->wall_file[sizeof p->wall_file - 1] = 0;
     for(int i = 0; i < UI_PH_DOCK; i++)
         if(p->ph_dock[i] < -1 || p->ph_dock[i] >= UI_FIRST_WIN) p->ph_dock[i] = -1;
 }
@@ -76,18 +80,23 @@ void prefs_load(void){
     if(fat32_read_path(PREFS_FILE, &tmp, sizeof tmp, &size) == 0){
         u32 devsz = 3 * (u32)sizeof tmp.dev_mode, kbdsz = (u32)sizeof tmp.kbd_theme, pinsz = (u32)sizeof tmp.tb_pins;
         u32 docksz = (u32)sizeof tmp.ph_dock;
+        u32 wallsz = (u32)(sizeof tmp.wall_id + sizeof tmp.wall_fit + sizeof tmp.wall_file);
+        u32 v7 = (u32)sizeof tmp - wallsz;                 /* older files are shorter still */
+        /* what an older file does not hold gets the default (Slate, no picture) */
+        if(size <= v7){ tmp.wall_id = tmp.wall_fit = 0; tmp.wall_file[0] = 0; }
         /* Anything written before version 7 was written when the apps had different
          * indices (the Phone app was added at the front), so the saved taskbar pins and
          * dock no longer mean what they meant: they are worked out again from the icons. */
         if(size == sizeof tmp && tmp.magic == PREFS_MAGIC){ ui_prefs = tmp; sanitize(); }
-        else if(size == sizeof tmp - docksz && tmp.magic == PREFS_MAGIC_V6){
+        else if(size == v7 && tmp.magic == PREFS_MAGIC_V7){ tmp.magic = PREFS_MAGIC; ui_prefs = tmp; sanitize(); }
+        else if(size == v7 - docksz && tmp.magic == PREFS_MAGIC_V6){
             tmp.magic = PREFS_MAGIC;
             tmp.tb_pins = -1;
             for(int i = 0; i < UI_PH_DOCK; i++) tmp.ph_dock[i] = -1;
             ui_prefs = tmp;
             sanitize();
         }
-        else if(size == sizeof tmp - docksz - devsz && tmp.magic == PREFS_MAGIC_V5){
+        else if(size == v7 - docksz - devsz && tmp.magic == PREFS_MAGIC_V5){
             tmp.magic = PREFS_MAGIC;      /* a v5 file: developer mode defaults to off */
             tmp.dev_mode = tmp.dev_root = tmp.dev_unlock = 0;
             tmp.tb_pins = -1;
@@ -95,7 +104,7 @@ void prefs_load(void){
             ui_prefs = tmp;
             sanitize();
         }
-        else if(size == sizeof tmp - docksz - devsz - kbdsz && tmp.magic == PREFS_MAGIC_V4){
+        else if(size == v7 - docksz - devsz - kbdsz && tmp.magic == PREFS_MAGIC_V4){
             tmp.magic = PREFS_MAGIC;      /* a v4 file: keyboard theme and dev mode default */
             tmp.kbd_theme = 0;
             tmp.dev_mode = tmp.dev_root = tmp.dev_unlock = 0;
@@ -104,7 +113,7 @@ void prefs_load(void){
             ui_prefs = tmp;
             sanitize();
         }
-        else if(size == sizeof tmp - docksz - devsz - kbdsz - pinsz && tmp.magic == PREFS_MAGIC_V3){
+        else if(size == v7 - docksz - devsz - kbdsz - pinsz && tmp.magic == PREFS_MAGIC_V3){
             tmp.magic = PREFS_MAGIC;      /* an older file: pins, theme and dev mode get the defaults */
             tmp.tb_pins = -1;
             tmp.kbd_theme = 0;

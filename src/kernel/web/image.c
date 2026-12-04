@@ -7,11 +7,15 @@
 #include "amdroid/heap.h"
 #include "web_internal.h"
 #include "string.h"
+#include "amdroid/img.h"
 
 #define IMAGES_MAX   240
 #define IMG_BUDGET   (64u * 1024 * 1024)    /* decoded pixels of one page, at most */
-#define IMG_MAX_SIDE 2048
-#define IMG_MAX_OUT  (16u * 1024 * 1024)
+/* the limits for pictures inside web pages; img_decode raises them for its one picture */
+static u32 img_max_side = 2048;
+static u32 img_max_out  = 16u * 1024 * 1024;
+#define IMG_MAX_SIDE img_max_side
+#define IMG_MAX_OUT  img_max_out
 
 typedef struct {
     char *url;              /* as written in the page (not resolved) */
@@ -380,7 +384,7 @@ static int bmp_decode(const u8 *data, u32 len, u32 **out_px, u32 *out_w, u32 *ou
     if(compression != 0 && !(bpp == 32 && compression == 3)) return -1;   /* only BI_RGB / 32-bit BITFIELDS */
     int top_down = height < 0;
     if(top_down) height = -height;
-    if(width <= 0 || height <= 0 || width > IMG_MAX_SIDE || height > IMG_MAX_SIDE) return -1;
+    if(width <= 0 || height <= 0 || width > (i32)IMG_MAX_SIDE || height > (i32)IMG_MAX_SIDE) return -1;
     u32 stride = ((u32)width * bpp + 31) / 32 * 4;
     if(pixel_off + stride * (u32)height > len + 3) {
         /* some writers pad less; be lenient about the check for the last row */
@@ -1097,7 +1101,7 @@ static jjob_t *jpeg_setup(const u8 *data, u32 len, int scale){
             J->W = (seg[3] << 8) | seg[4];
             J->ncomp = seg[5];
             if(J->ncomp < 1 || J->ncomp > 4) goto fail;
-            if(J->W < 1 || J->H < 1 || J->W > IMG_MAX_SIDE || J->H > IMG_MAX_SIDE) goto fail;
+            if(J->W < 1 || J->H < 1 || J->W > (int)IMG_MAX_SIDE || J->H > (int)IMG_MAX_SIDE) goto fail;
             const u8 *c = seg + 6;
             for(int i = 0; i < J->ncomp; i++){
                 J->comp[i].id = c[0];
@@ -1308,6 +1312,131 @@ int web_add_image(int idx, const char *data, u32 len){
     im->pixels = px; im->w = w; im->h = h; im->state = 1; im->ss = ss;
     img_bytes += w * h * 4;
     return 0;
+}
+
+/* ================= whole picture files (include/amdroid/img.h) ================= */
+
+#define FILE_MAX_SIDE 8192
+#define FILE_MAX_PIX  (9u * 1024 * 1024)      /* what fits in the kernel heap while decoding */
+
+static u32 be32(const u8 *p){ return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
+static u32 le32(const u8 *p){ return (u32)p[3] << 24 | (u32)p[2] << 16 | (u32)p[1] << 8 | p[0]; }
+
+int img_probe(const u8 *d, u32 len, u32 *w, u32 *h){
+    *w = *h = 0;
+    if(len >= 24 && !memcmp(d, "\x89PNG", 4)){ *w = be32(d + 16); *h = be32(d + 20); }
+    else if(len >= 10 && !memcmp(d, "GIF8", 4)){ *w = d[6] | d[7] << 8; *h = d[8] | d[9] << 8; }
+    else if(len >= 26 && d[0] == 'B' && d[1] == 'M'){
+        i32 bh = (i32)le32(d + 22);
+        *w = le32(d + 18); *h = (u32)(bh < 0 ? -bh : bh);
+    }
+    else if(len >= 30 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "WEBP", 4)){
+        if(!memcmp(d + 12, "VP8 ", 4)){ *w = (d[26] | d[27] << 8) & 0x3FFF; *h = (d[28] | d[29] << 8) & 0x3FFF; }
+        else if(!memcmp(d + 12, "VP8L", 4)){ u32 v = le32(d + 21); *w = (v & 0x3FFF) + 1; *h = ((v >> 14) & 0x3FFF) + 1; }
+        else if(!memcmp(d + 12, "VP8X", 4)){ *w = (le32(d + 24) & 0xFFFFFF) + 1; *h = (le32(d + 27) & 0xFFFFFF) + 1; }
+    }
+    else if(len >= 4 && d[0] == 0xFF && d[1] == 0xD8){
+        u32 i = 2;
+        while(i + 9 < len){
+            if(d[i] != 0xFF){ i++; continue; }
+            u8 m = d[i + 1];
+            if(m == 0xFF){ i++; continue; }
+            if(m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC){
+                *h = d[i + 5] << 8 | d[i + 6]; *w = d[i + 7] << 8 | d[i + 8];
+                break;
+            }
+            if(m == 0x01 || (m >= 0xD0 && m <= 0xD9)){ i += 2; continue; }
+            i += 2 + (u32)(d[i + 2] << 8 | d[i + 3]);
+        }
+    }
+    return *w && *h ? 0 : -1;
+}
+
+const char *img_decode(const u8 *d, u32 len, u32 want_w, u32 want_h,
+                       u32 **px, u32 *w, u32 *h, u32 *full_w, u32 *full_h){
+    *px = 0; *w = *h = *full_w = *full_h = 0;
+    if(!d || len < 12) return "that is not a picture";
+    int jpeg = d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF;
+    int svg = 0;
+    for(u32 k = 0; k + 4 < len && k < 1024 && d[0] != 0x89; k++)
+        if(d[k] == '<' && (d[k + 1] | 32) == 's' && (d[k + 2] | 32) == 'v' && (d[k + 3] | 32) == 'g'){ svg = 1; break; }
+    u32 fw = 0, fh = 0;
+    if(!svg){
+        if(img_probe(d, len, &fw, &fh) != 0) return "not a PNG, JPEG, BMP, GIF, WebP or SVG picture";
+        *full_w = fw; *full_h = fh;
+        if(fw > FILE_MAX_SIDE || fh > FILE_MAX_SIDE) return "the picture is too large (8192 pixels a side at most)";
+        if(!jpeg && (u64)fw * fh > FILE_MAX_PIX) return "the picture is too large for this format (9 megapixels at most)";
+    }
+    u32 keep_side = img_max_side, keep_out = img_max_out;
+    img_max_side = FILE_MAX_SIDE;
+    img_max_out = FILE_MAX_PIX * 4 + 65536;
+    int ok = -1, ss = 1;
+    if(svg) ok = svg_decode(d, len, px, w, h, &ss);
+    else if(d[0] == 0x89 && d[1] == 'P') ok = png_decode(d, len, px, w, h);
+    else if(jpeg){
+        /* halve while it stays at least as big as asked, and until it fits */
+        int scale = 0;
+        while(scale < 3 && ((u64)(fw >> scale) * (fh >> scale) > FILE_MAX_PIX ||
+              ((fw >> (scale + 1)) >= want_w && (fh >> (scale + 1)) >= want_h))) scale++;
+        void *job = jpeg_job_start(d, len, scale);
+        if(job){
+            int r;
+            while((r = jpeg_job_step(job, 64)) == 0){}
+            if(r == 1){ *px = jpeg_job_take(job, w, h); ok = *px ? 0 : -1; }
+            else jpeg_job_abort(job);
+        }
+    }
+    else if(d[0] == 'B') ok = bmp_decode(d, len, px, w, h);
+    else if(d[0] == 'G') ok = gif_decode(d, len, px, w, h);
+    else ok = webp_decode(d, len, px, w, h);
+    img_max_side = keep_side; img_max_out = keep_out;
+    if(ok != 0 || !*px){ *px = 0; return "the picture could not be read (damaged, interlaced, or too large)"; }
+    if(svg){ *full_w = *w / (u32)(ss > 0 ? ss : 1); *full_h = *h / (u32)(ss > 0 ? ss : 1); }
+    return 0;
+}
+
+void img_scale(const u32 *src, u32 sw, u32 sh, u32 *dst, u32 dw, u32 dh, int fit, u32 back){
+    if(!src || !dst || !sw || !sh || !dw || !dh) return;
+    /* source pixels per destination pixel, 16.16 */
+    u64 rx = ((u64)sw << 16) / dw, ry = ((u64)sh << 16) / dh;
+    u64 r = fit ? (rx > ry ? rx : ry) : (rx < ry ? rx : ry);
+    if(!r) r = 1;
+    long long ox = ((long long)((u64)sw << 16) - (long long)(r * dw)) / 2;
+    long long oy = ((long long)((u64)sh << 16) - (long long)(r * dh)) / 2;
+    /* several samples a pixel when shrinking, so it does not sparkle */
+    int n = (int)((r + 0xFFFF) >> 16);
+    if(n < 1) n = 1;
+    if(n > 4) n = 4;
+    u32 br = (back >> 16) & 255, bg = (back >> 8) & 255, bb = back & 255;
+    for(u32 y = 0; y < dh; y++)
+        for(u32 x = 0; x < dw; x++){
+            u32 R = 0, G = 0, B = 0;
+            for(int j = 0; j < n; j++)
+                for(int i = 0; i < n; i++){
+                    long long fx = ox + (long long)(r * x) + (long long)(r * (u32)(2 * i + 1) / (u32)(2 * n));
+                    long long fy = oy + (long long)(r * y) + (long long)(r * (u32)(2 * j + 1) / (u32)(2 * n));
+                    if(fx < 0 || fy < 0 || (fx >> 16) >= (long long)sw || (fy >> 16) >= (long long)sh){ R += br; G += bg; B += bb; continue; }
+                    /* bilinear between the four pixels around the sample */
+                    long long cx = fx - 0x8000, cy = fy - 0x8000;
+                    if(cx < 0) cx = 0;
+                    if(cy < 0) cy = 0;
+                    u32 x0 = (u32)(cx >> 16), y0 = (u32)(cy >> 16);
+                    u32 x1 = x0 + 1 < sw ? x0 + 1 : x0, y1 = y0 + 1 < sh ? y0 + 1 : y0;
+                    u32 wx = (u32)(cx >> 8) & 255, wy = (u32)(cy >> 8) & 255;
+                    u32 p[4] = { src[(u64)y0 * sw + x0], src[(u64)y0 * sw + x1], src[(u64)y1 * sw + x0], src[(u64)y1 * sw + x1] };
+                    u32 wt[4] = { (256 - wx) * (256 - wy), wx * (256 - wy), (256 - wx) * wy, wx * wy };
+                    u32 sr = 0, sg = 0, sb = 0;
+                    for(int k = 0; k < 4; k++){
+                        u32 a = 255 - (p[k] >> 24);
+                        sr += ((((p[k] >> 16) & 255) * a + br * (255 - a)) / 255) * wt[k] >> 8;
+                        sg += ((((p[k] >> 8) & 255) * a + bg * (255 - a)) / 255) * wt[k] >> 8;
+                        sb += (((p[k] & 255) * a + bb * (255 - a)) / 255) * wt[k] >> 8;
+                    }
+                    R += sr >> 8; G += sg >> 8; B += sb >> 8;
+                }
+            u32 nn = (u32)(n * n);
+            dst[(u64)y * dw + x] = (R / nn) << 16 | (G / nn) << 8 | (B / nn);
+        }
 }
 
 /* ================= data: URLs ================= */

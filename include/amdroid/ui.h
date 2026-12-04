@@ -49,6 +49,14 @@ int         ui_wall_index(void);
 void        ui_wall_set(int i);
 const char *ui_wall_name(int i);
 u32         ui_wall_swatch(int i);          /* a colour to preview it with */
+/* The user's own picture ("My picture"). The two "use" calls make it the wallpaper and return
+ * NULL, or say why not. path (may be NULL) is where the file is, to load it again at boot. */
+const char *ui_wall_use(const u8 *data, u32 len, const char *path);
+const char *ui_wall_use_file(const char *path);
+int         ui_wall_custom(u32 *w, u32 *h);          /* 1 when there is one; its resolution */
+int         ui_wall_fit(void);                       /* 0 fill the screen, 1 whole picture */
+void        ui_wall_set_fit(int fit);
+u32         ui_wall_gen(void);                       /* goes up when the wallpaper changes */
 
 /* ---- desktop preferences (prefs.c): the Dynamic Island, the dock, widgets, sound, display ----
  * Settings and the Control Center change these, then call ui_prefs_changed(): the screen is
@@ -92,6 +100,9 @@ typedef struct {
     /* The phone's dock: which app sits in each slot (an index into ui_apps, -1 for empty).
      * The icon drawn and the app opened both come from here, so they cannot disagree. */
     int ph_dock[UI_PH_DOCK];
+    /* Wallpaper: which one, fill or fit, and the file of "My picture" ("" = none) */
+    int wall_id, wall_fit;
+    char wall_file[64];
 } ui_prefs_t;
 #define UI_KBD_THEMES 4          /* Night, Light, Ocean, Rose (see osk.c) */
 int  ui_pinned(int a);                       /* app a has a fixed place on the taskbar */

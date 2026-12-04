@@ -1,5 +1,5 @@
-/* Browser: a web browser. It loads pages over HTTP (and HTTPS through the host's proxy,
- * tools/https_proxy.py). The page itself — HTML, CSS, JavaScript, painting — is rendered by
+/* Browser: a web browser. It loads pages over HTTP and HTTPS (the kernel's own TLS,
+ * src/kernel/net/tls.c). The page itself — HTML, CSS, JavaScript, painting — is rendered by
  * Husser, a separate ring-3 process with its own address space; this app owns the network,
  * the window chrome, and what to do when Husser asks for something.
  *
@@ -8,6 +8,7 @@
  * says what is happening. A page that cannot be loaded gets an error page with Try again. */
 #include "amdroid/ui.h"
 #include "amdroid/net.h"
+#include "amdroid/tls.h"
 #include "amdroid/heap.h"
 #include "amdroid/keyboard.h"
 #include "amdroid/husser.h"
@@ -27,12 +28,10 @@
 #define LOAD_MAX    (ultra_mode() ? 96u * 1024 * 1024 : 32u * 1024 * 1024)   /* a download, at most */
 #define SCROLL_STEP 48
 #define MAX_REDIRECTS 5
-#define FIRST_BYTE_TICKS 3000     /* 30 s for the first byte (the proxy may be fetching) */
+#define FIRST_BYTE_TICKS 3000     /* 30 s for the first byte */
 #define IDLE_TICKS       1000     /* 10 s of silence after that ends the page */
 #define RES_FAIL_LEN     0xFFFFFFFFu
 
-#define PROXY_IP   0x0A000202u    /* 10.0.2.2: the host, as seen from the guest */
-#define PROXY_PORT 8888
 
 /* Browser settings (the Settings app switches them). */
 int browser_adblock = 1;            /* requests to ad and tracker servers are not made */
@@ -115,6 +114,17 @@ static int parse_url(const char *u, url_t *o){
     cat_n(o->path, u, PATH_MAX_B);
     for(char *q = o->path; *q; q++) if(*q == '#'){ *q = 0; break; }   /* the fragment is not sent */
     return 0;
+}
+
+/* the Host header's value: "host", or "host:port" when the port is not the usual one */
+static void host_header(const url_t *o, char *out, u32 max){
+    ui_copy(out, o->host, max);
+    if(o->port != (o->https ? 443 : 80)){
+        char n[8] = "";
+        ui_num(o->port, n);
+        cat_n(out, ":", max);
+        cat_n(out, n, max);
+    }
 }
 
 /* "https://host[:port]" */
@@ -252,7 +262,7 @@ static const char start_page[] =
     "<p class=\"sub\">Type an address (or words to search) in the bar above and press Enter, or open one of these:</p></div>"
     "<div class=\"wrap\"><ul>"
     "<li class=\"http\"><a href=\"http://example.com/\">example.com</a> <span class=\"tag\">- a small test page (HTTP)</span></li>"
-    "<li class=\"secure\"><a href=\"https://example.com/\">example.com over HTTPS</a> <span class=\"tag\">- through the host proxy</span></li>"
+    "<li class=\"secure\"><a href=\"https://example.com/\">example.com over HTTPS</a> <span class=\"tag\">- encrypted</span></li>"
     "<li class=\"ref\"><a href=\"https://www.youtube.com/\">YouTube</a> <span class=\"tag\">- search &amp; watch videos (QuickJS + MSE)</span></li>"
     "<li class=\"news\"><a href=\"https://lite.duckduckgo.com/lite/\">DuckDuckGo Lite</a> <span class=\"tag\">- fast web search</span></li>"
     "<li class=\"ref\"><a href=\"http://info.cern.ch/hypertext/WWW/TheProject.html\">The first website</a> <span class=\"tag\">- CERN, 1991</span></li>"
@@ -330,7 +340,7 @@ static void cache_put(const char *url, const void *data, u32 len){
 }
 
 static void ld_cleanup(void){
-    if(ld_sock >= 0) tcp_close(ld_sock);
+    if(ld_sock >= 0) stream_close(ld_sock);
     ld_sock = -1;
     if(ld_buf) kfree(ld_buf);
     ld_buf = NULL;
@@ -372,6 +382,7 @@ static int show(const char *url, const char *html, u32 len){
     return 0;
 }
 
+static int page_failed;      /* the page on screen is our error page: no padlock */
 static void fail(const char *why){
     static char page[2048];
     ld_cleanup();
@@ -392,6 +403,7 @@ static void fail(const char *why){
     esc_cat(page, ld_url, sizeof page);
     cat_n(page, "\">Try again</a></p></body></html>", sizeof page);
     show(ld_url, page, ui_len(page));
+    page_failed = 1;
     ui_copy(status, why, sizeof status);
     tell("Couldn't open the page", why);
 }
@@ -450,6 +462,7 @@ static void go(const char *url, int remember, int scroll_to){
     }
     ads_blocked = 0;
     ui_copy(ld_url, full, URL_MAX);
+    page_failed = 0;
     ld_remember = remember;
     ld_scroll = scroll_to;
     ld_redirects = 0;
@@ -493,20 +506,10 @@ static void ld_connect(void){
     if(!net_up()){ fail("There is no network. Check the Network app."); return; }
 
     u32 ip = 0;
-    u16 port = u.port;
-    char host[HOST_MAX], path[PATH_MAX_B + HOST_MAX + 16];
-    ui_copy(host, u.host, sizeof host);
+    char host[HOST_MAX + 8], path[PATH_MAX_B + HOST_MAX + 16];
+    host_header(&u, host, sizeof host);
     ui_copy(path, u.path, sizeof path);
-    if(u.https){
-        /* ask the host's proxy: GET /https/<host>[:port]/<path> */
-        ui_copy(path, "/https/", sizeof path);
-        cat_n(path, u.host, sizeof path);
-        if(u.port != 443){ char n[8] = ""; ui_num(u.port, n); cat_n(path, ":", sizeof path); cat_n(path, n, sizeof path); }
-        cat_n(path, u.path, sizeof path);
-        ui_copy(host, "10.0.2.2", sizeof host);
-        ip = PROXY_IP;
-        port = PROXY_PORT;
-    } else if(net_resolve(u.host, &ip, 0, 0) != 0){
+    if(net_resolve(u.host, &ip, 0, 0) != 0){
         char m[128] = "Could not find the server ";
         cat_n(m, u.host, sizeof m);
         cat_n(m, " (DNS lookup failed).", sizeof m);
@@ -514,10 +517,14 @@ static void ld_connect(void){
         return;
     }
 
-    ld_sock = tcp_connect(ip, port);
+    ld_sock = stream_connect(ip, u.port, u.host, u.https);
     if(ld_sock < 0){
-        fail(u.https ? "Could not reach the HTTPS proxy on the host. Start it with: python3 tools/https_proxy.py"
-                     : "The server did not accept the connection.");
+        if(u.https && tls_error()[0]){
+            char m[200] = "Not connected securely: ";
+            cat_n(m, tls_error(), sizeof m);
+            cat_n(m, ".", sizeof m);
+            fail(m);
+        } else fail("The server did not accept the connection.");
         return;
     }
     static char req[PATH_MAX_B + HOST_MAX + 4096 + 512];
@@ -526,11 +533,11 @@ static void ld_connect(void){
     cat_n(req, " HTTP/1.0\r\nHost: ", sizeof req);
     cat_n(req, host, sizeof req);
     { static char ck[4200]; ck_request_line(ld_url, ck, sizeof ck); if(ck[0]){ cat_n(req, "\r\n", sizeof req); cat_n(req, ck, sizeof req); req[ui_len(req) - 2] = 0; } }
-    cat_n(req, ld_kind == 1 ? "\r\nUser-Agent: BRO-weser\r\nAccept: text/css,*/*\r\nConnection: close\r\n\r\n"
-             : ld_kind == 2 ? "\r\nUser-Agent: BRO-weser\r\nAccept: image/*,*/*;q=0.8\r\nConnection: close\r\n\r\n"
-             : ld_kind == 3 ? "\r\nUser-Agent: BRO-weser\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-                            : "\r\nUser-Agent: BRO-weser\r\nAccept: text/html,text/plain\r\nConnection: close\r\n\r\n", sizeof req);
-    if(tcp_send(ld_sock, req, ui_len(req)) != 0){ fail("Sending the request failed."); return; }
+    cat_n(req, ld_kind == 1 ? "\r\nUser-Agent: BRO-weser\r\nAccept-Encoding: identity\r\nAccept: text/css,*/*\r\nConnection: close\r\n\r\n"
+             : ld_kind == 2 ? "\r\nUser-Agent: BRO-weser\r\nAccept-Encoding: identity\r\nAccept: image/*,*/*;q=0.8\r\nConnection: close\r\n\r\n"
+             : ld_kind == 3 ? "\r\nUser-Agent: BRO-weser\r\nAccept-Encoding: identity\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+                            : "\r\nUser-Agent: BRO-weser\r\nAccept-Encoding: identity\r\nAccept: text/html,text/plain\r\nConnection: close\r\n\r\n", sizeof req);
+    if(stream_send(ld_sock, req, ui_len(req)) != 0){ fail("Sending the request failed."); return; }
 
     ld_cap = 256 * 1024;                     /* grows as the answer comes (a download can be big) */
     ld_buf = kmalloc(ld_cap + 1);
@@ -563,7 +570,7 @@ static int header(const char *name, char *out, u32 max){
 }
 
 static void ld_finish(void){
-    tcp_close(ld_sock);
+    stream_close(ld_sock);
     ld_sock = -1;
     if(ld_hdr == 0 || ld_len < 12 || !starts((const char *)ld_buf, "HTTP/")){
         fail(ld_len ? "The server's answer was not HTTP." : "The server closed the connection without answering.");
@@ -571,18 +578,8 @@ static void ld_finish(void){
     }
     int code = (ld_buf[9] - '0') * 100 + (ld_buf[10] - '0') * 10 + (ld_buf[11] - '0');
     char val[URL_MAX];
-    {   /* cookies: for the page the proxy ended on, or this address */
-        char fin[URL_MAX];
-        if(header("x-final-url:", fin, sizeof fin) && starts(fin, "https://")) ck_from_answer(fin, ld_buf, ld_hdr);
-        else ck_from_answer(ld_url, ld_buf, ld_hdr);
-    }
+    ck_from_answer(ld_url, ld_buf, ld_hdr);
 
-    if(code == 502 && header("x-proxy-error:", val, sizeof val)){
-        char m[200] = "The HTTPS proxy could not fetch the page: ";
-        cat_n(m, val, sizeof m);
-        fail(m);
-        return;
-    }
     if(code >= 300 && code < 400 && header("location:", val, sizeof val)){
         if(++ld_redirects > MAX_REDIRECTS){ fail("The site redirected too many times."); return; }
         char next[URL_MAX];
@@ -597,19 +594,6 @@ static void ld_finish(void){
         cat_n(status, u.host, sizeof status);
         return;
     }
-    /* the page's real address after the proxy followed redirects; keep any #fragment the
-     * user asked for (the proxy drops it) so client-side hashes like #full survive */
-    if(header("x-final-url:", val, sizeof val) && starts(val, "https://")){
-        char frag[128] = "";
-        for(const char *q = ld_url; *q; q++) if(*q == '#'){ ui_copy(frag, q, sizeof frag); break; }
-        ui_copy(ld_url, val, URL_MAX);
-        if(frag[0]){
-            int has = 0;
-            for(const char *q = ld_url; *q; q++) if(*q == '#'){ has = 1; break; }
-            if(!has) cat_n(ld_url, frag, URL_MAX);
-        }
-    }
-
     u32 blen = ld_len - ld_hdr;
     const char *body = (const char *)ld_buf + ld_hdr;
     if(ld_kind == 2){
@@ -781,9 +765,9 @@ static void ld_recv(void){
             ld_buf = g; ld_cap = nc;
         }
         u32 room = ld_cap - ld_len;
-        int got = tcp_recv(ld_sock, ld_buf + ld_len, room < 65536 ? room : 65536, 0);
+        int got = stream_recv(ld_sock, ld_buf + ld_len, room < 65536 ? room : 65536, 0);
         if(got > 0){ ld_len += (u32)got; ld_tlast = timer_ticks(); continue; }
-        if(tcp_closed(ld_sock) || timer_ticks() >= until) break;
+        if(stream_closed(ld_sock) || timer_ticks() >= until) break;
     }
     now = timer_ticks();
     if(ld_hdr == 0){
@@ -808,7 +792,7 @@ static void ld_recv(void){
         cat_n(status, ld_host, sizeof status);
         cat_n(status, "...", sizeof status);
     }
-    int done = tcp_closed(ld_sock) || ld_len >= LOAD_MAX ||
+    int done = stream_closed(ld_sock) || ld_len >= LOAD_MAX ||
                (ld_have_clen && ld_hdr && ld_len >= ld_hdr + ld_clen);
     if(done){ ld_finish(); return; }
     if(ld_len == 0 && now - ld_tlast > FIRST_BYTE_TICKS){ fail("The server did not answer in time."); return; }
@@ -1037,7 +1021,7 @@ static int npend = 0;
 static int fetch_total = 0;       /* started for this page, for the status line */
 
 static void fetch_free(fetch_t *f){
-    if(f->sock >= 0) tcp_close(f->sock);
+    if(f->sock >= 0) stream_close(f->sock);
     f->sock = -1;
     if(f->buf) kfree(f->buf);
     f->buf = NULL;
@@ -1065,7 +1049,7 @@ static int page_fetches(void){
     return n;
 }
 static void fetch_done(fetch_t *f, int ok, const u8 *body, u32 blen){
-    if(f->sock >= 0) tcp_close(f->sock);
+    if(f->sock >= 0) stream_close(f->sock);
     f->sock = -1;
     f->state = F_DONE;
     f->ok = ok && body && blen;
@@ -1076,19 +1060,12 @@ static void fetch_done(fetch_t *f, int ok, const u8 *body, u32 blen){
 static void fetch_connect(fetch_t *f){
     url_t u;
     if(parse_url(f->url, &u) != 0 || !net_up()){ fetch_done(f, 0, NULL, 0); return; }
-    u32 ip = 0; u16 port = u.port;
-    char host[HOST_MAX], path[PATH_MAX_B + HOST_MAX + 16];
-    ui_copy(host, u.host, sizeof host);
+    u32 ip = 0;
+    char host[HOST_MAX + 8], path[PATH_MAX_B + HOST_MAX + 16];
+    host_header(&u, host, sizeof host);
     ui_copy(path, u.path, sizeof path);
-    if(u.https){
-        ui_copy(path, "/https/", sizeof path);
-        cat_n(path, u.host, sizeof path);
-        if(u.port != 443){ char n[8] = ""; ui_num(u.port, n); cat_n(path, ":", sizeof path); cat_n(path, n, sizeof path); }
-        cat_n(path, u.path, sizeof path);
-        ui_copy(host, "10.0.2.2", sizeof host);
-        ip = PROXY_IP; port = PROXY_PORT;
-    } else if(net_resolve(u.host, &ip, 0, 0) != 0){ fetch_done(f, 0, NULL, 0); return; }
-    f->sock = tcp_connect(ip, port);
+    if(net_resolve(u.host, &ip, 0, 0) != 0){ fetch_done(f, 0, NULL, 0); return; }
+    f->sock = stream_connect(ip, u.port, u.host, u.https);
     if(f->sock < 0){ fetch_done(f, 0, NULL, 0); return; }
     static char req[PATH_MAX_B + HOST_MAX + 4096 + 512];
     int post = f->kind == 4 && f->method[0] && strcmp(f->method, "GET") != 0 && strcmp(f->method, "HEAD") != 0;
@@ -1096,7 +1073,7 @@ static void fetch_connect(fetch_t *f){
     cat_n(req, " ", sizeof req);
     cat_n(req, path, sizeof req);
     cat_n(req, " HTTP/1.0\r\nHost: ", sizeof req);
-    cat_n(req, u.https ? host : u.host, sizeof req);
+    cat_n(req, host, sizeof req);
     { static char ck[4200]; ck_request_line(f->url, ck, sizeof ck); if(ck[0]){ cat_n(req, "\r\n", sizeof req); cat_n(req, ck, sizeof req); req[ui_len(req) - 2] = 0; } }
     if(post){
         char n[12] = ""; ui_num(f->rblen, n);
@@ -1106,11 +1083,11 @@ static void fetch_connect(fetch_t *f){
         cat_n(req, n, sizeof req);
     }
     /* images: only formats the engine decodes (no WebP/AVIF), so servers pick one of those */
-    cat_n(req, f->kind == 1 ? "\r\nUser-Agent: BRO-weser\r\nAccept: text/css,*/*;q=0.1\r\nConnection: close\r\n\r\n"
-             : f->kind == 2 ? "\r\nUser-Agent: BRO-weser\r\nAccept: image/svg+xml,image/png,image/jpeg,image/gif,image/bmp;q=0.9,*/*;q=0.1\r\nConnection: close\r\n\r\n"
-                            : "\r\nUser-Agent: BRO-weser\r\nAccept: */*\r\nConnection: close\r\n\r\n", sizeof req);
-    if(tcp_send(f->sock, req, ui_len(req)) != 0){ fetch_done(f, 0, NULL, 0); return; }
-    if(post && f->rblen && tcp_send(f->sock, f->rbody, f->rblen) != 0){ fetch_done(f, 0, NULL, 0); return; }
+    cat_n(req, f->kind == 1 ? "\r\nUser-Agent: BRO-weser\r\nAccept-Encoding: identity\r\nAccept: text/css,*/*;q=0.1\r\nConnection: close\r\n\r\n"
+             : f->kind == 2 ? "\r\nUser-Agent: BRO-weser\r\nAccept-Encoding: identity\r\nAccept: image/svg+xml,image/png,image/jpeg,image/gif,image/bmp;q=0.9,*/*;q=0.1\r\nConnection: close\r\n\r\n"
+                            : "\r\nUser-Agent: BRO-weser\r\nAccept-Encoding: identity\r\nAccept: */*\r\nConnection: close\r\n\r\n", sizeof req);
+    if(stream_send(f->sock, req, ui_len(req)) != 0){ fetch_done(f, 0, NULL, 0); return; }
+    if(post && f->rblen && stream_send(f->sock, f->rbody, f->rblen) != 0){ fetch_done(f, 0, NULL, 0); return; }
     f->cap = 64 * 1024;
     f->buf = kmalloc(f->cap + 1);
     if(!f->buf){ fetch_done(f, 0, NULL, 0); return; }
@@ -1141,11 +1118,7 @@ static void fetch_finish(fetch_t *f){
     int code = (f->buf[9] - '0') * 100 + (f->buf[10] - '0') * 10 + (f->buf[11] - '0');
     f->status = (u32)code;
     char val[URL_MAX];
-    {
-        char fin[URL_MAX];
-        if(fetch_header(f, "x-final-url:", fin, sizeof fin) && starts(fin, "https://")) ck_from_answer(fin, f->buf, f->hdr);
-        else ck_from_answer(f->url, f->buf, f->hdr);
-    }
+    ck_from_answer(f->url, f->buf, f->hdr);
     if(code >= 300 && code < 400 && fetch_header(f, "location:", val, sizeof val) && ++f->redirects <= MAX_REDIRECTS){
         char next[URL_MAX];
         resolve(f->url, val, next, sizeof next);
@@ -1155,13 +1128,13 @@ static void fetch_finish(fetch_t *f){
             if(f->rbody) kfree(f->rbody);
             f->rbody = NULL; f->rblen = 0;
         }
-        tcp_close(f->sock); f->sock = -1;
+        stream_close(f->sock); f->sock = -1;
         kfree(f->buf); f->buf = NULL;
         f->state = F_START;
         return;
     }
     u32 blen = f->len - f->hdr;
-    if(f->kind == 4 && code != 502){
+    if(f->kind == 4){
         /* a script sees every answer the site gave (404s, empty 204s...) with its status */
         fetch_done(f, 1, f->buf + f->hdr, blen);
         f->ok = 1;
@@ -1189,7 +1162,7 @@ static void fetch_recv(fetch_t *f){
             kfree(f->buf);
             f->buf = g; f->cap = nc;
         }
-        int got = tcp_recv(f->sock, f->buf + f->len, f->cap - f->len < 65536 ? f->cap - f->len : 65536, 0);
+        int got = stream_recv(f->sock, f->buf + f->len, f->cap - f->len < 65536 ? f->cap - f->len : 65536, 0);
         if(got <= 0) break;
         f->len += (u32)got;
         f->tlast = timer_ticks();
@@ -1214,9 +1187,9 @@ static void fetch_recv(fetch_t *f){
             }
     }
     u64 now = timer_ticks();
-    int done = tcp_closed(f->sock) || f->len >= BODY_MAX || (f->have_clen && f->hdr && f->len >= f->hdr + f->clen);
+    int done = stream_closed(f->sock) || f->len >= BODY_MAX || (f->have_clen && f->hdr && f->len >= f->hdr + f->clen);
     if(done){ fetch_finish(f); return; }
-    /* a script's fetch() may wait on a slow server (the proxy resolving a video): longer */
+    /* a script's fetch() may wait on a slow server (the YouTube helper resolving a video): longer */
     if(f->len == 0 && now - f->tlast > (f->kind == 4 ? 3000u : (u64)FIRST_BYTE_TICKS)){ fetch_done(f, 0, NULL, 0); return; }
     if(f->len > 0 && now - f->tlast > IDLE_TICKS){ if(f->hdr) fetch_finish(f); else fetch_done(f, 0, NULL, 0); }
 }
@@ -1641,7 +1614,7 @@ static void b_draw(rect_t b, int focused){
     ui_rrect(ab.x, ab.y, ab.w, ab.h, 10, editing ? ui_accent() : C_CARD);
     ui_rrect(ab.x + 2, ab.y + 2, ab.w - 4, ab.h - 4, 9, editing ? C_CARD_HI : C_CARD);
     u32 tx = ab.x + 14, ty = ab.y + (ab.h - UI_CH) / 2;
-    if(!editing && starts(addr, "https://")){
+    if(!editing && !page_failed && starts(addr, "https://")){
         /* a small padlock: the page came over a checked TLS connection */
         u32 lx = tx, ly = ty + 4;
         ui_fill((rect_t){ lx + 2, ly, 10, 3 }, C_GOOD);

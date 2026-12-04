@@ -1,4 +1,6 @@
 /* About: what this system is and how long it has been running. */
+#include "amdroid/logo.h"
+#include "amdroid/version.h"
 #include "amdroid/ui.h"
 #include "amdroid/font.h"
 #include "amdroid/timer.h"
@@ -48,12 +50,16 @@ static u32 wrap_draw(rect_t b, u32 y, const char *s, u32 fg, u32 scale){
 
 static void a_draw(rect_t b, int focused){
     (void)focused;
-    u32 y = wrap_draw(b, b.y, "am-droid", ui_accent(), 4) + 8;
-    y = wrap_draw(b, y, "A small 64-bit kernel with its own GUI", C_TEXT, UI_SCALE) + 24;
+    /* the logo, with the name and version beside it */
+    ui_logo((int)b.x, (int)b.y, 72);
+    ui_text(b.x + 88, b.y + 6, "Am-Droid", C_TEXT, 3);
+    ui_text(b.x + 90, b.y + 56, "version " AMDROID_VERSION, C_MUTED, 1);
+    u32 y = b.y + 88;
+    y = wrap_draw(b, y, "A small 64-bit kernel with its own GUI", C_TEXT, b.h < 460 ? 1 : UI_SCALE) + 16;
     const char *feats[] = {
         "Fuss interpreter built in",
         "FAT32 read and write, ext2 read-only",
-        "TCP/IP over e1000 and virtio-net",
+        "TCP/IP and HTTPS built in",
         "Intel HDA audio, PS/2 and USB keyboards and mice",
         "Processes, signals, per-user permissions",
     };

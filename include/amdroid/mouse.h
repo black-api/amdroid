@@ -10,6 +10,7 @@ typedef struct {
     int pressed;         /* buttons that went down, even if already let go */
     int abs;             /* 1: ax/ay are an absolute position, not a movement */
     int ax, ay;          /* absolute position, 0..32767 (USB tablet) */
+    int drag;            /* about how many pixels it moved with a button held */
 } mouse_event_t;
 
 void mouse_init(void);

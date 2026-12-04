@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""HTTPS for am-droid's browser.
+"""The YouTube helper for am-droid's browser.
 
-The kernel speaks plain HTTP only (no TLS). This proxy runs on the host, fetches HTTPS
-pages with full certificate checks, and hands them to the guest over plain HTTP on the
-virtual network (QEMU's user networking reaches the host at 10.0.2.2).
+The OS does HTTPS itself (src/kernel/net/tls.c), so ordinary sites need nothing from this.
+Playing a YouTube video still does: finding the video streams takes yt-dlp, which runs here
+on the host (/ytinfo and /ytm below). The guest reaches the host at 10.0.2.2 in QEMU. The
+older /https/ forwarding is still served but the browser no longer uses it.
 
 Guest request:  GET /https/<host>[:port]/<path> HTTP/1.0   (or POST, with Content-Type and a body)
 The proxy answers with the site's status and body. Cookies are the guest's: its Cookie header

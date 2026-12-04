@@ -79,7 +79,7 @@ cleanup() {
 }
 trap cleanup INT TERM EXIT
 
-# The guest has no TLS stack, so tools/https_proxy.py fetches HTTPS for it.
+# The guest does HTTPS itself; tools/https_proxy.py is still needed to play YouTube (yt-dlp).
 # QEMU user networking presents the host to the guest as 10.0.2.2.
 port_in_use() {
   python3 - "$1" <<'PY'

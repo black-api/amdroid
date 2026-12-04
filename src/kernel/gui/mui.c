@@ -378,7 +378,7 @@ void mui_scroll_set_max(mui_scroll_t *s, int content_h, int view_h){
 }
 void mui_scroll_drag(mui_scroll_t *s, int dy){
     s->y += dy;
-    s->vy = dy;
+    s->vy = 0;                     /* the shell glides it after a flick */
     s->dragging = 1;
     if(s->y < 0) s->y = 0;
     if(s->y > s->max) s->y = s->max;

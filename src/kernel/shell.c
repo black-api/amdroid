@@ -1,3 +1,4 @@
+#include "amdroid/version.h"
 #include "amdroid/console.h"
 #include "amdroid/scribe.h"
 #include "amdroid/heap.h"
@@ -616,7 +617,7 @@ int shell_run(void){
             (unsigned long long)pmm_total_pages(), (unsigned long long)pmm_free_pages());
         else if(strcmp(cmd,"uptime")==0) console_printf("ticks: %llu\n", (unsigned long long)timer_ticks());
         else if(strcmp(cmd,"clear")==0) vga_clear();
-        else if(strcmp(cmd,"uname")==0) console_puts("am-droid 1.0 x86_64\n");
+        else if(strcmp(cmd,"uname")==0) console_puts("am-droid " AMDROID_VERSION " x86_64\n");
         else if(strcmp(cmd,"diskls")==0) cmd_diskls(arg);
         else if(strcmp(cmd,"diskcat")==0) cmd_diskcat(arg);
         else if(strcmp(cmd,"ext2ls")==0){

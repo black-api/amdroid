@@ -1438,7 +1438,14 @@ static void capture_error(const char *prefix){
     JS_FreeValue(ctx, e);
 }
 static int run_js(const char *src, u32 len, const char *name){
-    JSValue r = JS_Eval(ctx, src, len, name, JS_EVAL_TYPE_GLOBAL);
+    /* JS_Eval needs a zero after the last byte. The page's scripts lie one after another in
+     * one buffer, so without a copy the engine reads on into the next one. */
+    char *own = js_malloc(ctx, (size_t)len + 1);
+    if(!own) return -1;
+    memcpy(own, src, len);
+    own[len] = 0;
+    JSValue r = JS_Eval(ctx, own, len, name, JS_EVAL_TYPE_GLOBAL);
+    js_free(ctx, own);
     int err = JS_IsException(r);
     JS_FreeValue(ctx, r);
     JSContext *cc; while(JS_ExecutePendingJob(rt, &cc) > 0){}
@@ -1510,7 +1517,26 @@ void dom_run_scripts(void){
     g_elem_proto_video = JS_NewObject(ctx);
     install_elem_proto(g_elem_proto_video);
     JSValue hv = JS_GetPropertyStr(ctx, g_global, "HTMLVideoElement");
-    if(JS_IsObject(hv)){ JSValue pr = JS_GetPropertyStr(ctx, hv, "prototype"); if(JS_IsObject(pr)) JS_SetPrototype(ctx, g_elem_proto_video, pr); JS_FreeValue(ctx, pr); }
+    if(JS_IsObject(hv)){
+        JSValue pr = JS_GetPropertyStr(ctx, hv, "prototype");
+        if(JS_IsObject(pr)){
+            /* What <video> has of its own (src, most importantly: it connects a MediaSource)
+             * must not be hidden by the plain element's property of the same name. */
+            JSPropertyEnum *tab = NULL;
+            uint32_t n = 0;
+            if(JS_GetOwnPropertyNames(ctx, &tab, &n, pr, JS_GPN_STRING_MASK) == 0){
+                for(uint32_t i = 0; i < n; i++){
+                    JSPropertyDescriptor desc;
+                    if(JS_GetOwnProperty(ctx, &desc, pr, tab[i].atom) != 1) continue;
+                    if(desc.flags & JS_PROP_GETSET) JS_DeleteProperty(ctx, g_elem_proto_video, tab[i].atom, 0);
+                    JS_FreeValue(ctx, desc.value); JS_FreeValue(ctx, desc.getter); JS_FreeValue(ctx, desc.setter);
+                }
+                JS_FreePropertyEnum(ctx, tab, n);
+            }
+            JS_SetPrototype(ctx, g_elem_proto_video, pr);
+        }
+        JS_FreeValue(ctx, pr);
+    }
     JS_FreeValue(ctx, hv);
 
     int yt_reader = web_youtube_reader();
