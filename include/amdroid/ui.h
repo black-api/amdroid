@@ -74,8 +74,9 @@ typedef struct {
     int isl_size;            /* 0 small, 1 medium, 2 large */
     int isl_style;           /* ISL_STYLE_* */
     int isl_secs;            /* how long a notification stays: 2, 4, 8 or 12 */
-    int isl_snap;            /* dragging snaps to the screen edges and the centre */
-    int isl_x, isl_y;        /* centre x and top y of the pill; -1 = the default place */
+    int isl_snap;            /* not used any more */
+    int isl_dock;            /* the edge the island and taskbar are on (gui/layout.c); 0 = default */
+    int isl_along;           /* on a side: how far down it sits, in thousandths of the screen; 0 = middle */
     int dnd;                 /* do not disturb: notifications go to the list, not the island */
     /* Dock */
     int dock_on, dock_edge, dock_size /* 0..2 */, dock_zoom /* 0 off, 1 low, 2 high */;

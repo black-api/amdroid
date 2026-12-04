@@ -229,7 +229,7 @@ static void on_right_press(rect_t bar, int n, int sw, int sh, int x, int y, u64 
         return;
     }
     if(pn_hit(bar, (u32)sw, x, y)) return;
-    if(isl_hit(x, y)){
+    if(isl_hit(x, y) || tb_notch_hit(x, y)){
         add(m, &k, ui_prefs.dnd ? "Turn off Do Not Disturb" : "Do Not Disturb", A_DND, 0);
         add(m, &k, "Reset island position", A_ISL_RESET, 0);
         add(m, &k, "Island settings", A_ISL_SET, 1);
@@ -504,6 +504,29 @@ static void touch_frame(int mx, int my, int held, rect_t bar, int n, int sw, int
 static int overlay_grab = 0;
 #endif
 
+#ifndef PHONE
+/* A click (not a drag) on the one-piece bar: an icon, the clock, or the island itself. */
+static void notch_click(rect_t bar, int n, int x, int y, u64 now, int *next_vt){
+    item_t it[TB_MAX_ITEMS];
+    tb_items(it);
+    int hi = tb_hit(bar, n, x, y);
+    if(hi >= 0){
+        if(it[hi].kind != IT_START && it[hi].kind != IT_SEARCH) start_open = 0;
+        run_item(it[hi], now, next_vt);
+        return;
+    }
+    start_open = 0;
+    if(tb_face_hit(x, y)){                           /* the live ball acts on what it shows */
+        int a = face_click();
+        if(a >= 0) launch(a, now, next_vt);
+        else if(a == FACE_CARD) isl_toggle_open();
+        return;
+    }
+    if(tb_clock_hit(bar, x, y)) pn_toggle(PN_NC, now);
+    else isl_toggle_open();
+}
+#endif
+
 /* A mouse press at (x, y). */
 static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next_vt){
     if(osk_press(x, y)) return;                       /* the keyboard covers everything else */
@@ -525,7 +548,10 @@ static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next
             if(a >= 0) launch(a, now, next_vt);
             return;
         }
-        pn_close_outside(now);                       /* a click elsewhere closes it, and still does its job */
+        pn_close_outside(now);                       /* a click elsewhere closes it */
+#ifndef PHONE
+        if(tb_hit(bar, n, x, y) < 0 && !tb_clock_hit(bar, x, y) && !isl_hit(x, y) && !tb_notch_hit(x, y)) return;
+#endif
     }
 #ifdef PHONE
     if(phone_call_wants_screen()){                  /* the call screen owns every press */
@@ -548,6 +574,7 @@ static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next
         isl_press(x, y);                             /* a click or a drag: decided when the button comes up */
         return;
     }
+    if(tb_notch_hit(x, y)){ isl_press_bar(x, y); return; }   /* the same for the one-piece bar */
 
     if(start_open){
         rect_t m = tb_menu(bar, (u32)sw);
@@ -557,6 +584,7 @@ static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next
             return;
         }
         start_open = 0;
+        if(tb_hit(bar, n, x, y) < 0 && !tb_clock_hit(bar, x, y)) return;
     }
 
     int hi = tb_hit(bar, n, x, y);
@@ -709,15 +737,23 @@ static void compose(box_t box, u64 now, const item_t *it, int n, rect_t bar, int
     if(!shot_taking) ui_cursor(mx, my);
     (void)it; (void)n; (void)hover; (void)hov_amt; (void)mx; (void)my;
 #else
-    if(from < 0){
-        wall_draw();
-        desk_draw();
-        wid_draw();
+    if(bd_desk_ready()){
+        bd_desk_draw(now);                           /* behind a menu: blurred and still */
+    } else {
+        if(from < 0){
+            wall_draw();
+            desk_draw();
+            wid_draw();
+        }
+        win_draw_all(now, from < 0 ? 0 : from);
+        dk_draw();
     }
-    win_draw_all(now, from < 0 ? 0 : from);
-    dk_draw();
-    isl_draw(now);
-    tb_draw(it, n, bar, hover, hov_amt, win_top_app(), start_open);
+    isl_draw_hint();
+    if(lay_edge() != EDGE_NONE){                     /* the island is the bar; its cards go over it */
+        tb_draw(it, n, bar, hover, hov_amt, win_top_app(), start_open);
+        isl_draw(now);
+    } else isl_draw(now);
+    if(lay_edge() == EDGE_NONE) tb_draw(it, n, bar, hover, hov_amt, win_top_app(), start_open);
     if(start_open) tb_menu_draw(bar, sw, tb_menu_slide(now, start_opened_at), mx, my);
     pn_draw(bar, sw, now);
     cm_draw(mx, my, now);
@@ -791,6 +827,9 @@ int gui_run(void){
 #ifdef PHONE
     ph_init(sw, sh);
 #endif
+#ifndef PHONE
+    lay_init(sw, sh);
+#endif
     win_init(sw, sh);
     desk_init(sw, sh);
     wid_init(sw, sh);
@@ -825,6 +864,12 @@ int gui_run(void){
         if(acpi_power_button()) gui_power(0);     /* the power button: a clean shutdown */
         item_t it[TB_MAX_ITEMS];
         int n = tb_items(it);
+#ifndef PHONE
+        lay_tick(now);
+        tb_hold(start_open || pn_which() || cm_is_open());
+        face_tick(now);
+        tb_update(n, sw, sh);
+#endif
         rect_t bar = tb_bar(n, sw, sh);
 
 #ifdef PHONE
@@ -915,6 +960,9 @@ int gui_run(void){
         {
             int a = isl_drag(mx, my, held & 1);          /* a click on the island ends here */
             if(a >= 0) launch(a, now, &next_vt);
+#ifndef PHONE
+            if(a == ISL_BAR_CLICK) notch_click(bar, n, mx, my, now, &next_vt);
+#endif
         }
         wid_update(mx, my, held);
         {
@@ -944,7 +992,7 @@ int gui_run(void){
                 if(nx < 0) nx = 0;
                 if(nx > (int)sw - (int)r.w) nx = (int)sw - (int)r.w;
                 if(ny < 0) ny = 0;            /* windows may go up to the top edge (under the island) */
-                if(ny > (int)(sh - 48 - 12) - 40) ny = (int)(sh - 48 - 12) - 40;
+                if(ny > (int)sh - 100) ny = (int)sh - 100;
                 if(!win_is_max(win_drag_app)) win_move(win_drag_app, nx, ny);
             } else {
                 if(win_snap_zone) win_snap(win_drag_app, win_snap_zone);
@@ -956,11 +1004,11 @@ int gui_run(void){
         /* what the pointer is over, topmost first: a menu, the island, the taskbar, a window, the desktop */
         int over_menu = cm_inside(mx, my) || (start_open && ui_contains(tb_menu(bar, sw), mx, my)) || pn_hit(bar, sw, mx, my);
         int hover = over_menu ? -1 : tb_hit(bar, n, mx, my);
-        int over_top = over_menu || hover >= 0 || isl_hit(mx, my) || dk_over(mx, my);
+        int over_top = over_menu || hover >= 0 || isl_hit(mx, my) || tb_notch_hit(mx, my) || dk_over(mx, my);
         int over_win = over_top ? -1 : win_at(mx, my);
         win_set_pointer(over_top ? -1 : mx, over_top ? -1 : my);
-        desk_set_hover(over_top || over_win >= 0 || wid_at(mx, my) >= 0 || wid_dragging() ? -1 : desk_hit(mx, my));
-        dk_update(mx, my, over_menu || isl_hit(mx, my), now);
+        desk_set_hover(over_top || start_open || pn_which() || over_win >= 0 || wid_at(mx, my) >= 0 || wid_dragging() ? -1 : desk_hit(mx, my));
+        dk_update(mx, my, over_menu || start_open || pn_which() || isl_hit(mx, my) || tb_notch_hit(mx, my), now);
         {
             /* the focused app follows the pointer while it is over its window */
             int tp = win_top_app();
@@ -994,6 +1042,9 @@ int gui_run(void){
 #endif
         prefs_tick(now);
         isl_update(sw, now, ui_anim_on);
+#ifndef PHONE
+        isl_damage_hint();
+#endif
         glass_tick();
         desk_damage(mx, my);
         wid_damage(now);
@@ -1012,6 +1063,8 @@ int gui_run(void){
 
 #ifdef PHONE
         bd_tick(now);
+#else
+        bd_desk_tick((start_open || pn_which()) && !lay_moving(), now);
 #endif
         if(shot_due(now)){ shot_taking = 1; gui_damage_all(); }
 
@@ -1037,6 +1090,9 @@ int gui_run(void){
         if(shot_taking){                              /* the frame just drawn is the picture */
             char msg[48];
             int ok = shot_save(msg, sizeof msg) == 0;
+#ifndef PHONE
+            if(ok) face_shot();
+#endif
             shot_taking = 0;
             gui_damage_all();
             ui_notify(find_app(UI_ICO_FILES), ok ? "Screenshot saved" : "Screenshot not saved", msg);

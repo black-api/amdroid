@@ -423,9 +423,8 @@ static void page_island(ctx_t *c){
     }
 #ifndef PHONE
     heading(c, "POSITION");
-    note(c, "Drag the island anywhere on the desktop.");
-    if(toggle(c, ui_prefs.isl_snap ? "Snap to edges: on" : "Snap to edges: off", ui_prefs.isl_snap)){ ui_prefs.isl_snap = !ui_prefs.isl_snap; changed(); }
-    if(button(c, "Back to the top centre", 240)){ ui_prefs.isl_x = ui_prefs.isl_y = -1; changed(); }
+    note(c, "Drag the island to an edge: it is the taskbar.");
+    if(button(c, "Put them back", 240)){ ui_prefs.isl_dock = 0; changed(); }
 #else
     (void)size; (void)style; (void)idle;
 #endif

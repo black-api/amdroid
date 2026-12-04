@@ -180,6 +180,13 @@ void ui_rrect(u32 x, u32 y, u32 w, u32 h, u32 r, u32 c){
 /* ---- glass ---- */
 /* A rounded glass panel: the blurred desktop under it, tinted, with a faint light edge.
  * Corners go through the same mask as ui_rrect. Returns 0 (drew nothing) when Glass is off. */
+static int glass_lit = 1;                 /* draw the light along the edges */
+int ui_glass_panel_flat(u32 x, u32 y, u32 w, u32 h, u32 r){
+    glass_lit = 0;
+    int on = ui_glass_panel(x, y, w, h, r);
+    glass_lit = 1;
+    return on;
+}
 int ui_glass_panel(u32 x, u32 y, u32 w, u32 h, u32 r){
     const u32 *bd = glass_backdrop();
     if(!bd) return 0;
@@ -207,6 +214,7 @@ int ui_glass_panel(u32 x, u32 y, u32 w, u32 h, u32 r){
         }
     }
     /* the light catching the edge: brighter on top, fainter on the sides and bottom */
+    if(!glass_lit) return 1;
     fb_blend_rect(x + r, y, w - 2 * r, 1, 0xFFFFFF, 64);
     fb_blend_rect(x, y + r, 1, h - 2 * r, 0xFFFFFF, 30);
     fb_blend_rect(x + w - 1, y + r, 1, h - 2 * r, 0xFFFFFF, 22);

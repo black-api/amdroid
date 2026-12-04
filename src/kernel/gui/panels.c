@@ -58,9 +58,16 @@ void pn_close_outside(u64 now){
 }
 
 static rect_t pn_rect(rect_t bar, u32 sw){
-    int y = (int)bar.y - 14 - PN_H;
+    (void)bar; (void)sw;
+    rect_t wa = lay_work();
+    int x = (int)(wa.x + wa.w) - PN_W - 14;
+    int y = (int)(wa.y + wa.h) - 8 - PN_H;                    /* above a bar at the bottom */
+    if(lay_edge() == EDGE_TOP) y = (int)wa.y + 8;
+    if(lay_edge() == EDGE_LEFT) x = (int)wa.x + 8;
+    if(lay_edge() == EDGE_RIGHT) x = (int)(wa.x + wa.w) - PN_W - 8;
+    if(y + PN_H > (int)fb_height() - 8) y = (int)fb_height() - 8 - PN_H;   /* too tall: over the bar */
     if(y < 8) y = 8;
-    return (rect_t){ sw - PN_W - 14, (u32)y, PN_W, PN_H };
+    return (rect_t){ (u32)x, (u32)y, PN_W, PN_H };
 }
 
 int pn_hit(rect_t bar, u32 sw, int x, int y){
@@ -287,8 +294,8 @@ void pn_damage(rect_t bar, u32 sw, u64 now){
         R.y += (u32)dy;
     }
     if(which != sh_which || sig != sh_sig){
-        gui_damage((int)sh_rect.x - 6, (int)sh_rect.y - 4, (int)sh_rect.w + 16, (int)sh_rect.h + 20);
-        if(which) gui_damage((int)R.x - 6, (int)R.y - 4, (int)R.w + 16, (int)R.h + 20);
+        gui_damage((int)sh_rect.x - 44, (int)sh_rect.y - 44, (int)sh_rect.w + 92, (int)sh_rect.h + 96);
+        if(which) gui_damage((int)R.x - 44, (int)R.y - 44, (int)R.w + 92, (int)R.h + 96);
         sh_which = which; sh_sig = sig; sh_rect = R;
     }
 }
@@ -471,7 +478,11 @@ static void draw_nc(rect_t R, u64 now){
 void pn_draw(rect_t bar, u32 sw, u64 now){
     if(!which) return;
     rect_t R = pn_rect(bar, sw);
-    R.y += (u32)slide_dy(now);
+    /* it slides out from the bar's edge */
+    if(lay_edge() == EDGE_TOP) R.y -= (u32)slide_dy(now);
+    else if(lay_edge() == EDGE_LEFT) R.x -= (u32)slide_dy(now);
+    else if(lay_edge() == EDGE_RIGHT) R.x += (u32)slide_dy(now);
+    else R.y += (u32)slide_dy(now);
     if(!fb_clip_hits((i32)R.x - 6, (i32)R.y - 4, (i32)R.w + 16, (i32)R.h + 20)) return;
     ui_rrect(R.x + 3, R.y + 8, R.w, R.h, 26, C_SHADOW);
     ui_panel(R.x, R.y, R.w, R.h, 26, C_BAR_EDGE, C_MENU);

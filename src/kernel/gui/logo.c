@@ -23,6 +23,8 @@ static const u8 wing[3][14] = {
 static const u32 wing_col[3] = { 0xEEF2F5, 0x4CC2FF, 0x4CC2FF };
 static const int wing_op[3]  = { 256, 256, 141 };      /* the third is 55% */
 
+static int lift[3];                          /* logo_wings moves the sweeps */
+
 /* the outline of sweep k in 1/256 pixels */
 static void outline(int k, int size, int *px, int *py){
     const u8 *p = wing[k];
@@ -35,7 +37,7 @@ static void outline(int k, int size, int *px, int *py){
             long long x = a*sx + b*q[0] + e*q[2] + f*q[4];
             long long y = a*sy + b*q[1] + e*q[3] + f*q[5];
             px[n] = (int)((x - 17 * d) * 256 * size / (64 * d));
-            py[n] = (int)((y - 17 * d) * 256 * size / (64 * d));
+            py[n] = (int)((y - 17 * d) * 256 * size / (64 * d)) + lift[k];
             n++;
         }
         sx = q[4]; sy = q[5];
@@ -130,6 +132,14 @@ static void draw(int x, int y, int size, long mono){
 }
 
 void ui_logo(int x, int y, int size){ draw(x, y, size, -1); }
+void logo_wings(int x, int y, int size, const int dy[3]){
+    static u32 pic[48 * 48];
+    if(size < 4 || size > 48) return;
+    for(int k = 0; k < 3; k++) lift[k] = dy[k];
+    render(size, -1, to_pic, pic);               /* not kept: it differs from frame to frame */
+    for(int k = 0; k < 3; k++) lift[k] = 0;
+    fb_blit_over(x, y, (u32)size, (u32)size, pic);
+}
 void logo_mono(int x, int y, int size, u32 color){ draw(x, y, size, (long)(color & 0xFFFFFF)); }
 
 typedef struct { u32 *dst; int dw, dh, x, y, strength; } paint_t;
