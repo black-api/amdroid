@@ -5,10 +5,20 @@
  * ways: to draw, to handle a click and to follow a slider that is being dragged - so what
  * you see is always what you hit. */
 #include "amdroid/ui.h"
+#include "amdroid/logo.h"
+#include "amdroid/devinfo.h"
+#include "amdroid/version.h"
+#include "amdroid/fetch.h"
+#include "amdroid/img.h"
+#include "amdroid/fat32.h"
+#include "amdroid/heap.h"
+#include "amdroid/timer.h"
+#include "string.h"
 #include "amdroid/net.h"
 #include "amdroid/hda.h"
 #include "amdroid/fb.h"
 #include "amdroid/keyboard.h"
+#include "amdroid/phwidgets.h"
 
 extern int browser_adblock, browser_sort_downloads;     /* apps/browser.c */
 
@@ -27,16 +37,33 @@ static int next_id = 0;
 static int in_list = 1;                      /* the list of pages, or one page */
 static const struct { int page; const char *name, *sub; } PH_ROW[] = {
     { P_APPEARANCE, "Appearance",     "Colour, wallpaper, glass, motion" },
+    { P_WIDGETS,    "Widgets",        "Weather, clock and more" },
     { P_SOUND,      "Sound & screen", "Volume and brightness" },
     { P_LOCK,       "Lock screen",    "PIN, pattern or password" },
-    { P_NETWORK,    "Network",        "Connection and address" },
+    { P_NETWORK,    "Network",        "Connection, address and DNS" },
     { P_BROWSER,    "Browser",        "Ad blocking and downloads" },
-    { P_ABOUT,      "About phone",    "Device and build number" },
+    { P_ABOUT,      "About phone",    "Version, device and ID" },
     { P_DEVELOPER,  "Developer",      "Root and OEM unlock" },      /* last: only in Developer Mode */
 };
 #define PH_NROW ((int)(sizeof PH_ROW / sizeof PH_ROW[0]))
 static int ph_rows(void){ return ui_prefs.dev_mode ? PH_NROW : PH_NROW - 1; }
-static rect_t ph_row(rect_t b, int i){ return (rect_t){ b.x + 8, b.y + 8 + (u32)i * 88, b.w - 16, 80 }; }
+/* The rows share the height, but never get too short for their two lines: then the list scrolls. */
+#define PH_STEP_MIN 64
+static int list_scroll = 0;
+static int ph_step(rect_t b){
+    int step = ((int)b.h - 8) / ph_rows();
+    return step > 88 ? 88 : step < PH_STEP_MIN ? PH_STEP_MIN : step;
+}
+static void ph_list_scroll(rect_t b, int by){
+    int max = ph_rows() * ph_step(b) + 8 - (int)b.h;
+    list_scroll += by;
+    if(list_scroll > max) list_scroll = max;
+    if(list_scroll < 0) list_scroll = 0;
+}
+static rect_t ph_row(rect_t b, int i){
+    int step = ph_step(b);
+    return (rect_t){ b.x + 8, b.y + (u32)(8 + i * step - list_scroll), b.w - 16, (u32)step - 8 };
+}
 #define PH_TITLE_H 68
 #endif
 
@@ -169,6 +196,179 @@ static int button(ctx_t *c, const char *label, u32 w){
 
 static void changed(void){ ui_prefs_changed(); }
 
+/* ---- the wallpaper: the built-in ones, and the user's own picture ---- */
+#define WP_FILES 24
+#define WP_PIC_MAX (8u * 1024 * 1024)
+static struct { char path[64]; u32 w, h; } wp_file[WP_FILES];
+static int wp_nfiles = 0, wp_list = 0;       /* the list of pictures on the disk is open */
+static int wp_typing = 0;                    /* the link field has the keyboard */
+static int wp_pending = 0;                   /* ticks until the download starts */
+static char wp_url[256];
+static char wp_msg[96];
+
+static int ends_pic(const char *n){
+    static const char *ext[] = { ".PNG", ".JPG", ".JPE", ".BMP", ".GIF", ".WEB", ".SVG" };
+    u32 l = ui_len(n);
+    if(l < 5) return 0;
+    for(u32 e = 0; e < sizeof ext / sizeof ext[0]; e++){
+        int same = 1;
+        for(int i = 0; i < 4; i++){
+            char a = n[l - 4 + i];
+            if(a >= 'a' && a <= 'z') a = (char)(a - 32);
+            if(a != ext[e][i]) same = 0;
+        }
+        if(same) return 1;
+    }
+    return 0;
+}
+
+static const char *wp_dir = "";
+static void wp_add(const char *name, int is_dir, u32 size){
+    if(is_dir || !size || wp_nfiles >= WP_FILES || !ends_pic(name)) return;
+    char *p = wp_file[wp_nfiles].path;
+    ui_copy(p, wp_dir, sizeof wp_file[0].path);
+    if(wp_dir[0]) ui_cat(p, "/");
+    if(ui_len(p) + ui_len(name) + 1 >= sizeof wp_file[0].path) return;
+    ui_cat(p, name);
+    wp_nfiles++;
+}
+
+/* finds the pictures on the disk and reads each one's resolution from its headers */
+static void wp_scan(void){
+    static const char *dirs[] = { "PICTURES", "HOME/DOWNLOAD/PICTURES", "HOME/DOWNLOAD" };
+    wp_nfiles = 0;
+    wp_dir = "";
+    fat32_list_root(wp_add);
+    for(u32 i = 0; i < sizeof dirs / sizeof dirs[0]; i++){ wp_dir = dirs[i]; fat32_list_path(wp_dir, wp_add); }
+    u8 *head = kmalloc(131072);
+    for(int i = 0; i < wp_nfiles; i++){
+        wp_file[i].w = wp_file[i].h = 0;
+        fat32_file_t f;
+        if(!head || fat32_open(wp_file[i].path, &f) != 0) continue;
+        int got = fat32_read_at(&f, 0, head, f.size < 131072 ? f.size : 131072);
+        if(got > 0) img_probe(head, (u32)got, &wp_file[i].w, &wp_file[i].h);
+        fat32_close(&f);
+    }
+    if(head) kfree(head);
+}
+
+static int dns_typing = 0;                   /* the DNS address field has the keyboard */
+static int city_typing = 0;                  /* the weather city field has the keyboard */
+static char city_text[48];
+static char dns_text[16];
+static const char *dns_msg = "";
+
+static void wp_stop_typing(void){            /* whichever field has the keyboard */
+    if(!wp_typing && !dns_typing && !city_typing) return;
+    wp_typing = dns_typing = city_typing = 0;
+    ui_keyboard_show(0);
+}
+
+static void wp_result(const char *why){
+    if(!why) ui_copy(wp_msg, "That is your wallpaper now.", sizeof wp_msg);
+    else { ui_copy(wp_msg, "Not used: ", sizeof wp_msg); ui_copy(wp_msg + ui_len(wp_msg), why, sizeof wp_msg - ui_len(wp_msg)); }
+}
+
+/* fetches the link, keeps the file on the disk and uses it */
+static void wp_download(void){
+    u8 *data = 0;
+    u32 len = 0;
+    const char *why = net_fetch(wp_url, &data, &len, WP_PIC_MAX);
+    if(why){ wp_result(why); return; }
+    const char *name = "WALL.SVG";
+    if(len > 4 && data[0] == 0x89) name = "WALL.PNG";
+    else if(len > 4 && data[0] == 0xFF) name = "WALL.JPG";
+    else if(len > 4 && data[0] == 'G') name = "WALL.GIF";
+    else if(len > 4 && data[0] == 'B') name = "WALL.BMP";
+    else if(len > 4 && data[0] == 'R') name = "WALL.WEB";
+    int saved = fat32_ready() && fat32_write_path(name, data, len) == 0;
+    why = ui_wall_use(data, len, saved ? name : 0);
+    wp_result(why);
+    if(!why && !saved) ui_copy(wp_msg, "In use. No disk, so it is gone after a restart.", sizeof wp_msg);
+    kfree(data);
+}
+
+#define SW_W 108
+#define SW_H 64
+#define SW_CW 124
+#define SW_CH 110
+static void wallpaper_section(ctx_t *c){
+    heading(c, "WALLPAPER");
+    int cols = (int)(c->pane.w + SW_CW - SW_W) / SW_CW;
+    if(cols < 1) cols = 1;
+    int count = ui_wall_count(), rows = (count + cols - 1) / cols;
+    rect_t w = take(c, rows * SW_CH);
+    for(int i = 0; i < count; i++){
+        rect_t t = { w.x + 4 + (u32)(i % cols) * SW_CW, w.y + 6 + (u32)(i / cols) * SW_CH, SW_W, SW_H };
+        if(c->mode == M_DRAW && seen(c, w)){
+            if(ui_wall_index() == i) ui_rrect(t.x - 4, t.y - 4, t.w + 8, t.h + 8, 12, C_TEXT);
+            ui_rrect(t.x, t.y, t.w, t.h, 8, ui_wall_swatch(i));
+            if(i == 3) ui_logo((int)(t.x + t.w / 2) - 24, (int)t.y + 8, 48);
+            u32 nw = ui_text_w(ui_wall_name(i), 1);
+            ui_text(t.x + (t.w - nw) / 2, t.y + t.h + 10, ui_wall_name(i), ui_wall_index() == i ? C_TEXT : C_MUTED, 1);
+        }
+        if(pressed(c, t)){ ui_wall_set(i); wp_msg[0] = 0; }
+    }
+
+    heading(c, "YOUR OWN PICTURE");
+    u32 pw = 0, ph = 0;
+    if(ui_wall_custom(&pw, &ph)){
+        char m[64] = "Picture: ", n[12];
+        ui_num(pw, n); ui_cat(m, n); ui_cat(m, " x "); ui_num(ph, n); ui_cat(m, n); ui_cat(m, " pixels");
+        note(c, m);
+        static const char *fits[] = { "Fill the screen", "Whole picture" };
+        int r;
+        if((r = segmented(c, 0, fits, 2, ui_wall_fit())) >= 0) ui_wall_set_fit(r);
+    }
+    u32 bw = c->pane.w < 300 ? c->pane.w - 4 : 296;
+    if(button(c, wp_list ? "Close the list" : "Choose from your files", bw)){
+        wp_stop_typing();
+        wp_list = !wp_list;
+        if(wp_list) wp_scan();
+    }
+    if(wp_list){
+        if(!wp_nfiles) note(c, "No pictures on the disk. Put PNG or JPEG files in PICTURES, or download one in the Browser.");
+        for(int i = 0; i < wp_nfiles; i++){
+            rect_t r = take(c, 52);
+            if(c->mode == M_DRAW && seen(c, r)){
+                ui_rrect(r.x, r.y, r.w - 4, 46, 12, C_CARD);
+                char res[32] = "", n[12];
+                if(wp_file[i].w){ ui_num(wp_file[i].w, n); ui_cat(res, n); ui_cat(res, " x "); ui_num(wp_file[i].h, n); ui_cat(res, n); }
+                ui_text(r.x + 14, r.y + 8, wp_file[i].path, C_TEXT, 1);
+                ui_text(r.x + 14, r.y + 28, res[0] ? res : "size not in the file", C_DIM, 1);
+            }
+            if(pressed(c, (rect_t){ r.x, r.y, r.w - 4, 46 })) wp_result(ui_wall_use_file(wp_file[i].path));
+        }
+        gap(c, 6);
+    }
+
+    rect_t l = take(c, 22);
+    if(c->mode == M_DRAW && seen(c, l)) ui_text(l.x, l.y + 4, "Or from a link (http or https)", C_MUTED, 1);
+    rect_t f = take(c, 44);
+    gap(c, 10);
+    rect_t box = { f.x, f.y, f.w - 4, 44 };
+    if(c->mode == M_DRAW && seen(c, f)){
+        ui_rrect(box.x, box.y, box.w, box.h, 12, wp_typing ? ui_accent() : C_CARD_HI);
+        ui_rrect(box.x + 2, box.y + 2, box.w - 4, box.h - 4, 10, C_CARD);
+        u32 fit = (box.w - 32) / ui_text_w("m", 1), n = ui_len(wp_url);
+        const char *shown = n > fit ? wp_url + n - fit : wp_url;
+        if(n) ui_text(box.x + 14, box.y + 14, shown, C_TEXT, 1);
+        else if(!wp_typing) ui_text(box.x + 14, box.y + 14, "example.com/picture.png", C_DIM, 1);
+        if(wp_typing) ui_fill((rect_t){ box.x + 14 + ui_text_w(shown, 1), box.y + 12, 2, 20 }, ui_accent());
+    }
+    if(pressed(c, box)){
+        wp_typing = 1;
+        ui_keyboard_show(1);
+        scroll += (int)box.y - (int)c->pane.y - 80;          /* above the keyboard */
+    }
+    if(button(c, wp_pending ? "Getting it..." : "Get the picture", bw) && !wp_pending && wp_url[0]){
+        wp_stop_typing();
+        ui_copy(wp_msg, "Getting the picture...", sizeof wp_msg);
+        wp_pending = 3;                                      /* after the screen has said so */
+    }
+    if(wp_msg[0]) note(c, wp_msg);
+}
+
 /* ---- the pages ---- */
 static void page_appearance(ctx_t *c){
     heading(c, "ACCENT COLOR");
@@ -183,23 +383,7 @@ static void page_appearance(ctx_t *c){
         }
         if(pressed(c, s)){ ui_set_accent(i); changed(); }
     }
-    heading(c, "WALLPAPER");
-    int cols = (int)(c->pane.w + 24) / 172;
-    if(cols < 1) cols = 1;
-    int count = ui_wall_count(), rows = (count + cols - 1) / cols;
-    rect_t w = take(c, rows * 124);
-    for(int i = 0; i < count; i++){
-        rect_t t = { w.x + (u32)(i % cols) * 172, w.y + 6 + (u32)(i / cols) * 124, 148, 76 };
-        if(c->mode == M_DRAW && seen(c, w)){
-            if(ui_wall_index() == i) ui_rrect(t.x - 5, t.y - 5, t.w + 10, t.h + 10, 12, C_TEXT);
-            ui_rrect(t.x, t.y, t.w, t.h, 8, ui_wall_swatch(i));
-            ui_rrect(t.x + t.w / 2, t.y + t.h - 26, t.w / 2 - 6, 4, 2, 0x8A96A0);     /* a hint of the light swoosh */
-            ui_rrect(t.x + t.w / 2 + 10, t.y + t.h - 16, t.w / 2 - 16, 3, 1, 0x6A7680);
-            u32 nw = ui_text_w(ui_wall_name(i), 1);
-            ui_text(t.x + (t.w - nw) / 2, t.y + t.h + 10, ui_wall_name(i), ui_wall_index() == i ? C_TEXT : C_MUTED, 1);
-        }
-        if(pressed(c, t)) ui_wall_set(i);
-    }
+    wallpaper_section(c);
     heading(c, "GLASS");
     if(toggle(c, ui_prefs.glass ? "Glass: on" : "Glass: off", ui_prefs.glass)){ ui_prefs.glass = !ui_prefs.glass; changed(); }
     if(ui_prefs.glass){
@@ -221,10 +405,12 @@ static void page_island(ctx_t *c){
     static const char *secs[] = { "2 s", "4 s", "8 s", "12 s" };
     static const int secv[] = { 2, 4, 8, 12 };
     int r;
+#ifndef PHONE
     heading(c, "LOOK");
     if((r = segmented(c, "Resting face", idle, 4, ui_prefs.isl_idle)) >= 0){ ui_prefs.isl_idle = r; changed(); }
     if((r = segmented(c, "Size", size, 3, ui_prefs.isl_size)) >= 0){ ui_prefs.isl_size = r; changed(); }
     if((r = segmented(c, "Style", style, 3, ui_prefs.isl_style)) >= 0){ ui_prefs.isl_style = r; changed(); }
+#endif
     heading(c, "NOTIFICATIONS");
     int cur = 1;
     for(int i = 0; i < 4; i++) if(secv[i] == ui_prefs.isl_secs) cur = i;
@@ -235,10 +421,14 @@ static void page_island(ctx_t *c){
         for(int a = 0; a < ui_app_count(); a++) if(ui_apps[a]->icon == UI_ICO_SETTINGS) set = a;
         ui_notify(set, "Test notification", "This is how the island looks now");
     }
+#ifndef PHONE
     heading(c, "POSITION");
     note(c, "Drag the island anywhere on the desktop.");
     if(toggle(c, ui_prefs.isl_snap ? "Snap to edges: on" : "Snap to edges: off", ui_prefs.isl_snap)){ ui_prefs.isl_snap = !ui_prefs.isl_snap; changed(); }
     if(button(c, "Back to the top centre", 240)){ ui_prefs.isl_x = ui_prefs.isl_y = -1; changed(); }
+#else
+    (void)size; (void)style; (void)idle;
+#endif
 }
 
 static void page_dock(ctx_t *c){
@@ -254,6 +444,37 @@ static void page_dock(ctx_t *c){
     note(c, "Right-click a dock icon for more.");
 }
 
+#ifdef PHONE
+/* The phone's widgets: which are on the home screen, and the city for the weather. */
+static void page_widgets(ctx_t *c){
+    u32 w = c->pane.w - 4;
+    heading(c, "WEATHER CITY");
+    rect_t f = take(c, 44);
+    gap(c, 10);
+    rect_t box = { f.x, f.y, w, 44 };
+    if(c->mode == M_DRAW && seen(c, f)){
+        ui_rrect(box.x, box.y, box.w, box.h, 12, city_typing ? ui_accent() : C_CARD_HI);
+        ui_rrect(box.x + 2, box.y + 2, box.w - 4, box.h - 4, 10, C_CARD);
+        const char *shown = city_typing || city_text[0] ? city_text : wx_city();
+        if(shown[0]) ui_text(box.x + 14, box.y + 14, shown, C_TEXT, 1);
+        else if(!city_typing) ui_text(box.x + 14, box.y + 14, "Type your city", C_DIM, 1);
+        if(city_typing) ui_fill((rect_t){ box.x + 14 + ui_text_w(city_text, 1), box.y + 12, 2, 20 }, ui_accent());
+    }
+    if(pressed(c, box)){ city_typing = 1; ui_keyboard_show(1); }
+    if(button(c, "Get the weather", w < 296 ? w : 296)){
+        wp_stop_typing();
+        if(city_text[0]){ wx_set_city(city_text); city_text[0] = 0; }
+        else wx_refresh();
+    }
+    if(wx_status()[0]) note(c, wx_status());
+    note(c, "From Open-Meteo.com, which is sent the city.");
+    heading(c, "ON THE HOME SCREEN");
+    for(int i = 0; i < PHW_N; i++){
+        int on = (phw_mask() >> i) & 1;
+        if(toggle(c, phw_name(i), on)) phw_toggle(i);
+    }
+}
+#else
 static void page_widgets(ctx_t *c){
     static const char *names[UI_NWIDGETS] = { "Clock", "System", "Calendar", "Network", "Notes" };
     heading(c, "WIDGETS");
@@ -269,6 +490,8 @@ static void page_widgets(ctx_t *c){
         changed();
     }
 }
+
+#endif
 
 static void page_sound(ctx_t *c){
     int v;
@@ -288,9 +511,10 @@ static void page_browser(ctx_t *c){
     note(c, "Sorted downloads go into folders by type.");
 }
 
-static void page_network(ctx_t *c){
+static void network_status(ctx_t *c){
     heading(c, "NETWORK");
     rect_t r = take(c, 120);
+    gap(c, 8);
     if(c->mode != M_DRAW || !seen(c, r)) return;
     if(net_up()){
         u32 ip = 0, gw = 0; u8 mac[6];
@@ -314,25 +538,145 @@ static void page_network(ctx_t *c){
     }
 }
 
-/* About: device info, and the build number you tap 7x to unlock Developer Mode (as on Android). */
+/* Which server turns site names into addresses. Some networks' servers refuse some sites. */
+static void dns_apply(void){
+    u32 ip = 0;
+    if(net_parse_ip(dns_text, &ip) != 0 || !ip){ dns_msg = "That is not an address like 1.1.1.1"; return; }
+    net_dns_choose(ip);
+    dns_msg = "Using your address now.";
+}
+
+static void page_network(ctx_t *c){
+    network_status(c);
+    heading(c, "DNS SERVER");
+    static const char *name[] = { "Automatic", "Cloudflare", "Google", "AdGuard unfiltered" };
+    u32 addr[4] = { 0, IP(1,1,1,1), IP(8,8,8,8), IP(94,140,14,140) };
+    u32 chosen = net_dns_chosen(), w = c->pane.w - 4;
+    int listed = 0;
+    for(int i = 0; i < 4; i++){
+        rect_t r = take(c, 52);
+        int on = chosen == addr[i];
+        listed |= on;
+        if(c->mode == M_DRAW && seen(c, r)){
+            char ip[40] = "";
+            if(addr[i]) ui_ip(ip, addr[i]);
+            else if(net_dns_auto()) ui_ip(ip, net_dns_auto());
+            ui_rrect(r.x, r.y, w, 46, 12, on ? C_CARD_HI : C_CARD);
+            ui_disc((int)r.x + 20, (int)r.y + 23, 7, on ? ui_accent() : C_SEP);
+            ui_text(r.x + 38, r.y + 15, name[i], C_TEXT, 1);
+            ui_text(r.x + w - 14 - ui_text_w(ip, 1), r.y + 15, ip, C_MUTED, 1);
+        }
+        if(pressed(c, (rect_t){ r.x, r.y, w, 46 })){ net_dns_choose(addr[i]); dns_msg = ""; }
+    }
+    if(!listed){
+        char m[64] = "Using your own: ", ip[40];
+        ui_ip(ip, chosen);
+        ui_cat(m, ip);
+        note(c, m);
+    }
+
+    rect_t l = take(c, 22);
+    if(c->mode == M_DRAW && seen(c, l)) ui_text(l.x, l.y + 4, "Or type another one", C_MUTED, 1);
+    rect_t f = take(c, 44);
+    gap(c, 10);
+    rect_t box = { f.x, f.y, w, 44 };
+    if(c->mode == M_DRAW && seen(c, f)){
+        ui_rrect(box.x, box.y, box.w, box.h, 12, dns_typing ? ui_accent() : C_CARD_HI);
+        ui_rrect(box.x + 2, box.y + 2, box.w - 4, box.h - 4, 10, C_CARD);
+        if(dns_text[0]) ui_text(box.x + 14, box.y + 14, dns_text, C_TEXT, 1);
+        else if(!dns_typing) ui_text(box.x + 14, box.y + 14, "9.9.9.9", C_DIM, 1);
+        if(dns_typing) ui_fill((rect_t){ box.x + 14 + ui_text_w(dns_text, 1), box.y + 12, 2, 20 }, ui_accent());
+    }
+    if(pressed(c, box)){
+        dns_typing = 1;
+        ui_keyboard_show(1);
+        content_h += 320;                                    /* so the next draw keeps the scroll */
+        scroll += (int)box.y - (int)c->pane.y - 80;          /* above the keyboard */
+    }
+    if(button(c, "Use this address", w < 296 ? w : 296) && dns_text[0]){ wp_stop_typing(); dns_apply(); }
+    if(dns_msg[0]) note(c, dns_msg);
+    if(dns_typing) gap(c, 320);                             /* room to scroll above the keyboard */
+}
+
+/* About: laid out like Android's "About phone": the logo and name, then cards of facts.
+ * Tapping the build number 7x unlocks Developer Mode (as on Android). */
 static int dev_taps = 0;
+#define FACT_H 52
+
+/* one card of label/value rows; returns the row that was clicked, else -1 */
+static int card(ctx_t *c, const char *const *label, const char *const *value, int n){
+    u32 w = c->pane.w - 4, cw = ui_text_w("m", 1);
+    int h = 8, tall[8];
+    for(int i = 0; i < n; i++){
+        tall[i] = ui_text_w(label[i], 1) + ui_text_w(value[i], 1) + 56 > w;     /* too long: two lines */
+        h += tall[i] ? FACT_H + 12 : FACT_H;
+    }
+    rect_t r = take(c, h);
+    gap(c, 12);
+    if(c->mode == M_DRAW && seen(c, r)) ui_rrect(r.x, r.y, w, r.h, 16, C_CARD);
+    int hit = -1;
+    u32 y = r.y + 4;
+    for(int i = 0; i < n; i++){
+        u32 rh = tall[i] ? FACT_H + 12 : FACT_H;
+        rect_t row = { r.x, y, w, rh };
+        if(c->mode == M_DRAW && seen(c, row)){
+            if(i) ui_fill((rect_t){ r.x + 16, y, w - 32, 1 }, C_SEP);
+            if(tall[i]){
+                char v[64];
+                u32 fit = (w - 32) / cw;
+                if(fit > sizeof v - 1) fit = sizeof v - 1;
+                ui_copy(v, value[i], fit + 1);
+                if(ui_len(value[i]) > fit && fit > 2){ v[fit - 1] = '.'; v[fit - 2] = '.'; }
+                ui_text(r.x + 16, y + 12, label[i], C_MUTED, 1);
+                ui_text(r.x + 16, y + 36, v, C_TEXT, 1);
+            } else {
+                ui_text(r.x + 16, y + 18, label[i], C_MUTED, 1);
+                ui_text(r.x + w - 16 - ui_text_w(value[i], 1), y + 18, value[i], C_TEXT, 1);
+            }
+        }
+        if(pressed(c, row)) hit = i;
+        y += rh;
+    }
+    return hit;
+}
+
+static void centred(ctx_t *c, const char *t, u32 color, u32 scale, int h){
+    rect_t r = take(c, h);
+    if(c->mode == M_DRAW && seen(c, r)) ui_text(r.x + (r.w - ui_text_w(t, scale)) / 2, r.y + 4, t, color, scale);
+}
+
 static void page_about(ctx_t *c){
-    heading(c, "ABOUT");
-    note(c, "Am-Droid");
-    note(c, "A phone + desktop OS written from scratch.");
-    heading(c, "DEVICE");
-    note(c, "Model     Am-Droid Phone");
-    note(c, "Kernel    am-droid 64-bit");
-    note(c, "Engine    QuickJS browser, Reel media");
-    gap(c, 6);
-    if(button(c, ui_prefs.dev_mode ? "Build number   am-droid 1.0   (developer)" : "Build number   am-droid 1.0", c->pane.w - 4)){
-        if(ui_prefs.dev_mode){ /* already on */ }
-        else if(++dev_taps >= 7){ ui_prefs.dev_mode = 1; dev_taps = 0; changed(); }
-        else changed();
+    int size = c->pane.h < 520 ? 80 : 112;
+    rect_t top = take(c, size + 8);
+    if(c->mode == M_DRAW && seen(c, top)) ui_logo((int)(top.x + (top.w - (u32)size) / 2), (int)top.y + 4, size);
+    centred(c, "Am-Droid", C_TEXT, 3, 52);
+    centred(c, ui_portrait() ? "Am-Droid Phone" : "Am-Droid Desktop", C_MUTED, 1, 32);
+
+    {
+        const char *l[] = { "OS version", "Device ID" };
+        const char *v[] = { AMDROID_VERSION, dev_id() };
+        card(c, l, v, 2);
+    }
+    {
+        const char *l[] = { "Processor", "Memory", "Storage", "Screen" };
+        const char *v[] = { dev_cpu(), dev_memory(), dev_storage(), dev_screen() };
+        card(c, l, v, 4);
+    }
+    {
+        char up[12];
+        ui_uptime(up, timer_ticks());
+        const char *l[] = { "Build number", "Up time" };
+        const char *v[] = { ui_prefs.dev_mode ? AMDROID_VERSION " (developer)" : AMDROID_VERSION, up };
+        if(card(c, l, v, 2) == 0){
+            if(ui_prefs.dev_mode){ /* already on */ }
+            else if(++dev_taps >= 7){ ui_prefs.dev_mode = 1; dev_taps = 0; changed(); }
+            else changed();
+        }
     }
     if(ui_prefs.dev_mode) note(c, "Developer Mode is on. See the Developer page.");
     else if(dev_taps >= 4) note(c, "You are now close to being a developer!");
     else if(dev_taps > 0){ char m[48] = "Tap Build number "; char n[8]; ui_num((u32)(7 - dev_taps), n); ui_cat(m, n); ui_cat(m, " more times."); note(c, m); }
+    note(c, "A phone and desktop OS written from scratch. 64-bit kernel.");
 }
 
 #ifdef PHONE
@@ -412,11 +756,14 @@ static void s_draw(rect_t b, int focused){
     (void)focused;
 #ifdef PHONE
     if(in_list){
+        ph_list_scroll(b, 0);
+        fb_set_clip(b.x, b.y, b.w, b.h);
         for(int i = 0; i < ph_rows(); i++){
             rect_t r = ph_row(b, i);
             ui_rrect(r.x, r.y, r.w, r.h, 16, C_CARD);
-            ui_text(r.x + 22, r.y + 14, PH_ROW[i].name, C_TEXT, UI_SCALE);
-            ui_text(r.x + 22, r.y + 52, PH_ROW[i].sub, C_MUTED, 1);
+            u32 pad = r.h >= 76 ? 14 : (r.h - 52) / 2;
+            ui_text(r.x + 22, r.y + pad, PH_ROW[i].name, C_TEXT, UI_SCALE);
+            ui_text(r.x + 22, r.y + r.h - pad - 16, PH_ROW[i].sub, C_MUTED, 1);
             int cx = (int)(r.x + r.w) - 32, cy = (int)(r.y + r.h / 2);     /* the > */
             ui_line(cx, cy - 9, cx + 9, cy, 3, C_DIM);
             ui_line(cx + 9, cy, cx, cy + 9, 3, C_DIM);
@@ -425,6 +772,7 @@ static void s_draw(rect_t b, int focused){
     }
     for(int i = 0; i < PH_NROW; i++)
         if(PH_ROW[i].page == page) ui_text(b.x + 12, b.y + 12, PH_ROW[i].name, C_TEXT, 3);
+    if(page == P_ISLAND) ui_text(b.x + 12, b.y + 12, "Notifications", C_TEXT, 3);   /* the panel's Manage */
 #else
     /* the page list */
     for(int i = 0; i < npages(); i++){
@@ -455,6 +803,7 @@ static void s_draw(rect_t b, int focused){
 }
 
 static void s_click(rect_t b, int x, int y){
+    wp_stop_typing();                       /* a click in the field raises it again */
 #ifdef PHONE
     if(in_list){
         for(int i = 0; i < ph_rows(); i++)
@@ -481,7 +830,7 @@ static void s_move(rect_t b, int x, int y){
 static void s_scroll(rect_t b, int x, int y, int dz){
     (void)x; (void)y;
 #ifdef PHONE
-    if(in_list) return;
+    if(in_list){ ph_list_scroll(b, dz * 48); return; }
 #endif
     scroll += dz * 48;
     clamp_scroll(pane_of(b));
@@ -491,7 +840,7 @@ static void s_scroll(rect_t b, int x, int y, int dz){
 static void s_scroll_px(rect_t b, int x, int y, int dy){
     (void)x; (void)y;
 #ifdef PHONE
-    if(in_list) return;
+    if(in_list){ ph_list_scroll(b, dy); return; }
 #endif
     scroll += dy;
     clamp_scroll(pane_of(b));
@@ -501,14 +850,44 @@ static void s_scroll_px(rect_t b, int x, int y, int dy){
 static int s_back(void){
     if(in_list) return 0;
     in_list = 1; drag_id = -1;
+    wp_stop_typing();
     ui_redraw();
     return 1;
 }
 /* closed from the open-apps screen: the next visit starts at the list */
-static void s_close(void){ in_list = 1; drag_id = -1; scroll = 0; }
+static void s_close(void){ in_list = 1; drag_id = -1; scroll = 0; wp_stop_typing(); wp_list = 0; }
 #endif
 
 static int s_key(int c){
+#ifdef PHONE
+    if(city_typing && page == P_WIDGETS){
+        u32 n = ui_len(city_text);
+        if(c == 27) wp_stop_typing();
+        else if(c == '\n' || c == '\r'){ wp_stop_typing(); if(city_text[0]){ wx_set_city(city_text); city_text[0] = 0; } }
+        else if(c == '\b' || c == 0x7F){ if(n) city_text[n - 1] = 0; }
+        else if(c >= 32 && c < 127 && n + 1 < sizeof city_text){ city_text[n] = (char)c; city_text[n + 1] = 0; }
+        return 1;
+    }
+#endif
+    if(dns_typing && page == P_NETWORK){
+        u32 n = ui_len(dns_text);
+        if(c == 27) wp_stop_typing();
+        else if(c == '\n' || c == '\r'){ wp_stop_typing(); if(dns_text[0]) dns_apply(); }
+        else if(c == '\b' || c == 0x7F){ if(n) dns_text[n - 1] = 0; }
+        else if(((c >= '0' && c <= '9') || c == '.') && n + 1 < sizeof dns_text){ dns_text[n] = (char)c; dns_text[n + 1] = 0; }
+        return 1;
+    }
+    if(wp_typing && page == P_APPEARANCE){
+        u32 n = ui_len(wp_url);
+        if(c == 27) wp_stop_typing();
+        else if(c == '\n' || c == '\r'){
+            wp_stop_typing();
+            if(wp_url[0]){ ui_copy(wp_msg, "Getting the picture...", sizeof wp_msg); wp_pending = 3; }
+        }
+        else if(c == '\b' || c == 0x7F){ if(n) wp_url[n - 1] = 0; }
+        else if(c > 32 && c < 127 && n + 1 < sizeof wp_url){ wp_url[n] = (char)c; wp_url[n + 1] = 0; }
+        return 1;
+    }
 #ifdef PHONE
     if(c == 27) return s_back();
 #else
@@ -522,6 +901,14 @@ static int s_key(int c){
     return 0;
 }
 
+/* the download that was asked for, and the up time ticking on the About page */
+static void s_tick(void){
+    static u64 second = 0;
+    if(wp_pending && --wp_pending == 0){ wp_download(); ui_redraw(); }
+    u64 now = timer_ticks() / 100;
+    if(now != second){ second = now; if(page == P_ABOUT || page == P_WIDGETS) ui_redraw(); }
+}
+
 const app_t app_settings = {
     .name = "Settings",
     .icon = UI_ICO_SETTINGS,
@@ -530,7 +917,7 @@ const app_t app_settings = {
     .close = s_close,
     .back = s_back,
 #else
-    .close = NULL,
+    .close = wp_stop_typing,
 #endif
     .draw = s_draw,
     .key = s_key,
@@ -538,4 +925,5 @@ const app_t app_settings = {
     .move = s_move,
     .scroll = s_scroll,
     .scroll_px = s_scroll_px,
+    .tick = s_tick,
 };

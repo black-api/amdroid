@@ -638,6 +638,7 @@ void usb_keyboard_report(const u8 *r, u8 *prev){
             continue;
         }
         int c = 0;
+        if(k == 0x46 || ((mods & 0x44) && k == 0x16)){ keyboard_inject(KEY_SCREENSHOT); continue; }   /* Print Screen, Alt+S */
         if(k == 0x4F) c = KEY_RIGHT; else if(k == 0x50) c = KEY_LEFT;
         else if(k == 0x51) c = KEY_DOWN; else if(k == 0x52) c = KEY_UP;
         else if(k == 0x4A) c = KEY_HOME; else if(k == 0x4D) c = KEY_END;

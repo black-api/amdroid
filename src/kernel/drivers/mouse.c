@@ -11,6 +11,7 @@ static signed char mouse_bytes[4];
 static int packet_len = 3;             /* 4 when the mouse has a wheel */
 static int acc_x = 0, acc_y = 0, acc_wheel = 0, acc_btns = 0, acc_pressed = 0, acc_got = 0;
 static int acc_abs = 0, acc_abs_x = 0, acc_abs_y = 0;
+static int acc_drag = 0;              /* movement with a button held */
 
 static void mouse_wait(u8 type){
     int timeout=100000;
@@ -95,6 +96,7 @@ void mouse_feed(u8 raw){
         /* PS/2 y is up-positive; screen y is down-positive */
         acc_x += x;
         acc_y += -y;
+        if(acc_btns) acc_drag += (x < 0 ? -x : x) + (y < 0 ? -y : y);
         if(packet_len == 4){
             int z = mouse_bytes[3] & 0x0F;      /* 4-bit signed: positive is towards the user */
             if(z & 8) z -= 16;
@@ -109,12 +111,15 @@ void mouse_inject(int dx, int dy, int btns){
     acc_x += dx;
     acc_y += dy;
     buttons(btns);
+    if(acc_btns) acc_drag += (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
     acc_got = 1;
 }
 
 /* An absolute pointer (a USB tablet): ax/ay are the position itself, so the
    cursor goes exactly where the screen was touched instead of drifting. */
 void mouse_abs_inject(int x, int y, int btns){
+    if(acc_btns && btns)                 /* 0..32767 across the screen: about 40 to a pixel */
+        acc_drag += ((x > acc_abs_x ? x - acc_abs_x : acc_abs_x - x) + (y > acc_abs_y ? y - acc_abs_y : acc_abs_y - y)) / 40;
     acc_abs = 1;
     acc_abs_x = x;
     acc_abs_y = y;
@@ -136,6 +141,7 @@ int mouse_poll(mouse_event_t *ev){
     if(!acc_got) return 0;
     ev->dx = acc_x; ev->dy = acc_y; ev->wheel = acc_wheel;
     ev->btns = acc_btns; ev->pressed = acc_pressed;
+    ev->drag = acc_drag; acc_drag = 0;
     ev->abs = acc_abs; ev->ax = acc_abs_x; ev->ay = acc_abs_y;
     acc_x = acc_y = acc_wheel = acc_pressed = acc_got = acc_abs = 0;
     return 1;

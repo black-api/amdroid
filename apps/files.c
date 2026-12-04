@@ -1,8 +1,10 @@
-/* Files: browse the disk, open folders, read text files. */
+/* Files: browse the disk, open folders, read text files, look at pictures. */
 #include "amdroid/ui.h"
 #include "amdroid/fat32.h"
 #include "amdroid/heap.h"
 #include "amdroid/keyboard.h"
+#include "amdroid/fb.h"
+#include "amdroid/img.h"
 
 #define NAME_LEN   15
 #define PATH_LEN   120
@@ -23,6 +25,12 @@ static u32 vlen = 0, vsize = 0;
 static u32 vstarts[VIEW_LINES];
 static int vnlines = 0, vtop = 0, vbinary = 0;
 static char vname[NAME_LEN + 1];
+
+/* picture viewer: the picture scaled down to the window */
+#define PIC_BYTES (8u * 1024 * 1024)
+static u32 *vpic = NULL;
+static u32 pic_w, pic_h, pic_fw, pic_fh;     /* the preview's size, and the file's */
+static char pic_path[PATH_LEN + NAME_LEN + 2];
 
 static void ent_cb(const char *name, int is_dir, u32 size){
     if(nents >= FILE_MAX) return;
@@ -67,6 +75,54 @@ static void up(void){
 static void viewer_close(void){
     if(vbuf) kfree(vbuf);
     vbuf = NULL; vlen = 0; vnlines = 0; vtop = 0;
+    if(vpic) kfree(vpic);
+    vpic = NULL;
+}
+
+static int is_picture(const char *name){
+    static const char *ext[] = { ".PNG", ".JPG", ".JPE", ".BMP", ".GIF", ".WEB", ".SVG" };
+    u32 l = ui_len(name);
+    for(u32 e = 0; l > 4 && e < sizeof ext / sizeof ext[0]; e++){
+        int same = 1;
+        for(int i = 0; i < 4; i++){
+            char a = name[l - 4 + i];
+            if(a >= 'a' && a <= 'z') a = (char)(a - 32);
+            if(a != ext[e][i]) same = 0;
+        }
+        if(same) return 1;
+    }
+    return 0;
+}
+
+static void picture_open(const char *full, const char *name){
+    fat32_file_t f;
+    if(fat32_open(full, &f) != 0){ ui_msg_set("Cannot read that file."); return; }
+    u32 size = f.size;
+    u8 *data = size && size <= PIC_BYTES ? kmalloc(size) : NULL;
+    int ok = data && fat32_read_at(&f, 0, data, size) == (int)size;
+    fat32_close(&f);
+    if(!ok){
+        if(data) kfree(data);
+        ui_msg_set(size > PIC_BYTES ? "That picture is too large (8 MB at most)." : "Cannot read that file.");
+        return;
+    }
+    u32 aw = last_body.w, ah = last_body.h > 2 * UI_BTN_H + 40 ? last_body.h - 2 * UI_BTN_H - 40 : 64;
+    u32 *px = NULL, w = 0, h = 0;
+    const char *why = img_decode(data, size, aw, ah, &px, &w, &h, &pic_fw, &pic_fh);
+    kfree(data);
+    if(why){ ui_notify(-1, "Cannot show that picture", why); return; }
+    /* as large as fits the window, never larger than it is */
+    u32 tw = w, th = h;
+    if(tw > aw){ th = (u32)((u64)th * aw / tw); tw = aw; }
+    if(th > ah){ tw = (u32)((u64)tw * ah / th); th = ah; }
+    if(!tw) tw = 1;
+    if(!th) th = 1;
+    vpic = kmalloc((u64)tw * th * 4);
+    if(vpic){ img_scale(px, w, h, vpic, tw, th, 1, 0x0E1215); pic_w = tw; pic_h = th; }
+    kfree(px);
+    if(!vpic){ ui_msg_set("Out of memory."); return; }
+    ui_copy(pic_path, full, sizeof pic_path);
+    ui_copy(vname, name, sizeof vname);
 }
 
 static void viewer_open(const char *name){
@@ -75,6 +131,7 @@ static void viewer_open(const char *name){
     ui_cat(full, name);
 
     viewer_close();
+    if(is_picture(name)){ picture_open(full, name); return; }
     vbuf = kmalloc(VIEW_BYTES + 1);
     if(!vbuf){ ui_msg_set("Out of memory."); return; }
     u32 size = 0;
@@ -102,6 +159,10 @@ static void viewer_open(const char *name){
 
 static int viewer_rows(rect_t b){ return ((int)b.h - 64 - UI_BTN_H - 8) / UI_CH; }
 static rect_t back_btn(rect_t b){ return ui_button(b, 150); }
+static rect_t wall_btn(rect_t b){
+    u32 w = b.w < 320 ? b.w : 320;
+    return (rect_t){ b.x + (b.w - w) / 2, b.y + b.h - UI_BTN_H, w, UI_BTN_H };
+}
 
 /* Moves the viewer by d lines, as far as the text goes. */
 static void viewer_scroll(int d){
@@ -196,9 +257,24 @@ static void fmt_size(u32 n, char *out){
     ui_cat(out, unit == 1024 ? " KB" : " MB");
 }
 
+static void draw_picture(rect_t b){
+    rect_t bb = back_btn(b);
+    ui_rrect(bb.x, bb.y, bb.w, bb.h, 10, C_CARD_HI);
+    ui_text(bb.x + (bb.w - ui_text_w("Back", UI_SCALE)) / 2, bb.y + 4, "Back", C_TEXT, UI_SCALE);
+    ui_text(b.x, b.y + 4, vname, C_TEXT, UI_SCALE);
+    char res[40] = "", n[12];
+    ui_num(pic_fw, n); ui_cat(res, n); ui_cat(res, " x "); ui_num(pic_fh, n); ui_cat(res, n); ui_cat(res, " pixels");
+    ui_text(b.x, b.y + 36, res, C_MUTED, 1);
+    fb_blit_over((i32)(b.x + (b.w - pic_w) / 2), (i32)(b.y + UI_BTN_H + 20), pic_w, pic_h, vpic);
+    rect_t w = wall_btn(b);
+    ui_rrect(w.x, w.y, w.w, w.h, 10, ui_accent());
+    ui_text(w.x + (w.w - ui_text_w("Set as wallpaper", 1)) / 2, w.y + 12, "Set as wallpaper", 0x0A0E12, 1);
+}
+
 static void f_draw(rect_t b, int focused){
     (void)focused;
     last_body = b;
+    if(vpic){ draw_picture(b); return; }
     if(vbuf){ draw_viewer(b); return; }
 
     /* where we are, and how much is here */
@@ -263,6 +339,10 @@ static void f_draw(rect_t b, int focused){
 
 static int f_key(int c){
     int rows = ui_list_rows(last_body);
+    if(vpic){
+        if(c == 27 || c == '\b'){ viewer_close(); return 1; }
+        return 0;
+    }
     if(vbuf){
         if(c == 27 || c == '\b'){ viewer_close(); return 1; }
         if(c == KEY_UP)   { viewer_scroll(-1); return 1; }
@@ -283,6 +363,14 @@ static int f_key(int c){
 }
 
 static void f_click(rect_t b, int x, int y){
+    if(vpic){
+        if(ui_contains(back_btn(b), x, y)) viewer_close();
+        else if(ui_contains(wall_btn(b), x, y)){
+            const char *why = ui_wall_use_file(pic_path);
+            ui_notify(-1, why ? "Wallpaper not changed" : "Wallpaper changed", why ? why : vname);
+        }
+        return;
+    }
     if(vbuf){
         if(ui_contains(back_btn(b), x, y)) viewer_close();
         return;
@@ -298,9 +386,29 @@ static void f_click(rect_t b, int x, int y){
     }
 }
 
+/* A finger: the list moves a row for every row's height it is dragged. */
+static void f_scroll_px(rect_t b, int x, int y, int dy){
+    (void)x; (void)y;
+    static int acc = 0;
+    if(vpic) return;
+    int step = vbuf ? 18 : UI_ROW_H;
+    acc += dy;
+    int n = acc / step;
+    acc -= n * step;
+    if(!n) return;
+    if(vbuf){ viewer_scroll(n); return; }
+    int rows = ui_list_rows(b);
+    top += n;
+    if(top > nents - rows) top = nents - rows;
+    if(top < 0) top = 0;
+    if(sel < top) sel = top;
+    if(sel >= top + rows) sel = top + rows - 1;
+}
+
 /* The wheel: three lines of a file, or three rows of the list. */
 static void f_scroll(rect_t b, int x, int y, int dz){
     (void)x; (void)y;
+    if(vpic) return;
     if(vbuf){ viewer_scroll(dz * 3); return; }
     int rows = ui_list_rows(b);
     top += dz * 3;
@@ -319,4 +427,5 @@ const app_t app_files = {
     .key = f_key,
     .click = f_click,
     .scroll = f_scroll,
+    .scroll_px = f_scroll_px,
 };

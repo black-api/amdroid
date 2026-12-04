@@ -54,6 +54,17 @@ void ph_draw_recents(void);
 int  ph_drawer_active(void);
 u32  ph_home_sig(void);                       /* changes when the home screen's look changes */
 void ph_draw_drawer(void);
+int  ph_drawer_full(void);                  /* the app list covers the whole screen */
+int  ph_card_active(void);                  /* an app is shrinking under the finger */
+void ph_draw_card(void);
+void ph_draw_back_hint(void);
+int  ph_grab_y(void);                       /* where the panel pull started */
+void pn_grab(int y, u64 now);               /* the panel follows the finger from here (shade.c) */
+u32  gui_still_ticks(void);                 /* how long the finger has not moved */
+void gui_velocity(int *vx, int *vy);        /* the finger's speed, pixels per tenth of a second */
+void gui_touch_cancel(void);
+int  ph_drawer_key(int c);                  /* typing in the search: -1 not used, 100+app */
+void browser_open_text(const char *s);      /* apps/browser.c: an address, or words to search */
 void ph_draw_nav(void);                       /* the gesture strip at the bottom */
 void close_all_home(void);
 #endif
@@ -71,6 +82,22 @@ void wall_draw(void);
 /* ---- glass.c: the blurred picture of the desktop that glass panels show ---- */
 const u32 *glass_backdrop(void);              /* screen-sized, or NULL when Glass is off or cannot be built */
 void       glass_tick(void);                  /* every turn: repaints when what is behind the glass changed */
+int        glass_blur_picture(u32 *pic, int radius);   /* blurs a screen-sized picture in place */
+
+#ifdef PHONE
+/* ---- backdrop.c: the frozen, blurred, darkened background behind the phone's overlays ---- */
+#define BD_NONE (-2)                          /* no overlay is up */
+#define BD_HOME (-1)                          /* it is over the home screen; 0 and up: over that app */
+void bd_tick(u64 now);                        /* every turn, before drawing */
+int  bd_ready(void);
+int  bd_panel(void);                          /* the notification panel is over it */
+void bd_draw(int y0, int y1, int t);          /* rows of it; t: 0 as it was .. 256 blurred and dark */
+int  ph_scene(void);                          /* what is behind the overlay now up, or BD_NONE */
+int  ph_plain(void);                          /* no phone overlay of the shell's own is up */
+int  ph_covers(void);                         /* the folder or app list is up over the home screen */
+int  ph_card_strength(void);                  /* how blurred the home is behind a shrinking app */
+int  pn_depth(void);                          /* how far down the notification panel is */
+#endif
 void       glass_params(u32 *tint, u32 *ta);  /* the tint colour and strength for the settings */
 
 /* ---- windows.c ---- */

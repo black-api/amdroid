@@ -1,3 +1,4 @@
+#include "amdroid/logo.h"
 #include "amdroid/kernel.h"
 #include "amdroid/console.h"
 #include "amdroid/vga.h"
@@ -121,6 +122,7 @@ void kernel_main(u32 magic, u32 mbi){
             if(fb_ready()){
                 fbcon_init();
                 console_printf("[fb] %ux%u %ubpp OK\n", fb_width(), fb_height(), fb_bpp);
+                boot_splash();      /* the logo stays up while the rest starts */
             }
             else boot_log("[fb] init failed (bpp?)\n");
         }
@@ -151,8 +153,9 @@ void kernel_main(u32 magic, u32 mbi){
      * ever been opened (it says "no service" by itself when there is no network) */
     { extern int tel_init(void); tel_init(); }
 
-    /* accounts: first boot creates root; then someone must log in */
-    fbcon_set_active(1);
+    /* accounts: first boot creates root; then someone must log in. With a screen the boot
+     * splash stays up (nothing here asks a question); the text console is for no-screen boots. */
+    if(!fb_ready()) fbcon_set_active(1);
     boot_log("[boot] auth...\n");
     auth_init();
     boot_log("[boot] auth done\n");

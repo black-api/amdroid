@@ -10,6 +10,7 @@
  * to paint it; this file draws its own full-screen pages and takes no part in the desktop build.
  */
 #ifdef PHONE
+#include "amdroid/logo.h"
 #include "amdroid/ui.h"
 #include "amdroid/fat32.h"
 #include "amdroid/sha256.h"
@@ -260,6 +261,7 @@ static void setup_draw(void){
     if(!changing) dots_row(step + 1, S_DONE + 1, 24);          /* setup progress (not when changing the lock) */
     switch(step){
     case S_WELCOME:
+        ui_logo((int)W / 2 - 70, 80, 140);
         centered("Welcome to Am-Droid", 250, C_TEXT, 2);
         centered("Let's set up your phone.", 310, C_MUTED, 1);
         centered("It takes a minute: display, colour, network and a lock.", 340, C_DIM, 1);

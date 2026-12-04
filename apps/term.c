@@ -277,6 +277,20 @@ static void t_scroll(rect_t b, int x, int y, int dz){
     dirty = 1;
 }
 
+/* A finger: the text follows it, line by line. */
+static void t_scroll_px(rect_t b, int x, int y, int dy){
+    (void)b; (void)x; (void)y;
+    static int acc = 0;
+    acc += dy;
+    int n = acc / 16;
+    acc -= n * 16;
+    if(!n) return;
+    scroll_back -= n;
+    if(scroll_back < 0) scroll_back = 0;
+    if(scroll_back > count) scroll_back = count;
+    dirty = 1;
+}
+
 static void t_tick(void){
     if(dirty){ ui_redraw(); dirty = 0; }
 }
@@ -291,5 +305,6 @@ const app_t app_term = {
     .key = t_key,
     .click = t_click,
     .scroll = t_scroll,
+    .scroll_px = t_scroll_px,
     .tick = t_tick,
 };

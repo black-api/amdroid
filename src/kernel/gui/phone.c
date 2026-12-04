@@ -23,6 +23,7 @@
  * draws its own bars.
  */
 #ifdef PHONE
+#include "amdroid/logo.h"
 #include "amdroid/ui.h"
 #include "amdroid/fb.h"
 #include "amdroid/net.h"
@@ -33,16 +34,18 @@
 #include "amdroid/mui.h"
 #include "amdroid/font.h"
 #include "gui_internal.h"
+#include "amdroid/appicon.h"
+#include "amdroid/phwidgets.h"
 
 #define STATUS_H  40
 #define NAV_H     16
-#define GRID_Y    76
-#define GRID_COLS 3
-#define CELL_W    190
-#define CELL_H    122
-#define DOCK_H    72
+#define SEARCH_H  52
+#define GRID_Y    (STATUS_H + SEARCH_H + 22)   /* the home grid starts under the search bar */
+#define CELL_H    112
+#define DOCK_H    80
+#define HOME_ICO  68
 
-enum { PH_NONE = -1, PH_BACK = -2, PH_NOTIF = -3, PH_KBD = -4 };
+enum { PH_NONE = -1, PH_BACK = -2, PH_NOTIF = -3, PH_KBD = -4, PH_SEARCH = -5, PH_FOLDER = -6, PH_WIDGET = -20 };
 static int recents = 0;                              /* the swipe-up app overview */
 static u32 sw = 0, sh = 0;
 static int scroll = 0, scroll_max = 0;
@@ -52,10 +55,36 @@ static int home_dirty = 1;
 static int locked = 0;                               /* lock screen up: swipe up to unlock */
 static int drawer = 0;                               /* the app drawer (every app) is up */
 static int dr_scroll = 0, dr_max = 0;
+static int folder = 0;                               /* the Tools folder is open */
+static char query[32];                               /* what is typed in the search field */
 static u64 press_at = 0;                             /* when the finger went down, for swipe-and-hold */
-#define HOLD_TICKS 38                                /* ~380 ms: a swipe held this long means "overview" */
+#define HOLD_TICKS 25                                /* a swipe that rests this long means "overview" */
+
+/* ---- gestures ----
+ * Everything that can be swiped follows the finger while it is down, in both directions;
+ * letting go decides (a flick wins, otherwise the nearer side) and the rest of the way is
+ * animated. What is still moving can be caught again. */
+enum { G_NONE, G_DONE, G_NOTIF, G_SHEET, G_PAGES, G_FOLDER, G_BACK, G_HOME, G_REC_H, G_REC_UP, G_REC_DOWN };
+#define FLICK 25                                     /* pixels per tenth of a second */
+static int gest = G_NONE;
+static int g_from = 0, g_list = 0;                   /* where the thing was when the finger took it */
+static int dr_pos = 0;                               /* how much of the app list is up, in pixels */
+static int dr_v = 0, dr_acc = 0;                     /* the app list gliding: 1/64 px a tick */
+static int folder_t = 0;                             /* 0 shut .. 256 open */
+static int lock_off = 0;                             /* how far the lock screen is pushed up */
+static int back_x = 0, back_y = 0;                   /* the back arrow pulled in from the left edge */
+static int rec_lift = 0, rec_lift_to = 0, rec_lift_app = -1;     /* an open-apps card dragged up */
+static int hg_app = -1, hg_end = 0;                  /* an app being swiped away; hg_end: 1 home, 2 back to full */
+static rect_t hg_now, hg_to;                         /* its card */
+static u32 *hg_px = 0, hg_cap = 0;                   /* its picture, screen sized */
+static int grab_y = 0;
 int ph_locked(void){ return locked || lk_setup_active() || lk_auth_active(); }
-void ph_lock_now(void){ locked = 1; lk_cover(); recents = 0; drawer = 0; home_dirty = 1; gui_damage_all(); }
+
+void ph_lock_now(void){
+    locked = 1; lk_cover(); recents = 0; drawer = 0; folder = 0; query[0] = 0;
+    dr_pos = dr_v = folder_t = lock_off = back_x = 0; hg_app = -1; gest = G_NONE;
+    home_dirty = 1; gui_damage_all();
+}
 
 void ph_init(u32 w, u32 h){
     sw = w; sh = h; scroll = scroll_tgt = 0; home_dirty = 1; recents = 0; drawer = 0;
@@ -155,8 +184,9 @@ void ph_draw_recents(void){
     if(rec_cur < 0) rec_cur = 0;
     if(rec_cur > n - 1) rec_cur = n > 0 ? n - 1 : 0;
 
-    /* background: the frosted Glass look when Glass is on, otherwise a solid dark sheet */
-    if(!ui_glass_panel(0, STATUS_H, sw, sh - STATUS_H, 0))
+    /* background: the home screen blurred; without the memory for that, glass or a dark sheet */
+    if(bd_ready()) bd_draw(STATUS_H, (int)sh, 256);
+    else if(!ui_glass_panel(0, STATUS_H, sw, sh - STATUS_H, 0))
         ui_fill((rect_t){ 0, STATUS_H, sw, sh - STATUS_H }, 0x0B1219);
     ui_text((sw - ui_text_w("Open apps", 2)) / 2, STATUS_H + 22, "Open apps", C_TEXT, 2);
 
@@ -169,24 +199,22 @@ void ph_draw_recents(void){
         if(cx + cw <= 2 || cx >= (int)sw - 2) continue;            /* fully off screen */
         int a = recent_app_k(k), center = (k == rec_cur);
         u32 body = center ? 0x273440 : 0x1A2430;
+        int top0 = top;
+        if(a == rec_lift_app) top -= rec_lift;                    /* on its way off the top */
         int vx0 = cx < 0 ? 0 : cx, vx1 = cx + cw > (int)sw ? (int)sw : cx + cw;
-        /* card body: rounded when fully on screen, a clamped fill when it peeks off the left edge */
-        if(cx >= 0 && cx + cw <= (int)sw){
-            ui_rrect((u32)(cx + 3), (u32)(top + 5), (u32)cw, (u32)ch, 18, C_SHADOW);
-            ui_rrect((u32)cx, (u32)top, (u32)cw, (u32)ch, 18, body);
-        } else {
-            fb_fill_rect((u32)vx0, (u32)top, (u32)(vx1 - vx0), (u32)ch, body);
-        }
+        ui_rrect((u32)(cx + 3), (u32)(top + 5), (u32)cw, (u32)ch, 18, C_SHADOW);
+        ui_rrect((u32)cx, (u32)top, (u32)cw, (u32)ch, 18, body);
         /* the live preview, clipped to the visible part of the card */
-        fb_set_clip((u32)vx0, (u32)(top + 40), (u32)(vx1 - vx0), (u32)(ch - 48));
+        int ct = top + 40 < STATUS_H ? STATUS_H : top + 40, cb = top + ch - 8;
+        fb_set_clip((u32)vx0, (u32)ct, (u32)(vx1 - vx0), cb > ct ? (u32)(cb - ct) : 0);
         draw_thumb(a, (rect_t){ (u32)(cx + 8), (u32)(top + 40), (u32)(cw - 16), (u32)(ch - 48) });
         fb_clear_clip();
-        /* header + accent edge (only when the card's left edge is on screen) */
-        if(cx >= 0){
+        {                                                          /* header + accent edge */
             if(center) ui_fill((rect_t){ (u32)cx, (u32)top, (u32)cw, 3 }, ui_accent());
             ui_icon_scaled(ui_apps[a]->icon, (u32)(cx + 12), (u32)(top + 8), 24, ui_accent());
             ui_text((u32)(cx + 44), (u32)(top + 11), ui_apps[a]->name, center ? C_TEXT : C_MUTED, 2);
         }
+        top = top0;
     }
     /* page dots + hint */
     int dotw = n * 14, dy = (int)sh - 34;
@@ -213,17 +241,86 @@ static int app_home_visible(int a){
 }
 static int ph_nhome(void){ int n = 0; for(int a = 0; a < ui_app_count(); a++) if(app_home_visible(a)) n++; return n; }
 static int ph_homeapp(int k){ for(int a = 0, i = 0; a < ui_app_count(); a++){ if(!app_home_visible(a)) continue; if(i++ == k) return a; } return -1; }
+
+/* The home screen is horizontal pages of a grid. Widgets take several cells, the folder and
+ * each app one; everything goes into the first place it fits, widgets first. scroll /
+ * scroll_tgt are the pixel offset of the pages: page p sits at x = p * sw - scroll. */
+enum { IT_PHAPP, IT_PHWIDGET, IT_PHFOLDER };
+#define MAXIT   64
+#define MAXCOLS 6
+#define MAXROWS 8
+typedef struct { u8 kind, id, page, col, row, w, h; } item_p;
+static item_p it[MAXIT];
+static int nit = 0, npage = 1;
+
+static int cols(void){ return (int)sw >= 760 ? 6 : 4; }
+static int rows(void){
+    int r = ((int)sh - GRID_Y - DOCK_H - NAV_H - 24) / CELL_H;
+    return r < 2 ? 2 : r > MAXROWS ? MAXROWS : r;
+}
+static int in_dock(int a){
+    for(int i = 0; i < UI_PH_DOCK; i++) if(ui_prefs.ph_dock[i] == a) return 1;
+    return 0;
+}
+/* the small tools live together in one folder */
+static int in_folder(int a){
+    int c = ui_apps[a]->icon;
+    return c == UI_ICO_CALC || c == UI_ICO_CLOCK || c == UI_ICO_NOTES || c == UI_ICO_TERM || c == UI_ICO_TASKS;
+}
+static int folder_app(int k){
+    for(int a = 0, i = 0; a < ui_app_count(); a++){
+        if(!app_home_visible(a) || !in_folder(a) || in_dock(a)) continue;
+        if(i++ == k) return a;
+    }
+    return -1;
+}
+static int folder_count(void){ int n = 0; while(folder_app(n) >= 0) n++; return n; }
+
+static void place_item(u8 *used, int kind, int id, int w, int h){      /* used: pages x rows x cols */
+    int nc = cols(), nr = rows();
+    if(nit >= MAXIT) return;
+    if(w > nc) w = nc;
+    if(h > nr) h = nr;
+    for(int pg = 0; pg < 8; pg++)
+        for(int r = 0; r + h <= nr; r++)
+            for(int c = 0; c + w <= nc; c++){
+                int free_ = 1;
+                for(int y = 0; y < h; y++) for(int x = 0; x < w; x++)
+                    if(used[(pg * MAXROWS + r + y) * MAXCOLS + c + x]) free_ = 0;
+                if(!free_) continue;
+                for(int y = 0; y < h; y++) for(int x = 0; x < w; x++) used[(pg * MAXROWS + r + y) * MAXCOLS + c + x] = 1;
+                it[nit++] = (item_p){ (u8)kind, (u8)id, (u8)pg, (u8)c, (u8)r, (u8)w, (u8)h };
+                if(pg + 1 > npage) npage = pg + 1;
+                return;
+            }
+}
+
+static void layout(void){
+    static u8 used[8 * MAXROWS * MAXCOLS];
+    for(u32 i = 0; i < sizeof used; i++) used[i] = 0;
+    nit = 0; npage = 1;
+    u32 m = phw_mask();
+    for(int w = 0; w < PHW_N; w++){
+        if(!(m & (1u << w))) continue;
+        int c, r;
+        phw_span(w, &c, &r);
+        place_item(used, IT_PHWIDGET, w, c, r);
+    }
+    int grouped = folder_count() >= 2;
+    if(grouped) place_item(used, IT_PHFOLDER, 0, 1, 1);
+    for(int a = 0; a < ui_app_count(); a++)
+        if(app_home_visible(a) && !in_dock(a) && !(grouped && in_folder(a))) place_item(used, IT_PHAPP, a, 1, 1);
+}
+
 /* Changes when the home screen would look different, so the glass backdrop behind the
  * dock is built again (which page is showing, how many apps are on it). */
-u32 ph_home_sig(void){ return (u32)ph_nhome() * 131u + (u32)scroll * 7u + (u32)ui_accent_index(); }
-
-/* The home screen is horizontal pages of GRID_COLS x N icons. scroll / scroll_tgt are the pixel
- * offset of the pages: page p sits at x = p * sw - scroll, and a sideways swipe moves one page. */
-static int per_page(void){
-    int r = ((int)sh - GRID_Y - DOCK_H - NAV_H - 24) / CELL_H; if(r < 1) r = 1;
-    return r * GRID_COLS;
+u32 ph_home_sig(void){
+    static int rest = 0;
+    if(gest != G_PAGES && scroll == scroll_tgt) rest = scroll;
+    return (u32)ph_nhome() * 131u + (u32)rest * 7u + (u32)ui_accent_index() + phw_mask() * 1009u;
 }
-static int pages(void){ int pp = per_page(), n = ph_nhome(); int p = (n + pp - 1) / pp; return p < 1 ? 1 : p; }
+
+static int pages(void){ layout(); return npage; }
 static void clamp_scroll(void){
     scroll_max = (pages() - 1) * (int)sw;
     if(scroll_tgt < 0) scroll_tgt = 0;
@@ -232,21 +329,23 @@ static void clamp_scroll(void){
     if(scroll > scroll_max) scroll = scroll_max;
 }
 
-static int cell_x(int i){                           /* signed: a cell of another page is off screen */
-    int pp = per_page(), pg = i / pp, col = (i % pp) % GRID_COLS;
-    return col * ((int)sw / GRID_COLS) + pg * (int)sw - scroll;
+static int item_x(const item_p *p){                 /* signed: an item of another page is off screen */
+    return p->col * ((int)sw / cols()) + p->page * (int)sw - scroll;
 }
-static rect_t grid_cell(int i){
-    int pp = per_page(), row = (i % pp) / GRID_COLS;
-    int w = (int)sw / GRID_COLS;
-    return (rect_t){ (u32)cell_x(i), (u32)(GRID_Y + row * CELL_H), (u32)w, CELL_H };
+static int item_visible(const item_p *p){ int x = item_x(p), w = p->w * ((int)sw / cols()); return x > -w && x < (int)sw; }
+static rect_t item_rect(const item_p *p){
+    return (rect_t){ (u32)item_x(p), (u32)(GRID_Y + p->row * CELL_H), (u32)(p->w * ((int)sw / cols())), (u32)(p->h * CELL_H) };
 }
-static int cell_visible(int i){ int x = cell_x(i), w = (int)sw / GRID_COLS; return x > -w && x < (int)sw; }
+static rect_t widget_rect(const item_p *p){        /* with a margin inside its cells */
+    rect_t r = item_rect(p);
+    return (rect_t){ r.x + 8, r.y + 4, r.w - 16, r.h - 14 };
+}
+static rect_t search_rect(void){ return (rect_t){ 16, STATUS_H + 10, sw - 32, SEARCH_H }; }
 static rect_t dock_rect(void){ return (rect_t){ 16, sh - DOCK_H - NAV_H - 8, sw - 32, DOCK_H }; }
 static rect_t dock_icon(int i, int n){
     rect_t d = dock_rect();
-    int step = n > 0 ? (int)d.w / n : (int)d.w, size = 48;
-    return (rect_t){ d.x + (u32)(i * step + (step - size) / 2), d.y + 12, size, size };
+    int step = n > 0 ? (int)d.w / n : (int)d.w, size = 56;
+    return (rect_t){ d.x + (u32)(i * step + (step - size) / 2), d.y + 10, size, size };
 }
 /* The dock holds app indices, not icons: slot i shows ui_apps[ph_dock[i]]->icon and opens
  * that same app. Empty slots are skipped, so a dock of three is centred like a dock of four. */
@@ -275,20 +374,41 @@ static rect_t kbd_btn(void){ return (rect_t){ sw - 72, STATUS_H + 8, 56, 40 }; }
 
 /* ---- the app drawer: every app the home screen may show, A to Z ---- */
 static int dr_cols(void){ return sw >= 560 ? 4 : 3; }
-static int dr_top(void){ return STATUS_H + 72; }
+static int dr_top(void){ return STATUS_H + 88; }
 static int dr_cellw(void){ return (int)sw / dr_cols(); }
 static int dr_cellh(void){ return 116; }
-static int dr_count(void){ return ph_nhome(); }
+static int contains(const char *name, const char *q){
+    for(; ; name++){
+        int i = 0;
+        while(q[i]){
+            char a = name[i], b = q[i];
+            if(a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if(b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if(a != b) break;
+            i++;
+        }
+        if(!q[i]) return 1;
+        if(!*name) return 0;
+    }
+}
+static int dr_match(int k){                       /* the k-th app the search field lets through */
+    for(int i = 0, n = 0; i < ph_nhome(); i++){
+        int a = ph_homeapp(i);
+        if(contains(ui_apps[a]->name, query) && n++ == k) return a;
+    }
+    return -1;
+}
+static int dr_count(void){ int n = 0; while(dr_match(n) >= 0) n++; return n; }
 /* the apps in the drawer, sorted by name (the home grid keeps the registry's order) */
 static int dr_app(int k){
     int n = dr_count();
     if(k < 0 || k >= n) return -1;
     /* selection sort by name, done by counting how many names come before each app */
     for(int i = 0; i < n; i++){
-        int a = ph_homeapp(i), before = 0;
+        int a = dr_match(i), before = 0;
         for(int j = 0; j < n; j++){
             if(j == i) continue;
-            int b = ph_homeapp(j);
+            int b = dr_match(j);
             const char *x = ui_apps[a]->name, *y = ui_apps[b]->name;
             int cmp = 0;
             for(int c = 0; !cmp; c++){
@@ -318,6 +438,81 @@ static int dr_at(int x, int y){
     return -1;
 }
 
+static rect_t dr_field(void){ return (rect_t){ 16, STATUS_H + 16, sw - 32, 52 }; }
+static rect_t web_row(void){                       /* under the matches, once something is typed */
+    int n = dr_count(), r = (n + dr_cols() - 1) / dr_cols();
+    return (rect_t){ 16, (u32)(dr_top() + r * dr_cellh() - dr_scroll), sw - 32, 56 };
+}
+static int dr_h(void){ return (int)sh - STATUS_H; }
+static void drawer_open(int typing){
+    if(!dr_pos){ dr_scroll = 0; query[0] = 0; }
+    drawer = 1; folder = 0; folder_t = 0; dr_v = 0;
+    if(!ui_anim_on) dr_pos = dr_h();
+    if(typing) osk_show(1);
+    home_dirty = 1; gui_damage_all();
+}
+static void drawer_close(void){                      /* slides away */
+    drawer = 0; dr_v = 0;
+    if(!ui_anim_on) dr_pos = 0;
+    osk_show(0);
+    home_dirty = 1; gui_damage_all();
+}
+static void drawer_gone(void){                       /* at once: something else takes the screen */
+    drawer_close();
+    dr_pos = 0;
+}
+int ph_drawer_full(void){ return drawer && dr_pos >= dr_h(); }
+static void web_search(void){
+    int b = -1;
+    for(int a = 0; a < ui_app_count(); a++) if(ui_apps[a]->icon == UI_ICO_BROWSER) b = a;
+    if(b >= 0) browser_open_text(query);
+}
+static int browser_app(void){
+    for(int a = 0; a < ui_app_count(); a++) if(ui_apps[a]->icon == UI_ICO_BROWSER) return a;
+    return -1;
+}
+
+/* A key while the search is up: -1 not ours, 0 used, 100 + app to open it. */
+int ph_drawer_key(int c){
+    if(!drawer || win_top_app() >= 0) return -1;
+    u32 n = ui_len(query);
+    if(c == 27){ drawer_close(); return 0; }
+    if(c == '\n' || c == '\r'){
+        int a = query[0] ? dr_app(0) : -1;
+        if(a < 0 && query[0]){ web_search(); a = browser_app(); }
+        if(a < 0) return 0;
+        drawer_gone();
+        return a + 100;
+    }
+    if(c == '\b' || c == 0x7F){ if(n) query[n - 1] = 0; }
+    else if(c >= 32 && c < 127 && n + 1 < sizeof query){ query[n] = (char)c; query[n + 1] = 0; }
+    else return 0;
+    dr_scroll = 0;
+    gui_damage_all();
+    return 0;
+}
+
+static rect_t folder_box(void){
+    int n = folder_count(), r = (n + 2) / 3;
+    u32 w = 3 * 120 + 24, h = (u32)(56 + r * CELL_H + 8);
+    return (rect_t){ (sw - w) / 2, (sh - h) / 2, w, h };
+}
+static rect_t folder_cell(int k){
+    rect_t b = folder_box();
+    return (rect_t){ b.x + 12 + (u32)(k % 3) * 120, b.y + 52 + (u32)(k / 3) * CELL_H, 120, CELL_H };
+}
+
+/* where the folder's tile is on the home screen: the folder grows out of it */
+static rect_t folder_icon_rect(void){
+    layout();
+    for(int k = 0; k < nit; k++){
+        if(it[k].kind != IT_PHFOLDER) continue;
+        rect_t c = item_rect(&it[k]);
+        return (rect_t){ c.x + (c.w - HOME_ICO) / 2, c.y + 8, HOME_ICO, HOME_ICO };
+    }
+    return folder_box();
+}
+
 /* ---- hit testing: app index, or one of the shell actions ---- */
 int ph_hit(int x, int y){
     int top = win_top_app();
@@ -332,16 +527,20 @@ int ph_hit(int x, int y){
         int a = dock_app(i);
         if(a >= 0) return a;
     }
-    /* Only the icon tile and its label are tappable; the rest of a grid cell is blank. */
-    int nh = ph_nhome();
-    for(int k = 0; k < nh; k++){
-        if(!cell_visible(k)) continue;
-        rect_t c = grid_cell(k);
-        int size = 64;
-        u32 ix = c.x + (c.w - size) / 2, iy = c.y + 10;
-        rect_t tile = { ix, iy, size, size };
-        rect_t label = { c.x, iy + size + 6, c.w, 28 };
-        if(ui_contains(tile, x, y) || ui_contains(label, x, y)) return ph_homeapp(k);
+    if(win_top_app() >= 0) return PH_NONE;
+    if(ui_contains(search_rect(), x, y)) return PH_SEARCH;
+    layout();
+    for(int k = 0; k < nit; k++){
+        const item_p *p = &it[k];
+        if(!item_visible(p)) continue;
+        if(p->kind == IT_PHWIDGET){
+            if(ui_contains(widget_rect(p), x, y)) return PH_WIDGET - p->id;
+            continue;
+        }
+        /* only the icon and its name are tappable */
+        rect_t c = item_rect(p);
+        rect_t hot = { c.x + (c.w - HOME_ICO - 20) / 2, c.y + 4, HOME_ICO + 20, HOME_ICO + 34 };
+        if(ui_contains(hot, x, y)) return p->kind == IT_PHFOLDER ? PH_FOLDER : p->id;
     }
     return PH_NONE;
 }
@@ -351,136 +550,425 @@ int ph_hit(int x, int y){
 int ph_press(int x, int y, u64 now, int top_app){
     (void)now;
     if(ph_locked()) return 1;
-    if(drawer) return 1;                                     /* the drawer decides on release */
+    if(drawer || folder || dr_pos || folder_t || hg_app >= 0) return 1;     /* decided as the finger moves */
     int h = ph_hit(x, y);
     if(top_app >= 0) return h == PH_BACK || h == PH_KBD;     /* back and keyboard toggle belong to the shell */
-    if(h == PH_BACK || h == PH_NOTIF || h >= 0) return 1;
+    if(h != PH_NONE) return 1;
     return y >= STATUS_H;                     /* empty home: consume it, nothing to do */
 }
 
-enum { PH_A_NONE = 0, PH_A_HOME, PH_A_NOTIF, PH_A_BACK, PH_A_SCROLL, PH_A_KBD };
+enum { PH_A_NONE = 0, PH_A_HOME, PH_A_NOTIF, PH_A_BACK, PH_A_SCROLL, PH_A_KBD, PH_A_PULL, PH_A_HOME_DONE };
 
-/* Swipe up from the nav bar goes home; down from the status bar opens notifications;
- * swiping over the grid scrolls it. Returns the action to take. */
-int ph_update(int x, int y, int down, u64 now, int top_app){
+/* Every widget does something when tapped. */
+static int widget_tap(int w){
+    int want_icon = w == PHW_CLOCK || w == PHW_CALENDAR ? UI_ICO_CLOCK : w == PHW_NOTES ? UI_ICO_NOTES : UI_ICO_SETTINGS;
+    if(w == PHW_WEATHER && wx_city()[0]){ wx_refresh(); return PH_A_SCROLL; }
+    if(w == PHW_WEATHER) ui_settings_page(3);          /* Widgets (apps/settings.c) */
+    else if(w == PHW_NETWORK) ui_settings_page(6);     /* Network */
+    else if(w == PHW_SYSTEM) ui_settings_page(7);      /* About phone */
+    for(int a = 0; a < ui_app_count(); a++) if(ui_apps[a]->icon == want_icon) return a + 100;
+    return PH_A_SCROLL;
+}
+
+int ph_grab_y(void){ return grab_y; }
+int ph_card_active(void){ return hg_app >= 0; }
+
+/* ---- what the blurred background is behind ---- */
+int ph_plain(void){ return !recents && !dr_pos && !folder_t && hg_app < 0; }
+int ph_covers(void){ return (dr_pos || folder_t) && win_top_app() < 0 && bd_ready(); }
+int ph_scene(void){
+    if(ph_locked() || phone_call_wants_screen()) return BD_NONE;
+    if(!ph_plain()) return BD_HOME;
+    if(pn_which()) return win_top_app() >= 0 ? win_top_app() : BD_HOME;
+    return BD_NONE;
+}
+int ph_card_strength(void){          /* the smaller the app gets, the clearer the home behind it */
+    int t = ((int)hg_now.w - (int)sw / 4) * 256 / ((int)sw / 2);
+    return t < 0 ? 0 : t > 256 ? 256 : t;
+}
+
+static void recents_open(u64 now){
+    recents = 1; rec_cur = 0;
+    rec_scroll = rec_from = rec_tgt = 0;
+    rec_anim = ui_anim_on ? 0 : 256;            /* slide starts at the bottom */
+    rec_opening = ui_anim_on;                   /* the slide clock starts after the first frame warms the previews */
+    rec_t0 = rec_open_t0 = now;
+    rec_gen++;                                  /* refresh every preview for this session */
+    rec_lift = rec_lift_to = 0; rec_lift_app = -1;
+    drawer_gone(); folder = 0; folder_t = 0; hg_app = -1;
+}
+
+/* a picture of the app as it is now, to shrink under the finger */
+static int card_take(int a){
+    if(sw * sh > hg_cap){
+        int save = heap_owner; heap_owner = 0;
+        u32 *p = kmalloc(sw * sh * 4);
+        heap_owner = save;
+        if(!p) return -1;
+        if(hg_px) kfree(hg_px);
+        hg_px = p; hg_cap = sw * sh;
+    }
+    for(u32 i = 0; i < sw * sh; i++) hg_px[i] = 0x141B22;
+    fb_target(hg_px, sw, sh);
+    rect_t body = win_body(a);
+    fb_set_clip(body.x, body.y, body.w, body.h);
+    ui_app_enter(a);
+    ui_apps[a]->draw(body, 0);
+    ui_app_leave();
+    fb_clear_clip();
+    ph_draw_app_bar(a);
+    fb_target_screen();
+    return 0;
+}
+
+static rect_t card_full(void){ return (rect_t){ 0, STATUS_H, sw, sh - STATUS_H }; }
+static void card_follow(int x, int y){
+    int up = py - y;
+    if(up < 0) up = 0;
+    int p = up * 256 / ((int)sh * 55 / 100);
+    if(p > 256) p = 256;
+    int scale = 256 - p * 150 / 256;
+    int w = (int)sw * scale / 256, h = ((int)sh - STATUS_H) * scale / 256;
+    int left = ((int)sw - w) / 2 + (x - px) * 2 / 3;
+    int top = (int)sh - up * 3 / 4 - h;
+    if(top < STATUS_H) top = STATUS_H;
+    hg_now = (rect_t){ (u32)left, (u32)top, (u32)w, (u32)h };
+}
+
+/* The finger has moved far enough to say what it is doing. */
+static int classify(int x, int y, u64 now, int top_app){
     (void)now;
-    clamp_scroll();
+    int dx = x - px, dy = y - py;
+    int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+    int low = py >= (int)sh - NAV_H - 34;
+    if(py < STATUS_H + 20 && dy > 0 && ady > adx && !folder && !recents) return G_NOTIF;
+    if(recents){
+        if(adx > ady){ g_from = rec_scroll; return G_REC_H; }
+        if(dy < 0 && recent_press_app >= 0){ rec_lift_app = recent_press_app; rec_lift = rec_lift_to = 0; return G_REC_UP; }
+        return G_REC_DOWN;
+    }
+    if(folder || folder_t){
+        if(dy > 0 && ady > adx){ g_from = folder_t; return G_FOLDER; }
+        if(low && dy < 0) folder = 0;
+        return G_DONE;
+    }
+    if(top_app >= 0){
+        if(px < 28 && dx > 0 && adx > ady){ gui_touch_cancel(); back_y = py; return G_BACK; }
+        if(low && dy < 0 && ady >= adx && card_take(top_app) == 0){
+            gui_touch_cancel();
+            osk_show(0);
+            hg_app = top_app; hg_end = 0; hg_now = card_full();
+            return G_HOME;
+        }
+        return G_DONE;
+    }
+    if(drawer || dr_pos){
+        if(ady < adx) return G_DONE;
+        g_from = dr_pos; g_list = dr_scroll; return G_SHEET;
+    }
+    if(dy < 0 && ady > adx){                    /* up over the home screen: the app list comes with the finger */
+        dr_scroll = 0; query[0] = 0;
+        g_from = 0; g_list = 0; return G_SHEET;
+    }
+    if(adx >= ady && py > STATUS_H + 24 && py < (int)sh - DOCK_H - NAV_H){ g_from = scroll; return G_PAGES; }
+    return G_DONE;
+}
+
+static void gesture_move(int x, int y){
+    int dx = x - px, dy = y - py;
+    if(gest == G_SHEET){
+        /* one line: first the sheet comes up, then the list inside it scrolls */
+        int u = g_from + g_list - dy, H = dr_h();
+        if(u <= H){ dr_pos = u < 0 ? 0 : u; dr_scroll = 0; }
+        else { dr_pos = H; dr_scroll = u - H > dr_max ? dr_max : u - H; }
+    }
+    else if(gest == G_PAGES){
+        int v = g_from - dx;
+        if(v < 0) v /= 3;                       /* past the first or last page it drags its feet */
+        else if(v > scroll_max) v = scroll_max + (v - scroll_max) / 3;
+        scroll = v;
+    }
+    else if(gest == G_FOLDER){
+        int t = g_from - (dy * 256 / 220);
+        folder_t = t < 0 ? 0 : t > 256 ? 256 : t;
+    }
+    else if(gest == G_BACK) back_x = dx < 0 ? 0 : dx > 96 ? 96 : dx;
+    else if(gest == G_HOME) card_follow(x, y);
+    else if(gest == G_REC_H){
+        int end = (recent_count() - 1) * rec_step(), v = g_from - dx;
+        if(end < 0) end = 0;
+        if(v < 0) v /= 3;
+        else if(v > end) v = end + (v - end) / 3;
+        rec_scroll = rec_from = rec_tgt = v;
+    }
+    else if(gest == G_REC_UP) rec_lift = rec_lift_to = dy < 0 ? -dy : 0;
+    else return;
+    home_dirty = 1;
+}
+
+/* the page (or card) to settle on: the one a flick points to, otherwise the nearest */
+static int settle(int at, int step, int v, int count){
+    int page = at < 0 ? 0 : (at + step / 2) / step;
+    if(v < -FLICK) page = at < 0 ? 0 : at / step + 1;
+    else if(v > FLICK) page = at <= 0 ? 0 : (at + step - 1) / step - 1;
+    if(page > count - 1) page = count - 1;
+    return page < 0 ? 0 : page;
+}
+
+static int gesture_end(int x, int y, u64 now){
+    int vx, vy, dx = x - px, dy = y - py;
+    gui_velocity(&vx, &vy);
+    int rested = gui_still_ticks() >= HOLD_TICKS;
+    int low = py >= (int)sh - NAV_H - 34;
+    home_dirty = 1; gui_damage_all();
+    if(gest == G_SHEET){
+        int H = dr_h();
+        if(low && g_from == 0 && rested && -dy > 50){ recents_open(now); return PH_A_SCROLL; }
+        if(dr_pos < H){
+            int open = vy < -FLICK ? 1 : vy > FLICK ? 0 : g_from < H / 2 ? dr_pos > H / 4 : dr_pos > H * 3 / 4;
+            if(open) drawer_open(0); else drawer_close();
+        } else {
+            drawer = 1;
+            if(vy > FLICK || vy < -FLICK){ dr_v = -vy * 64 / 10; dr_acc = 0; }
+        }
+    }
+    else if(gest == G_PAGES){
+        layout();
+        scroll_tgt = settle(scroll, (int)sw, vx, npage) * (int)sw;
+    }
+    else if(gest == G_FOLDER) folder = vy > FLICK ? 0 : vy < -FLICK ? 1 : folder_t > 150;
+    else if(gest == G_BACK){ if(dx > 70) return PH_A_BACK; }
+    else if(gest == G_HOME){
+        if(rested && -dy > 50){ recents_open(now); return PH_A_SCROLL; }
+        int home = vy < -FLICK ? 1 : vy > FLICK ? 0 : -dy > (int)sh / 5;
+        if(home){
+            hg_end = 1;
+            hg_to = (rect_t){ sw / 2 - sw / 16, sh - DOCK_H - NAV_H, sw / 8, (sh - STATUS_H) / 8 };
+            if(!ui_anim_on) hg_app = -1;
+            return PH_A_HOME_DONE;
+        }
+        hg_end = 2; hg_to = card_full();
+        if(!ui_anim_on) hg_app = -1;
+    }
+    else if(gest == G_REC_H){
+        rec_cur = settle(rec_scroll, rec_step(), vx, recent_count());
+        rec_from = rec_scroll; rec_tgt = rec_cur * rec_step(); rec_t0 = now;      /* ph_tick glides it */
+    }
+    else if(gest == G_REC_UP)
+        rec_lift_to = (vy < -FLICK || (vy <= FLICK && rec_lift > rec_cardh() / 4)) ? (int)sh : 0;
+    else if(gest == G_REC_DOWN){ if(dy > 60) recents = 0; }
+    return PH_A_SCROLL;
+}
+
+/* A finger on something that is still gliding takes hold of it; nothing is tapped. */
+static int catch_moving(int x, int y){
+    (void)x;
+    if(recents){
+        if(rec_scroll == rec_tgt) return G_NONE;
+        g_from = rec_scroll; rec_from = rec_tgt = rec_scroll;
+        return G_REC_H;
+    }
+    if(win_top_app() >= 0) return G_NONE;
+    int H = dr_h();
+    if(dr_v || (dr_pos > 0 && dr_pos < H && y >= STATUS_H + H - dr_pos)){
+        dr_v = 0;
+        g_from = dr_pos; g_list = dr_scroll; return G_SHEET;
+    }
+    if(folder_t > 0 && folder_t < 256){ g_from = folder_t; return G_FOLDER; }
+    if(!drawer && !folder && scroll != scroll_tgt && y > STATUS_H + 24 && y < (int)sh - DOCK_H - NAV_H){
+        g_from = scroll; return G_PAGES;
+    }
+    return G_NONE;
+}
+
+/* Swipe up from the strip goes home; down from the status bar pulls the notifications;
+ * swiping over the home screen turns its pages or brings up the app list. Returns the
+ * action to take. */
+int ph_update(int x, int y, int down, u64 now, int top_app){
+    if(gest != G_PAGES) clamp_scroll();
     int action = PH_A_NONE;
     static u64 last_t = 0;
-    if(down && px >= 0 && now - last_t > 80){ px = py = -1; pending = PH_NONE; }
+    if(down && px >= 0 && now - last_t > 80){ px = py = -1; pending = PH_NONE; gest = G_NONE; }
     if(down) last_t = now;
     if(down && px < 0){
-        px = x; py = y; swiping = 0; press_at = now;
+        px = x; py = y; swiping = 0; press_at = now; gest = G_NONE;
         pending = ph_hit(x, y);
         recent_press_app = recents ? recent_at(x, y) : -1;
+        if(hg_app >= 0 && hg_end) hg_app = -1;                    /* the last card is done with */
+        if(!ph_locked()){
+            gest = catch_moving(x, y);
+            if(gest != G_NONE) swiping = 1;
+        }
     }
     if(down && px >= 0){
         int d = (x > px ? x - px : px - x) + (y > py ? y - py : py - y);
         if(d > 8) swiping = 1;
     }
     if(ph_locked()){                             /* the lock screen and the first-boot setup own every touch */
+        gest = G_NONE;
         if(lk_setup_active() || lk_auth_active()){
             if(lk_input(x, y, down, now)){ locked = 0; home_dirty = 1; gui_damage_all(); action = PH_A_SCROLL; }
             if(!down){ px = py = -1; swiping = 0; pending = PH_NONE; }
             return action;
         }
-        if(!down && px >= 0){                    /* the cover: swipe up to unlock, or to the PIN / pattern / password page */
-            if(y - py < -80){
+        if(down && px >= 0 && swiping){          /* the cover goes up and down with the finger */
+            int off = py - y < 0 ? 0 : py - y;
+            if(off != lock_off){ lock_off = off; home_dirty = 1; }
+        }
+        if(!down && px >= 0){                    /* far enough, or flicked: unlock, or the PIN / pattern / password page */
+            int vx, vy;
+            gui_velocity(&vx, &vy);
+            if(py - y > 80 && vy <= FLICK){
                 if(lk_method() == 0){ locked = 0; home_dirty = 1; }
                 else lk_begin_auth();
+                lock_off = 0;
                 gui_damage_all(); action = PH_A_SCROLL;
             }
             px = py = -1; swiping = 0; pending = PH_NONE;
         }
         return action;
     }
-    if(!down && px >= 0){
-        int dx = x - px, dy = y - py;
-        int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
-        if(recents){
-            if(recent_press_app >= 0 && dy < -60 && ady > adx){
-                win_close_app(recent_press_app);            /* flick a card up: close it, stay in the overview */
-                int m = recent_count();
-                if(m == 0) recents = 0; else if(rec_cur > m - 1) rec_cur = m - 1;
-                rec_from = rec_scroll; rec_tgt = rec_cur * rec_step(); rec_t0 = now;
-            }
-            else if(swiping && adx > 36 && adx >= ady){
-                int m = recent_count();                     /* swipe sideways: next / previous card */
-                rec_cur += dx < 0 ? 1 : -1;
-                if(rec_cur < 0) rec_cur = 0; else if(rec_cur > m - 1) rec_cur = m - 1;
-                rec_from = rec_scroll; rec_tgt = rec_cur * rec_step(); rec_t0 = now;   /* ph_tick glides it */
-            }
-            else if(dy > 60 && ady > adx) recents = 0;       /* swipe down: leave the overview */
-            else if(!swiping){
-                if(recent_press_app >= 0) win_focus(recent_press_app);   /* tap a card: open it */
-                recents = 0;
-            }
-            action = PH_A_SCROLL; gui_damage_all();
+    if(px < 0) return action;
+
+    /* what is the finger doing? (also for a swipe so quick that it lifted at once) */
+    if(gest == G_NONE && swiping){
+        gest = classify(x, y, now, top_app);
+        if(gest == G_NOTIF){
+            grab_y = py;
+            px = py = -1; swiping = 0; pending = PH_NONE; gest = G_NONE;
+            return PH_A_PULL;
         }
-        else if(drawer){
-            /* the app drawer: tap an app to open it, swipe down (or tap the top) to close */
-            if(dy > 60 && ady > adx){ drawer = 0; home_dirty = 1; action = PH_A_SCROLL; gui_damage_all(); }
-            else if(swiping && ady > 20){
-                dr_scroll -= dy;                    /* drag the grid */
-                if(dr_scroll < 0) dr_scroll = 0;
-                if(dr_scroll > dr_max) dr_scroll = dr_max;
-                action = PH_A_SCROLL; gui_damage_all();
-            }
-            else if(!swiping){
-                int a = dr_at(x, y);
-                if(a >= 0){ drawer = 0; home_dirty = 1; action = a + 100; }
-                else if(y < dr_top() - 20){ drawer = 0; home_dirty = 1; action = PH_A_SCROLL; }
-                gui_damage_all();
-            }
-        }
-        else if(top_app >= 0 && px < 28 && dx > 70 && adx > ady * 2) action = PH_A_BACK;   /* edge swipe: back */
-        else if(py >= (int)sh - NAV_H - 34 && dy < -50){
-            /* Up from the gesture strip. Letting go at once means "go home" (or, on home,
-             * "show me every app"); holding on before letting go opens the overview, which
-             * is how a phone tells the two apart. */
-            int held_on = (now - press_at) >= HOLD_TICKS;
-            if(held_on){
-                recents = 1; rec_cur = 0;
-                rec_scroll = rec_from = rec_tgt = 0;
-                rec_anim = ui_anim_on ? 0 : 256;        /* slide starts at the bottom */
-                rec_opening = ui_anim_on;               /* the slide clock starts after the first frame warms the previews */
-                rec_t0 = rec_open_t0 = now;
-                rec_gen++;                              /* refresh every preview for this session */
-                drawer = 0;
-            } else if(top_app >= 0){
-                action = PH_A_HOME;
-            } else {
-                drawer = 1; dr_scroll = 0;
-            }
-            if(action == PH_A_NONE) action = PH_A_SCROLL;
-            home_dirty = 1;
-            gui_damage_all();
-        }
-        else if(py < STATUS_H + 20 && dy > 50) action = PH_A_NOTIF;
-        else if(pending == PH_NOTIF && !swiping && px < 110){        /* tap the clock: lock the phone */
-            locked = 1; lk_cover(); recents = 0; home_dirty = 1; gui_damage_all(); action = PH_A_SCROLL;
-        }
-        else if(pending == PH_BACK && !swiping) action = PH_A_BACK;
-        else if(pending == PH_KBD && !swiping && top_app >= 0) action = PH_A_KBD;
-        else if(top_app < 0 && swiping && dy < -70 && ady > adx * 2 && py > STATUS_H + 40){
-            drawer = 1; dr_scroll = 0;              /* swipe up over the home screen: every app */
-            home_dirty = 1; action = PH_A_SCROLL; gui_damage_all();
-        }
-        else if(top_app < 0 && swiping && adx > 40 && adx > ady && py > STATUS_H + 24 && py < (int)sh - DOCK_H){
-            int pg = (scroll_tgt + (int)sw / 2) / (int)sw;        /* sideways swipe: next / previous home page */
-            pg += dx < 0 ? 1 : -1;
-            scroll_tgt = pg * (int)sw; clamp_scroll(); action = PH_A_SCROLL;
-        }
-        else if(!swiping && pending >= 0 && py >= STATUS_H && top_app < 0){
-            action = pending + 100;             /* 100 + the app index */
-        }
-        px = py = -1; swiping = 0; pending = PH_NONE;
     }
+    {
+        static int lx = -1, ly = -1;                    /* a finger held still redraws nothing */
+        if(gest != G_NONE && (x != lx || y != ly || !down)) gesture_move(x, y);
+        lx = down ? x : -1; ly = down ? y : -1;
+    }
+    if(down) return action;
+
+    if(gest != G_NONE){
+        if(gest != G_DONE) action = gesture_end(x, y, now);
+    }
+    /* a tap */
+    else if(recents){
+        if(recent_press_app >= 0) win_focus(recent_press_app);   /* tap a card: open it */
+        recents = 0;
+        action = PH_A_SCROLL; gui_damage_all();
+    }
+    else if(folder){
+        int a = -1;
+        for(int k = 0; k < folder_count(); k++) if(ui_contains(folder_cell(k), x, y)) a = folder_app(k);
+        if(a >= 0){ folder = 0; folder_t = 0; action = a + 100; }
+        else if(!ui_contains(folder_box(), x, y)) folder = 0;
+        if(action == PH_A_NONE) action = PH_A_SCROLL;
+        home_dirty = 1; gui_damage_all();
+    }
+    else if(drawer){
+        int a = dr_at(x, y);
+        if(ui_contains(dr_field(), x, y)){ osk_show(1); action = PH_A_SCROLL; }
+        else if(a >= 0){ drawer_gone(); action = a + 100; }
+        else if(query[0] && ui_contains(web_row(), x, y) && browser_app() >= 0){
+            web_search();
+            drawer_gone();
+            action = browser_app() + 100;
+        }
+        gui_damage_all();
+    }
+    else if(pending == PH_NOTIF && px < 110){                    /* tap the clock: lock the phone */
+        locked = 1; lk_cover(); lock_off = 0; home_dirty = 1; gui_damage_all(); action = PH_A_SCROLL;
+    }
+    else if(pending == PH_BACK) action = PH_A_BACK;
+    else if(pending == PH_KBD && top_app >= 0) action = PH_A_KBD;
+    else if(pending >= 0 && py >= STATUS_H && top_app < 0){
+        action = pending + 100;             /* 100 + the app index */
+    }
+    else if(top_app < 0 && pending == PH_SEARCH){ drawer_open(1); action = PH_A_SCROLL; }
+    else if(top_app < 0 && pending == PH_FOLDER){
+        folder = 1; if(!ui_anim_on) folder_t = 256;
+        home_dirty = 1; action = PH_A_SCROLL; gui_damage_all();
+    }
+    else if(top_app < 0 && pending <= PH_WIDGET){
+        action = widget_tap(PH_WIDGET - pending);
+    }
+    px = py = -1; swiping = 0; pending = PH_NONE; gest = G_NONE;
     return action;
 }
 
+/* one step of an ease-out towards 'to' for each of 'steps' timer ticks */
+static int ease_to(int v, int to, int steps, int least){
+    for(int k = 0; k < steps && v != to; k++){
+        int d = to - v, st = d / 6;
+        if(st > -least && st < least) st = d > 0 ? least : -least;
+        v = (d > 0 ? d <= least : d >= -least) ? to : v + st;
+    }
+    return v;
+}
+
+/* everything that is on its way somewhere without a finger on it */
+static void glide(void){
+    static u64 last = 0;
+    u64 now = timer_ticks();
+    int steps = now - last > 8 ? 8 : (int)(now - last);
+    last = now;
+    if(!ui_anim_on) steps = 4096;
+    if(!steps) return;
+    if(gest != G_SHEET){
+        int to = drawer ? dr_h() : 0;
+        if(dr_pos != to){ dr_pos = ease_to(dr_pos, to, steps, 8); home_dirty = 1; }
+        if(dr_v){
+            for(int k = 0; k < steps && k < 8; k++){
+                dr_acc += dr_v;
+                dr_scroll += dr_acc / 64;
+                dr_acc %= 64;
+                dr_v = dr_v * 244 / 256;
+            }
+            if(dr_scroll < 0){ dr_scroll = 0; dr_v = 0; }
+            if(dr_scroll > dr_max){ dr_scroll = dr_max; dr_v = 0; }
+            if(dr_v > -64 && dr_v < 64) dr_v = 0;
+            home_dirty = 1;
+        }
+    }
+    if(gest != G_PAGES && scroll != scroll_tgt){ scroll = ease_to(scroll, scroll_tgt, steps, 6); home_dirty = 1; }
+    if(gest != G_FOLDER){
+        int to = folder ? 256 : 0;
+        if(folder_t != to){ folder_t = ease_to(folder_t, to, steps, 14); home_dirty = 1; }
+    }
+    if(gest != G_BACK && back_x){ back_x = ease_to(back_x, 0, steps, 8); home_dirty = 1; }
+    if(lock_off && px < 0){ lock_off = ease_to(lock_off, 0, steps, 8); home_dirty = 1; }
+    if(hg_app >= 0 && hg_end){
+        hg_now.x = (u32)ease_to((int)hg_now.x, (int)hg_to.x, steps, 6);
+        hg_now.y = (u32)ease_to((int)hg_now.y, (int)hg_to.y, steps, 6);
+        hg_now.w = (u32)ease_to((int)hg_now.w, (int)hg_to.w, steps, 6);
+        hg_now.h = (u32)ease_to((int)hg_now.h, (int)hg_to.h, steps, 6);
+        if(hg_now.x == hg_to.x && hg_now.y == hg_to.y && hg_now.w == hg_to.w && hg_now.h == hg_to.h) hg_app = -1;
+        home_dirty = 1; gui_damage_all();
+    }
+    if(recents && gest != G_REC_UP && rec_lift_app >= 0){
+        if(rec_lift != rec_lift_to){ rec_lift = ease_to(rec_lift, rec_lift_to, steps, 24); home_dirty = 1; }
+        else if(rec_lift_to){                       /* off the top: the app is closed */
+            win_close_app(rec_lift_app);
+            int m = recent_count();
+            if(m == 0) recents = 0; else if(rec_cur > m - 1) rec_cur = m - 1;
+            rec_from = rec_scroll; rec_tgt = rec_cur * rec_step(); rec_t0 = now;
+            rec_lift = rec_lift_to = 0; rec_lift_app = -1;
+            home_dirty = 1;
+        } else rec_lift_app = -1;
+    }
+}
+
 void ph_tick(void){
-    clamp_scroll();
+    if(gest != G_PAGES) clamp_scroll();
+    if(win_top_app() >= 0){ folder = 0; folder_t = 0; if(dr_pos && !drawer) dr_pos = 0; }
+    glide();
+    {
+        static u64 last_touch = 0;
+        static u32 sig = 0;
+        u64 now = timer_ticks();
+        if(px >= 0) last_touch = now;
+        if(!ph_locked() && !phone_call_wants_screen()) phw_tick(now, win_top_app() < 0 && !drawer && now - last_touch > 300);
+        u32 s2 = phw_sig();
+        if(s2 != sig && win_top_app() < 0){ sig = s2; home_dirty = 1; }
+    }
     /* A call screen shows a running clock and two live audio meters, and the status bar
      * shows the same clock, so the screen has to be repainted without anyone touching it.
      * Ten times a second is enough for both and costs little. */
@@ -489,12 +977,6 @@ void ph_tick(void){
         u64 now = timer_ticks();
         if(now - last_call_frame >= 10){ last_call_frame = now; gui_damage_all(); }
         if(osk_visible()) osk_show(0);           /* nothing on a call screen is typed into */
-    }
-    if(scroll != scroll_tgt){
-        int d = scroll_tgt - scroll, ad = d < 0 ? -d : d;
-        int step = ad / 4; if(step < 24) step = 24; if(step > ad) step = ad;     /* ease out, never overshoot */
-        scroll += d < 0 ? -step : step;
-        home_dirty = 1;
     }
     /* the app overview: time-based ease-out, so it looks the same at any refresh rate */
     if(recents){
@@ -523,29 +1005,53 @@ void ph_tick(void){
 
 void ph_damage(void){ if(home_dirty){ gui_damage_all(); home_dirty = 0; } }
 
-static void icon_tile(int a, rect_t c, int selected){
-    if(c.y + c.h < GRID_Y || c.y > (int)sh - DOCK_H) return;
-    if(selected) ui_rrect(c.x + 6, c.y + 4, c.w - 12, c.h - 8, 14, 0x2C373F);
-    int size = 64;
-    u32 ix = c.x + (c.w - size) / 2, iy = c.y + 10;
-    ui_rrect(ix + 1, iy + 2, size, size, 14, C_SHADOW);
-    ui_rrect(ix, iy, size, size, 14, 0x253139);
-    ui_rrect(ix + 1, iy + 1, size - 2, size - 2, 13, 0x1F2A31);
-    ui_icon_scaled(ui_apps[a]->icon, ix + (size - 44) / 2, iy + (size - 44) / 2, 44, ui_accent());
+static void label_under(rect_t c, u32 y, const char *text){
     char name[16];
-    ui_copy(name, ui_apps[a]->name, sizeof name);
-    if(ui_len(name) > 14){ name[12] = '.'; name[13] = '.'; name[14] = 0; }
-    u32 tw = ui_text_w(name, 1);
-    ui_text(c.x + (c.w - tw) / 2 + 1, iy + size + 12 + 1, name, 0, 1);
-    ui_text(c.x + (c.w - tw) / 2, iy + size + 12, name, C_TEXT, 1);
+    u32 fit = c.w / 8 < 14 ? c.w / 8 : 14;
+    ui_copy(name, text, sizeof name);
+    if(ui_len(name) > fit){ name[fit - 2] = '.'; name[fit - 1] = '.'; name[fit] = 0; }
+    u32 tw = ui_text_w(name, 1), x = c.x + (c.w - tw) / 2;
+    ui_text(x + 1, y + 1, name, 0, 1);
+    ui_text(x, y, name, C_TEXT, 1);
+}
+
+static void app_tile(int a, rect_t c, int selected){
+    if(selected) ui_rrect(c.x + 6, c.y, c.w - 12, c.h - 6, 18, 0x2C373F);
+    u32 ix = c.x + (c.w - HOME_ICO) / 2, iy = c.y + 8;
+    ui_app_icon(ui_apps[a]->icon, (int)ix, (int)iy, HOME_ICO);
+    label_under(c, iy + HOME_ICO + 10, ui_apps[a]->name);
+}
+
+static void folder_tile(rect_t c){
+    u32 ix = c.x + (c.w - HOME_ICO) / 2, iy = c.y + 8;
+    ui_rrect(ix, iy, HOME_ICO, HOME_ICO, 20, 0xDDE4EA);
+    for(int k = 0; k < folder_count() && k < 9; k++)
+        ui_app_icon(ui_apps[folder_app(k)]->icon, (int)ix + 7 + (k % 3) * 19, (int)iy + 7 + (k / 3) * 19, 16);
+    label_under(c, iy + HOME_ICO + 10, "Tools");
+}
+
+static void search_bar(rect_t r, const char *text, const char *hint, int cursor){
+    ui_rrect(r.x, r.y, r.w, r.h, r.h / 2, 0xF3F6F8);
+    ui_app_icon(UI_ICO_SEARCH, (int)r.x + 10, (int)r.y + 10, (int)r.h - 20);
+    u32 tx = r.x + r.h + 4;
+    if(text[0]) ui_text(tx, r.y + (r.h - 16) / 2, text, 0x1B252D, 1);
+    else ui_text(tx, r.y + (r.h - 16) / 2, hint, 0x6B7A86, 1);
+    if(cursor) ui_fill((rect_t){ tx + ui_text_w(text, 1), r.y + (r.h - 20) / 2, 2, 20 }, 0x1257DC);
 }
 
 void ph_draw_home(int sel){
-    int nh = ph_nhome();
-    for(int k = 0; k < nh; k++){ if(!cell_visible(k)) continue; int a = ph_homeapp(k); icon_tile(a, grid_cell(k), a == sel); }
-    int np = pages();
+    search_bar(search_rect(), "", "Search apps and the web", 0);
+    layout();
+    for(int k = 0; k < nit; k++){
+        const item_p *p = &it[k];
+        if(!item_visible(p)) continue;
+        if(p->kind == IT_PHWIDGET) phw_draw(p->id, widget_rect(p));
+        else if(p->kind == IT_PHFOLDER) folder_tile(item_rect(p));
+        else app_tile(p->id, item_rect(p), p->id == sel);
+    }
+    int np = npage;
     if(np > 1){                                  /* page dots above the dock */
-        int cur = (scroll + (int)sw / 2) / (int)sw, gap = 18, y = (int)sh - DOCK_H - NAV_H - 14;
+        int cur = (scroll + (int)sw / 2) / (int)sw, gap = 18, y = (int)sh - DOCK_H - NAV_H - 18;
         int x0 = (int)sw / 2 - (np * gap) / 2 + gap / 2;
         for(int i = 0; i < np; i++) ui_rrect((u32)(x0 + i * gap - 4), (u32)y, 8, 8, 4, i == cur ? C_TEXT : 0x44525B);
     }
@@ -563,7 +1069,7 @@ void ph_draw_dock(void){
         int a = dock_app(i);
         if(a < 0) continue;
         rect_t t = dock_icon(i, n);
-        ui_icon_scaled(ui_apps[a]->icon, t.x, t.y, t.w, ui_accent());
+        ui_app_icon(ui_apps[a]->icon, (int)t.x, (int)t.y, (int)t.w);
         if(win_is_open(a)) ui_disc((int)(t.x + t.w / 2), (int)(t.y + t.w + 8), 2, ui_accent());
     }
     ph_draw_nav();
@@ -575,42 +1081,79 @@ void ph_draw_nav(void){
 }
 
 /* ---- the app drawer ---- */
-void ph_draw_drawer(void){
-    if(!drawer) return;
-    int n = dr_count();
-    if(!ui_glass_panel(0, STATUS_H, sw, sh - STATUS_H, 0))
-        ui_fill((rect_t){ 0, STATUS_H, sw, sh - STATUS_H }, 0x0B1219);
-    ui_text(24, STATUS_H + 22, "All apps", C_TEXT, 3);
-    {
-        char cnt[16], line[32];
-        ui_num((u32)n, cnt);
-        ui_copy(line, cnt, sizeof line);
-        ui_cat(line, n == 1 ? " app" : " apps");
-        ui_text(sw - 24 - ui_text_w(line, 1), STATUS_H + 34, line, C_MUTED, 1);
+static int lerp_(int a, int b, int t){ return a + (b - a) * t / 256; }
+
+static void draw_folder(void){
+    rect_t b = folder_box();
+    int t = folder_t;
+    if(t < 256){                                   /* growing out of its tile (or going back) */
+        rect_t from = folder_icon_rect();
+        rect_t r = { (u32)lerp_((int)from.x, (int)b.x, t), (u32)lerp_((int)from.y, (int)b.y, t),
+                     (u32)lerp_((int)from.w, (int)b.w, t), (u32)lerp_((int)from.h, (int)b.h, t) };
+        ui_rrect(r.x, r.y, r.w, r.h, 20 + (u32)t * 12 / 256, ui_lerp(0xDDE4EA, 0x222D36, t * 255 / 256));
+        for(int k = 0; k < folder_count() && k < 9; k++){
+            rect_t c = folder_cell(k);
+            int size = lerp_(16, HOME_ICO, t);
+            int cx = lerp_((int)from.x + 15 + (k % 3) * 19, (int)(c.x + c.w / 2), t);
+            int cy = lerp_((int)from.y + 15 + (k / 3) * 19, (int)c.y + 8 + HOME_ICO / 2, t);
+            ui_app_icon_stretch(ui_apps[folder_app(k)]->icon, cx - size / 2, cy - size / 2, size, HOME_ICO);
+        }
+        return;
     }
-    int rows = (n + dr_cols() - 1) / dr_cols();
-    int content = rows * dr_cellh();
+    if(!ui_glass_panel(b.x, b.y, b.w, b.h, 32)){
+        ui_rrect(b.x + 2, b.y + 6, b.w, b.h, 32, C_SHADOW);
+        ui_rrect(b.x, b.y, b.w, b.h, 32, 0x222D36);
+    }
+    ui_text(b.x + (b.w - ui_text_w("Tools", 2)) / 2, b.y + 16, "Tools", C_TEXT, 2);
+    for(int k = 0; k < folder_count(); k++) app_tile(folder_app(k), folder_cell(k), 0);
+}
+
+void ph_draw_drawer(void){
+    if(ph_covers()){                                   /* fades in as the folder grows or the list rises */
+        int t = dr_pos ? dr_pos * 1024 / dr_h() : folder_t;   /* the list: full a quarter of the way up */
+        bd_draw(STATUS_H, (int)sh, t > 256 ? 256 : t);
+    }
+    if(folder_t > 0 && !dr_pos && win_top_app() < 0) draw_folder();
+    if(!dr_pos) return;
+    int n = dr_count();
+    u32 off = (u32)(dr_h() - dr_pos);                  /* how far the sheet is still down */
+    u32 top = STATUS_H + off;
+    if(!bd_ready() && !ui_glass_panel(0, top, sw, sh - top, off ? 24 : 0)){
+        if(off){ ui_rrect(0, top, sw, sh - top + 24, 24, 0x0B1219); }
+        else ui_fill((rect_t){ 0, STATUS_H, sw, sh - STATUS_H }, 0x0B1219);
+    }
+    rect_t field = dr_field();
+    field.y += off;
+    search_bar(field, query, "Search apps and the web", osk_visible());
+    int cols_ = dr_cols();
+    int content = (n + cols_ - 1) / cols_ * dr_cellh() + (query[0] ? 64 : 0);
     int view = (int)sh - dr_top() - 24;
     dr_max = content > view ? content - view : 0;
     if(dr_scroll > dr_max) dr_scroll = dr_max;
-    fb_set_clip(0, (u32)dr_top() - 8, sw, sh - (u32)dr_top() + 8);
+    u32 clip = (u32)dr_top() - 8 + off;
+    fb_set_clip(0, clip, sw, clip < sh ? sh - clip : 0);
     for(int k = 0; k < n; k++){
         rect_t c = dr_cell(k);
-        if((int)c.y + (int)c.h < dr_top() - 8 || (int)c.y > (int)sh) continue;
+        c.y += off;
+        if((int)c.y + (int)c.h < (int)clip || (int)c.y > (int)sh) continue;
         int a = dr_app(k);
         if(a < 0) continue;
-        u32 size = 60;
+        u32 size = 64;
         u32 ix = c.x + (c.w - size) / 2, iy = c.y + 6;
-        ui_rrect(ix, iy, size, size, 16, 0x1E2831);
-        ui_icon_scaled(ui_apps[a]->icon, ix + (size - 40) / 2, iy + (size - 40) / 2, 40, ui_accent());
-        char name[16];
-        ui_copy(name, ui_apps[a]->name, sizeof name);
-        if(ui_len(name) > 12){ name[10] = '.'; name[11] = '.'; name[12] = 0; }
-        u32 tw = ui_text_w(name, 1);
-        ui_text(c.x + (c.w - tw) / 2, iy + size + 10, name, C_TEXT, 1);
+        ui_app_icon(ui_apps[a]->icon, (int)ix, (int)iy, (int)size);
+        label_under(c, iy + size + 10, ui_apps[a]->name);
+    }
+    if(query[0]){
+        rect_t w = web_row();
+        w.y += off;
+        char line[64] = "Search the web for \"";
+        ui_cat(line, query);
+        ui_cat(line, "\"");
+        ui_rrect(w.x, w.y, w.w, w.h, 20, 0x222D36);
+        ui_app_icon(UI_ICO_BROWSER, (int)w.x + 12, (int)w.y + 10, 36);
+        ui_text(w.x + 60, w.y + 20, line, C_TEXT, 1);
     }
     fb_clear_clip();
-    ui_text((sw - ui_text_w("swipe down to close", 1)) / 2, sh - 26, "swipe down to close", C_DIM, 1);
     ph_draw_nav();
 }
 
@@ -665,11 +1208,12 @@ void ph_draw_lock(void){
     char clk[8] = "";
     ui_clock(clk);
     u32 tw = ui_text_w(clk, 6);
-    ui_text((sw - tw) / 2 + 2, sh / 4 + 2, clk, 0, 6);
-    ui_text((sw - tw) / 2, sh / 4, clk, C_TEXT, 6);
+    if((int)sh / 4 - 112 >= lock_off) ui_logo((int)sw / 2 - 44, (int)sh / 4 - 112 - lock_off, 88);
+    ui_text((sw - tw) / 2 + 2, sh / 4 + 2 - (u32)lock_off, clk, 0, 6);
+    ui_text((sw - tw) / 2, sh / 4 - (u32)lock_off, clk, C_TEXT, 6);
     const char *hint = lk_method_hint();
     u32 hw = ui_text_w(hint, 2);
-    ui_text((sw - hw) / 2, sh - 120, hint, C_TEXT, 2);
+    ui_text((sw - hw) / 2, sh - 120 - (u32)lock_off, hint, C_TEXT, 2);
     /* missed calls while it was locked, so you know before unlocking */
     if(tel_log_missed() > 0){
         char nb[8], line[40];
@@ -680,6 +1224,22 @@ void ph_draw_lock(void){
         ui_text((sw - ui_text_w(line, 2)) / 2, sh - 180, line, C_WARN, 2);
     }
     ph_draw_nav();
+}
+
+void ph_draw_card(void){
+    if(hg_app < 0 || !hg_px) return;
+    int x = (int)hg_now.x, y = (int)hg_now.y;
+    ui_rrect((u32)(x + 3), (u32)(y + 6), hg_now.w, hg_now.h, 18, C_SHADOW);
+    fb_blit_over_scaled(x, y, hg_now.w, hg_now.h, sw, sh - STATUS_H, hg_px + (u32)STATUS_H * sw);
+}
+
+void ph_draw_back_hint(void){
+    if(!back_x || win_top_app() < 0) return;
+    int x = back_x / 2 - 20, ready = back_x > 70;
+    ui_disc(x, back_y, 24, ready ? ui_accent() : 0x2A363F);
+    u32 ink = ready ? 0x0B0F12 : C_TEXT;
+    ui_line(x + 11, back_y - 7, x + 4, back_y, 3, ink);
+    ui_line(x + 4, back_y, x + 11, back_y + 7, 3, ink);
 }
 
 void ph_draw_app_bar(int a){
