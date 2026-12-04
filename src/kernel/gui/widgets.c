@@ -32,18 +32,35 @@ static int on(int w){ return ui_prefs.wid_on && (ui_prefs.wid_mask & (1 << w)); 
  * the right side. */
 static rect_t place(int w){
     int x = ui_prefs.wid_x[w], y = ui_prefs.wid_y[w];
+#ifndef PHONE
+    rect_t wa = lay_work();
+    int wl = (int)wa.x, wt = (int)wa.y, wr = (int)(wa.x + wa.w), wb = (int)(wa.y + wa.h);
+#else
+    int wl = 0, wt = 72, wr = scr_w, wb = scr_h - 80;
+#endif
     if(x < 0 || y < 0){
-        x = scr_w - W_W - MARGIN - dk_reserve_right();
-        y = 76;
+        x = wr - W_W - MARGIN - dk_reserve_right();
+        y = wt + 4;
         for(int i = 0; i < w; i++)
             if(on(i) && ui_prefs.wid_x[i] < 0) y += W_H[i] + GAP;
-        if(y + W_H[w] > scr_h - 90) y = scr_h - 90 - W_H[w];     /* no room: it overlaps rather than leaves */
+        if(y + W_H[w] > wb - 10) y = wb - 10 - W_H[w];           /* no room: it overlaps rather than leaves */
         if(y < 8) y = 8;
     }
     if(x > scr_w - W_W - 4) x = scr_w - W_W - 4;
     if(x < 4) x = 4;
     if(y > scr_h - W_H[w] - 4) y = scr_h - W_H[w] - 4;
     if(y < 4) y = 4;
+#ifndef PHONE
+    if(lay_edge() != EDGE_NONE || lay_moving()){               /* never under a docked bar */
+        if(x > wr - W_W - 4) x = wr - W_W - 4;
+        if(x < wl + 4) x = wl + 4;
+        if(y + W_H[w] > wb - 4) y = wb - 4 - W_H[w];
+        if(y < wt + 4) y = wt + 4;
+        if(y > scr_h - W_H[w] - 4) y = scr_h - W_H[w] - 4;
+    }
+#else
+    (void)wl; (void)wt; (void)wr;
+#endif
     return (rect_t){ (u32)x, (u32)y, W_W, (u32)W_H[w] };
 }
 

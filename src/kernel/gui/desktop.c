@@ -3,9 +3,10 @@
  * (swapping with an icon already there). Positions last for the session. */
 #include "gui_internal.h"
 #include "amdroid/fb.h"
+#include "amdroid/appicon.h"
 
 #define DK_X0     28
-#define DK_Y0     92          /* below the Dynamic Island */
+#define DK_Y0     20          /* from the top of the free area */
 #define DK_CELL_W 128
 #define DK_CELL_H 124
 #define DK_TILE   64
@@ -31,41 +32,51 @@ void desk_sort(void){
 void desk_init(u32 sw, u32 sh){
     scr_w = sw; scr_h = sh;
     for(int a = 0; a < UI_MAX_APPS; a++) sh_cells[a] = -1;
-    rows = ((int)sh - DK_Y0 - 48 - 2 * 12 - 16) / DK_CELL_H;
-    if(rows < 1) rows = 1;
     static int done = 0;
     if(!done){ desk_sort(); done = 1; }     /* keep the arrangement across sign-ins */
 }
 
-/* The icon grid starts clear of a dock on the left and stops above one along the bottom. */
-static int grid_x0(void){ return DK_X0 + dk_reserve_left(); }
+/* The icon grid lies in the free area, clear of a dock on the left and above one along the
+ * bottom. */
+static int grid_x0(void){ return (int)lay_work_to().x + DK_X0 + dk_reserve_left(); }
+static int grid_y0(void){ return (int)lay_work_to().y + DK_Y0; }
 static int grid_rows(void){
-    int r = ((int)scr_h - DK_Y0 - 48 - 2 * 12 - 16 - dk_reserve_bottom()) / DK_CELL_H;
+    rect_t w = lay_work_to();
+    int r = ((int)(w.y + w.h) - grid_y0() - 8 - dk_reserve_bottom()) / DK_CELL_H;
     return r < 1 ? 1 : r;
 }
 
 static rect_t cell_rect(int c){
     rows = grid_rows();
-    return (rect_t){ (u32)(grid_x0() + (c / rows) * DK_CELL_W), (u32)(DK_Y0 + (c % rows) * DK_CELL_H), DK_CELL_W, DK_CELL_H };
+    return (rect_t){ (u32)(grid_x0() + (c / rows) * DK_CELL_W), (u32)(grid_y0() + (c % rows) * DK_CELL_H), DK_CELL_W, DK_CELL_H };
 }
-static rect_t hit_rect(int c){
-    rect_t r = cell_rect(c);
+
+/* Where app a's icon is: its cell, or on the way there while the bars move. */
+static rect_t from_rect[UI_MAX_APPS];
+static rect_t app_rect(int a){ return lay_mix_rect(from_rect[a], cell_rect(cell_of[a])); }
+void desk_relayout_begin(void){
+    for(int a = 0; a < UI_MAX_APPS; a++) from_rect[a] = app_rect(a);
+}
+
+static rect_t hit_rect(int a){
+    rect_t r = app_rect(a);
     return (rect_t){ r.x + 8, r.y + 4, r.w - 16, r.h - 12 };
 }
 
 /* The cell under (x, y), or -1. */
 static int cell_at(int x, int y){
     rows = grid_rows();
-    if(x < grid_x0() || y < DK_Y0) return -1;
-    int col = (x - grid_x0()) / DK_CELL_W, row = (y - DK_Y0) / DK_CELL_H;
+    if(x < grid_x0() || y < grid_y0()) return -1;
+    int col = (x - grid_x0()) / DK_CELL_W, row = (y - grid_y0()) / DK_CELL_H;
     if(row >= rows) return -1;
-    if(grid_x0() + (col + 1) * DK_CELL_W > (int)scr_w) return -1;
+    rect_t wa = lay_work_to();
+    if(grid_x0() + (col + 1) * DK_CELL_W > (int)(wa.x + wa.w)) return -1;
     return col * rows + row;
 }
 
 int desk_hit(int x, int y){
     for(int a = 0; a < ui_app_count(); a++)
-        if(ui_contains(hit_rect(cell_of[a]), x, y)) return a;
+        if(ui_contains(hit_rect(a), x, y)) return a;
     return -1;
 }
 
@@ -115,10 +126,8 @@ static void tile(int a, u32 x, u32 y, int selected, int hover){
     }
     /* the icon on a rounded tile with a shadow */
     u32 tx = x + (DK_CELL_W - DK_TILE) / 2, ty = y + 12;
-    ui_rrect(tx + 2, ty + 4, DK_TILE, DK_TILE, 16, C_SHADOW);
-    ui_rrect(tx, ty, DK_TILE, DK_TILE, 16, ui_lerp(0x2A343C, ui_accent(), 60));
-    ui_rrect(tx + 1, ty + 1, DK_TILE - 2, DK_TILE - 2, 15, 0x242D34);
-    ui_icon(ui_apps[a]->icon, tx + (DK_TILE - 32) / 2, ty + (DK_TILE - 32) / 2, ui_accent());
+    ui_rrect(tx + 2, ty + 4, DK_TILE, DK_TILE, 19, C_SHADOW);
+    ui_app_icon(ui_apps[a]->icon, (int)tx, (int)ty, DK_TILE);
     /* the name under it, with a shadow so it reads on any wallpaper */
     char name[16];
     ui_copy(name, ui_apps[a]->name, 14);
@@ -183,13 +192,13 @@ void desk_damage(int mx, int my){
 void desk_draw_plain(void){
     int n = ui_app_count();
     for(int a = 0; a < n; a++){
-        rect_t r = cell_rect(cell_of[a]);
+        rect_t r = app_rect(a);
         tile(a, r.x, r.y, 0, 0);
     }
 }
 
 u32 desk_signature(void){
-    u32 h = (u32)grid_x0() * 31u + (u32)grid_rows();
+    u32 h = (u32)grid_x0() * 31u + (u32)grid_rows() + (u32)grid_y0() * 977u + (u32)lay_t() * 7919u;
     for(int a = 0; a < UI_MAX_APPS; a++) h = h * 33u + (u32)cell_of[a] + 1u;
     return h;
 }
@@ -198,7 +207,7 @@ void desk_draw(void){
     int n = ui_app_count();
     for(int a = 0; a < n; a++){
         if(dragging && a == press_app) continue;
-        rect_t r = cell_rect(cell_of[a]);
+        rect_t r = app_rect(a);
         tile(a, r.x, r.y, a == sel, a == hov && !dragging);
     }
     if(dragging && press_app >= 0){

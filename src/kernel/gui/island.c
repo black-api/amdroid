@@ -6,8 +6,9 @@
  *    another. Clicking a notification opens its app. With Do Not Disturb on, notifications
  *    go to the Notification Center only.
  *  - Clicked while idle, it opens to show memory, uptime, network and the last notifications.
- *  - It can be dragged anywhere (it snaps to the edges and the centre), and its size, style
- *    and timing are in Settings -> Dynamic Island. */
+ *  - Dragged to a screen edge it becomes the taskbar (taskbar.c draws it): a notch along the
+ *    top or bottom, a live ball (face.c) that opens into a standing bar on a side. This file then only shows
+ *    its cards, which grow out of that bar. "Reset island position" puts it back. */
 #include "amdroid/dictation.h"
 #include "gui_internal.h"
 #include "amdroid/pmm.h"
@@ -19,7 +20,7 @@
 #define NOTE_QUEUE  8
 #define NOTE_KEEP   3                  /* shown in the open island */
 #define DRAG_SLOP   6                  /* pixels the pointer must travel before a press is a drag */
-#define SNAP_DIST   26
+#define SLIDE_REACH 100                /* a drag this close to its side slides it along */
 
 typedef struct { int app; char title[40]; char body[72]; u64 at; } note_t;
 
@@ -66,6 +67,9 @@ void ui_notify(int app, const char *title, const char *body){
     hist[0] = n;
     nhist++;
     if(ui_prefs.dnd) return;                         /* Do Not Disturb: listed, not shown */
+#ifndef PHONE
+    face_note(app);                                  /* the live ball keeps it until it is seen */
+#endif
     if(nqueue == NOTE_QUEUE){                        /* full: the oldest waiting one goes */
         for(int i = 1; i < NOTE_QUEUE; i++) queue[i - 1] = queue[i];
         nqueue--;
@@ -78,7 +82,7 @@ static const int __attribute__((unused)) IDLE_W[3] = { 190, 240, 300 }, IDLE_H[3
 static int note_ticks(void){ return ui_prefs.isl_secs * 100; }
 static int __attribute__((unused)) card_w(void){ return CARD_W[ui_prefs.isl_size]; }
 /* The resting pill's width: the stats face needs room for its longest text ("CPU 100%  RAM 100%"). */
-static int idle_w(void){
+static int __attribute__((unused)) idle_w(void){
     int w = IDLE_W[ui_prefs.isl_size];
     if(ui_prefs.isl_idle == ISL_IDLE_STATS && w < 340) w = 340;
     return w;
@@ -123,13 +127,23 @@ int isl_step(int cur_v, int target){
 
 static int __attribute__((unused)) open_height(void){ return 128 + 24 + (nhist ? (nhist > NOTE_KEEP ? NOTE_KEEP : nhist) * 56 : 40); }
 
-/* ---- where it is ---- */
-static int __attribute__((unused)) pos_cx(void){ return ui_prefs.isl_x >= 0 ? ui_prefs.isl_x : scr_w / 2; }
-static int __attribute__((unused)) pos_top(void){ return ui_prefs.isl_y >= 0 ? ui_prefs.isl_y : ISL_TOP; }
+static int near(int a, int b){ return (a > b ? a - b : b - a) <= 6; }
 
 /* ---- dragging ---- */
 static int pressing = 0, dragging = 0;
-static int press_x, press_y, grab_dx, grab_dy;
+static int press_x, press_y;
+static int from_bar = 0;               /* the press was on the one-piece taskbar */
+static int sliding = 0;                /* the drag is moving it up or down its own side */
+static int off_bar = 0;                /* docked: showing a card, or still shrinking back into the bar */
+static rect_t drop_box;                /* where it was let go after a drag */
+static int drop_new = 0;
+
+int isl_drop_take(rect_t *r){
+    if(!drop_new) return 0;
+    drop_new = 0;
+    *r = drop_box;
+    return 1;
+}
 
 #ifdef PHONE
 /* On the phone there is no resting island: a pill appears at the top, grows into the
@@ -174,6 +188,17 @@ void isl_update(u32 sw, u64 now, int animate){
     box = isl_w ? (rect_t){ (u32)(scr_w - isl_w) / 2, 8, (u32)isl_w, (u32)isl_h } : (rect_t){ 0, 0, 0, 0 };
 }
 #else
+static int isl_x = -1, isl_y = 0;      /* where it is now; it eases towards its place */
+
+/* The edge a pointer at (x, y) is nearest to. */
+static int nearest_edge(int x, int y){
+    int d = y, e = EDGE_TOP;
+    if(scr_h - y < d){ d = scr_h - y; e = EDGE_BOTTOM; }
+    if(x < d){ d = x; e = EDGE_LEFT; }
+    if(scr_w - x < d){ e = EDGE_RIGHT; }
+    return e;
+}
+
 void isl_update(u32 sw, u64 now, int animate){
     scr_w = (int)sw;
     if(!scr_h) scr_h = (int)fb_height();
@@ -181,35 +206,99 @@ void isl_update(u32 sw, u64 now, int animate){
     last_now = now;
     if(showing && now - shown_at >= (u64)note_ticks()) showing = 0;
     int dict = dict_state() != DICT_IDLE && !isl_open;
+    if(isl_open) face_seen();                         /* the card lists the notifications */
     if(dict && showing) shown_at = now;               /* a notification waits while dictation shows */
-    if(!showing && nqueue > 0 && !isl_open && !dict){
+    if(!showing && nqueue > 0 && !isl_open && !dict && !face_holding()){
         cur = queue[0];
         for(int i = 1; i < nqueue; i++) queue[i - 1] = queue[i];
         nqueue--;
         showing = 1;
         shown_at = now;
     }
-    int sz = ui_prefs.isl_size;
+    int sz = ui_prefs.isl_size, e = lay_edge();
+    int side = e == EDGE_LEFT || e == EDGE_RIGHT;
+    int card = isl_open || dict || showing;
     int tw = idle_w(), th = IDLE_H[sz];
+    int pill = dragging && !sliding;                  /* carried away under the pointer */
     if(ui_prefs.isl_idle == ISL_IDLE_HIDDEN){ tw = 64; th = 10; }
-    if(isl_open){ tw = card_w(); th = open_height(); }
-    else if(dict || showing){ tw = card_w(); th = 88; }
-    tgt_w = tw; tgt_h = th;
-    if(animate){
-        for(u64 k = 0; k < steps; k++){
-            isl_w = isl_step(isl_w, tw);
-            isl_h = isl_step(isl_h, th);
-        }
-    } else {
-        isl_w = tw; isl_h = th;
+    if(card){
+        tw = card_w();
+        if(tw > scr_w - 16) tw = scr_w - 16;
+        th = isl_open ? open_height() : 88;
     }
-    int left = pos_cx() - isl_w / 2, top = pos_top();
-    if(dragging){ left = ui_mouse_x() - grab_dx; top = ui_mouse_y() - grab_dy; }
-    if(left < 8) left = 8;
-    if(left > (int)sw - isl_w - 8) left = (int)sw - isl_w - 8;
-    if(top < 6) top = 6;
-    if(top > scr_h - isl_h - 6) top = scr_h - isl_h - 6;
+    /* docked with nothing to show, it is the taskbar: only its shape is followed, so that a
+     * card grows out of the bar and shrinks back into it */
+    rect_t bar = tb_notch_rect();
+    int is_bar = e != EDGE_NONE && !card && !pill;
+    if(card || pill) off_bar = e != EDGE_NONE || pill;
+    if(is_bar && bar.w){ tw = (int)bar.w; th = (int)bar.h; }
+    if(pill){ tw = idle_w(); th = IDLE_H[sz]; }
+
+    /* where that size belongs */
+    int x = (scr_w - tw) / 2, y = ISL_TOP;
+    if(e == EDGE_TOP) y = 0;                          /* cards sit against the bar's edge */
+    if(e == EDGE_BOTTOM) y = scr_h - th;
+    if(side){
+        x = e == EDGE_LEFT ? 0 : scr_w - tw;
+        int along = ui_prefs.isl_along ? ui_prefs.isl_along * scr_h / 1000 : scr_h / 2;
+        y = along - th / 2;                           /* beside where the ball rests */
+        if(y > scr_h - th - 8) y = scr_h - th - 8;
+        if(y < 8) y = 8;
+    }
+    if(is_bar && bar.w){ x = (int)bar.x; y = (int)bar.y; }
+    if(pill){ x = ui_mouse_x() - isl_w / 2; y = ui_mouse_y() - isl_h / 2; }
+    if(e == EDGE_NONE){
+        if(x < 8) x = 8;
+        if(x > scr_w - tw - 8 && !pill) x = scr_w - tw - 8;
+        if(y > scr_h - th - 6) y = scr_h - th - 6;
+        if(y < 6) y = 6;
+    }
+
+    tgt_w = tw; tgt_h = th;
+    if(isl_x < 0 || !animate){ isl_w = tw; isl_h = th; isl_x = x; isl_y = y; }
+    else for(u64 k = 0; k < steps; k++){
+        isl_w = isl_step(isl_w, tw);
+        isl_h = isl_step(isl_h, th);
+        isl_x = isl_step(isl_x, x);
+        isl_y = isl_step(isl_y, y);
+    }
+    if(pill){ isl_x = x; isl_y = y; }                 /* it stays under the pointer */
+    int left = isl_x, top = isl_y;
+    if(left > scr_w - isl_w) left = scr_w - isl_w;
+    if(left < 0) left = 0;
+    if(top > scr_h - isl_h) top = scr_h - isl_h;
+    if(top < 0) top = 0;
     box = (rect_t){ (u32)left, (u32)top, (u32)isl_w, (u32)isl_h };
+    /* While it is simply the bar, the taskbar draws it, however the bar's shape changes
+     * (a side bar opening, an app arriving): the island only keeps pace, unseen. */
+    if(is_bar && (!off_bar || (near(isl_w, tw) && near(isl_h, th)))){
+        off_bar = 0;
+        isl_w = tw; isl_h = th; isl_x = x; isl_y = y;
+        box = (rect_t){ 0, 0, 0, 0 };
+    }
+}
+
+/* While it is dragged, a strip along the edge it would go to. */
+static rect_t hint_rect(int e){
+    u32 w = (u32)scr_w, h = (u32)scr_h;
+    if(e == EDGE_TOP) return (rect_t){ 0, 0, w, 5 };
+    if(e == EDGE_BOTTOM) return (rect_t){ 0, h - 5, w, 5 };
+    if(e == EDGE_LEFT) return (rect_t){ 0, 0, 5, h };
+    return (rect_t){ w - 5, 0, 5, h };
+}
+static int hint_edge(void){ return dragging && !sliding ? nearest_edge(ui_mouse_x(), ui_mouse_y()) : EDGE_NONE; }
+void isl_damage_hint(void){
+    static int shown = EDGE_NONE;
+    int e = hint_edge();
+    if(e == shown) return;
+    rect_t r;
+    if(shown){ r = hint_rect(shown); gui_damage((int)r.x, (int)r.y, (int)r.w, (int)r.h); }
+    if(e){ r = hint_rect(e); gui_damage((int)r.x, (int)r.y, (int)r.w, (int)r.h); }
+    shown = e;
+}
+void isl_draw_hint(void){
+    int e = hint_edge();
+    if(e) ui_fill(hint_rect(e), ui_accent());
 }
 #endif
 
@@ -234,8 +323,6 @@ static void fit(char *out, u32 cap, const char *s, u32 max){
     ui_copy(out, s, max + 1);
     if(n > max && max > 3){ out[max - 2] = '.'; out[max - 1] = '.'; out[max] = 0; }
 }
-
-static int near(int a, int b){ return (a > b ? a - b : b - a) <= 6; }
 
 /* What the island shows: 0 nothing yet (it is changing size), 1 its resting face, 2 a
  * notification, 3 the open panel. */
@@ -283,11 +370,24 @@ void isl_draw(u64 now){
     if(!fb_clip_hits((i32)b.x - 4, (i32)b.y - 4, (i32)b.w + 10, (i32)b.h + 14)) return;
     look_t lk = look();
     u32 rad = b.h / 2 > 30 ? 30 : b.h / 2;
-    ui_rrect(b.x + 2, b.y + 6, b.w, b.h, rad, C_SHADOW);
+    int on_edge = 0;
+#ifndef PHONE
+    on_edge = lay_edge() != EDGE_NONE && !(dragging && !sliding);
+#endif
+    if(!on_edge) ui_rrect(b.x + 2, b.y + 6, b.w, b.h, rad, C_SHADOW);
     if(lk.has_edge){
         ui_rrect(b.x, b.y, b.w, b.h, rad, lk.edge);
         if(b.w > 8 && b.h > 8) ui_rrect(b.x + 2, b.y + 2, b.w - 4, b.h - 4, rad > 2 ? rad - 2 : rad, lk.fill);
     } else ui_rrect(b.x, b.y, b.w, b.h, rad, lk.fill);
+#ifndef PHONE
+    if(lay_edge() != EDGE_NONE && !dragging){        /* out of the bar's edge: square against it */
+        u32 sw = (u32)scr_w, sh = (u32)scr_h;
+        if(lay_edge() == EDGE_TOP && b.y == 0) ui_fill((rect_t){ b.x, 0, b.w, rad }, lk.fill);
+        if(lay_edge() == EDGE_BOTTOM && b.y + b.h == sh) ui_fill((rect_t){ b.x, sh - rad, b.w, rad }, lk.fill);
+        if(lay_edge() == EDGE_LEFT && b.x == 0) ui_fill((rect_t){ 0, b.y, rad, b.h }, lk.fill);
+        if(lay_edge() == EDGE_RIGHT && b.x + b.w == sw) ui_fill((rect_t){ sw - rad, b.y, rad, b.h }, lk.fill);
+    }
+#endif
     u32 tile = ISL_STYLE == ISL_STYLE_ACCENT ? 0x0B0F12 : ui_accent();
     u32 glyph = ISL_STYLE == ISL_STYLE_ACCENT ? ui_accent() : C_BAR;
 
@@ -361,7 +461,9 @@ void isl_draw(u64 now){
         char t[32];
         idle_text(t, sizeof t);
         u32 tw = ui_text_w(t, UI_SCALE);
-        ui_text(b.x + (b.w - tw) / 2, b.y + (b.h - UI_CH) / 2, t, lk.fg, UI_SCALE);
+        u32 scale = b.h < 40 ? 1 : UI_SCALE;
+        if(scale == 1) tw = ui_text_w(t, 1);
+        ui_text(b.x + (b.w - tw) / 2, b.y + (b.h - (scale == 1 ? UI_CH / 2 : UI_CH)) / 2, t, lk.fg, scale);
         if(ui_prefs.dnd){                             /* a small moon: Do Not Disturb */
             u32 mx = b.x + 20, my = b.y + b.h / 2;
             ui_disc((int)mx, (int)my, 7, lk.fg);
@@ -372,31 +474,18 @@ void isl_draw(u64 now){
 
 int isl_hit(int x, int y){
     rect_t r = box;
+    if(!r.w) return 0;
     if(r.h < 14){ r.y -= 4; r.h += 8; }              /* the thin handle is hard to hit */
     return ui_contains(r, x, y);
 }
 
 /* A press on the island: it may turn into a drag, or a click when released. */
 void isl_press(int x, int y){
-    pressing = 1; dragging = 0;
+    pressing = 1; dragging = 0; sliding = 0; from_bar = 0;
     press_x = x; press_y = y;
-    grab_dx = x - (int)box.x; grab_dy = y - (int)box.y;
 }
-
-/* Where a dragged pill settles: near an edge or the centre it snaps, within the screen. */
-static void settle(void){
-    int w = (int)box.w, left = (int)box.x, top = (int)box.y;
-    int cx = left + w / 2;
-    int iw = ui_prefs.isl_idle == ISL_IDLE_HIDDEN ? 64 : idle_w();   /* what it shrinks to */
-    if(ui_prefs.isl_snap){
-        if(cx > scr_w / 2 - SNAP_DIST && cx < scr_w / 2 + SNAP_DIST) cx = scr_w / 2;
-        if(left < SNAP_DIST + 14) cx = 14 + iw / 2;
-        if(scr_w - (left + w) < SNAP_DIST + 14) cx = scr_w - 14 - iw / 2;
-        if(top < SNAP_DIST + ISL_TOP) top = ISL_TOP;
-    }
-    ui_prefs.isl_x = cx;
-    ui_prefs.isl_y = top;
-}
+/* A press on the one-piece taskbar: a drag takes the island away, a click is the taskbar's. */
+void isl_press_bar(int x, int y){ isl_press(x, y); from_bar = 1; }
 
 /* Every GUI turn: follows the pointer while it is dragged and, when the button comes up,
  * finishes the click or the drag. Returns the app a clicked notification opens, or -1. */
@@ -415,23 +504,45 @@ int isl_drag(int mx, int my, int held){
 #endif
     if(held){
         int dx = mx - press_x, dy = my - press_y;
-        if(!dragging && (dx > DRAG_SLOP || dx < -DRAG_SLOP || dy > DRAG_SLOP || dy < -DRAG_SLOP)) dragging = 1;
+        int slop = from_bar ? 2 * DRAG_SLOP : DRAG_SLOP;
+        if(!dragging && (dx > slop || dx < -slop || dy > slop || dy < -slop)) dragging = 1;
+#ifndef PHONE
+        if(dragging){
+            /* docked on a side, staying close to it slides the ball up and down; pulling
+             * away picks it up, to go to another edge */
+            int e = lay_edge();
+            sliding = (e == EDGE_LEFT && mx < SLIDE_REACH) || (e == EDGE_RIGHT && mx >= scr_w - SLIDE_REACH);
+            if(sliding){ isl_open = 0; off_bar = 0; }
+        }
+#endif
         return -1;
     }
     pressing = 0;
     if(dragging){
         dragging = 0;
-        settle();
+#ifndef PHONE
+        int slid = sliding;
+        sliding = 0;
+        if(!slid) ui_prefs.isl_dock = nearest_edge(mx, my);     /* layout.c moves everything */
+        int along = my * 1000 / (scr_h ? scr_h : 1);
+        ui_prefs.isl_along = along < 1 ? 1 : (along > 1000 ? 1000 : along);
+        isl_open = 0;
         prefs_touch();
+        if(!slid){ drop_box = box; drop_new = 1; off_bar = 0; }   /* the bar grows from there */
+#endif
         return -1;
     }
+    if(from_bar) return ISL_BAR_CLICK;
     return isl_click();
 }
-int isl_dragging(void){ return dragging; }
+int isl_dragging(void){ return dragging && !sliding; }
+int isl_sliding(void){ return dragging && sliding; }
+int isl_pressing(void){ return pressing; }
 
-/* Back to the top centre. */
+/* Back to the top centre, with the taskbar at the bottom. */
 void isl_reset_position(void){
-    ui_prefs.isl_x = ui_prefs.isl_y = -1;
+    ui_prefs.isl_dock = 0;
+    ui_prefs.isl_along = 0;
 }
 
 /* A click on the island. Returns the app to open (a clicked notification), or -1. */

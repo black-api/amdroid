@@ -201,6 +201,13 @@ static void evict(void){
     /* nothing the decoders still need: video keeps the GOP being decoded */
     if(vt && !v_fresh && v_last_dts - 1000000 < cut) cut = v_last_dts - 1000000;
     if(at && !a_fresh && a_last_dts - 1000000 < cut) cut = a_last_dts - 1000000;
+    /* sbuf_remove takes whole GOPs: stop at a key frame, or a long GOP that began before
+       `cut` would go while it is still playing */
+    if(vt){
+        int64_t key = 0;
+        for(int k = 0; k < vt->n && vt->s[k].dts <= cut; k++) if(vt->s[k].key && vt->s[k].pts <= cut) key = vt->s[k].pts;
+        cut = key;
+    }
     if(cut <= 0) return;
     for(int i = 0; i < REEL_SBS; i++) if(sb[i].ntracks) sbuf_remove(&sb[i], -((int64_t)1 << 60), cut);
 }

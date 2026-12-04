@@ -25,7 +25,7 @@ static void defaults(void){
     ui_prefs = (ui_prefs_t){
         .magic = PREFS_MAGIC,
         .isl_idle = ISL_IDLE_NAME, .isl_size = 1, .isl_style = ISL_STYLE_BLACK, .isl_secs = 4,
-        .isl_snap = 1, .isl_x = -1, .isl_y = -1, .dnd = 0,
+        .isl_dock = 0, .dnd = 0,
         .dock_on = 0, .dock_edge = DOCK_RIGHT, .dock_size = 1, .dock_zoom = 2,
         .wid_on = 0, .wid_mask = (1 << WID_CLOCK) | (1 << WID_SYSTEM) | (1 << WID_CALENDAR),
         .volume = 80, .brightness = 100,
@@ -46,6 +46,8 @@ static void sanitize(void){
     p->isl_size  = clampv(p->isl_size, 0, 2);
     p->isl_style = clampv(p->isl_style, 0, ISL_STYLE_N - 1);
     if(p->isl_secs != 2 && p->isl_secs != 4 && p->isl_secs != 8 && p->isl_secs != 12) p->isl_secs = 4;
+    if(p->isl_dock < 0 || p->isl_dock > 4) p->isl_dock = 0;   /* older files held a position here */
+    if(p->isl_along < 0 || p->isl_along > 1000) p->isl_along = 0;
     p->dock_edge = clampv(p->dock_edge, 0, DOCK_EDGE_N - 1);
     p->dock_size = clampv(p->dock_size, 0, 2);
     p->dock_zoom = clampv(p->dock_zoom, 0, 2);

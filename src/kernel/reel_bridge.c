@@ -369,7 +369,9 @@ static void audio_after_seek(void){
     runs_clear();
     hw_pos = m->pcm_p0;
     m->pcm_r = hw_pos;
+    /* another seek may be queued behind this one: then the wait goes on */
     seek_waiting = 0;
+    for(qcmd_t *c = qhead; c; c = c->next) if(c->cmd == R_CMD_SEEK && c != inflight_cmd) seek_waiting = 1;
     /* the clock starts again from the target once there is something to play (reel_tick) */
     audio_mode = 0;
     timer_running = 0;
@@ -387,7 +389,7 @@ int reel_begin(const void *who){
     owner = who;
     sound_stop();
     playing = 0; paused_at = 0; audio_mode = 0; timer_running = 0;
-    hw_pos = 0; want_first = 1; stalled = 0;
+    hw_pos = 0; want_first = 1; stalled = 0; seek_waiting = 0;
     /* whatever was queued for the last presentation is moot */
     q_clear();
     memset(pending_appends, 0, sizeof pending_appends);
@@ -406,6 +408,7 @@ int reel_begin(const void *who){
 }
 
 int reel_owned_by(const void *who){ return owner && owner == who && reel_pid >= 0; }
+int reel_active(void){ return owner && reel_pid >= 0; }
 
 void reel_end(const void *who){
     if(owner != who) return;
@@ -534,7 +537,7 @@ i64 reel_duration(void){ volatile reel_shm_t *m = hdr(); return m ? m->duration_
 
 int reel_ended(void){
     volatile reel_shm_t *m = hdr();
-    if(!m || !m->ended) return 0;
+    if(!m || !m->ended || seek_waiting) return 0;     /* (a seek on its way: not ended) */
     if(audio_mode && m->has_audio) return played_ring_pos() >= m->pcm_w;
     for(int k = 0; k < REEL_SLOTS; k++) if(m->slot[k].state == R_SLOT_READY) return 0;
     return 1;
@@ -582,7 +585,9 @@ int reel_tick(void){
     if(playing && audio_mode && !seek_waiting) feed_sound();
     i64 now = clock_now();
     if(playing) m->clock_us = now;
-    /* the picture that is due */
+    /* the picture that is due. Until Reel has done a seek, what is in the slots is from before
+       it: taking one would leave the old picture on a paused video */
+    if(seek_waiting) return 0;
     int best = -1;
     i64 best_pts = 0;
     int earliest = -1;

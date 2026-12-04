@@ -44,12 +44,23 @@ static rect_t work_area(void){
      * nav pill lives in. */
     return (rect_t){ 0, PHONE_STATUS_H, (u32)scr_w, (u32)(scr_h - PHONE_STATUS_H - PHONE_NAV_H) };
 #else
-    /* Below the Dynamic Island (top 14 + height 44 + gap) and above the taskbar. */
-    return (rect_t){ 0, 72, (u32)scr_w, (u32)(scr_h - 48 - 2 * 12 - 8 - 72) };
+    /* What the island and the taskbar leave free. */
+    return lay_work_to();
 #endif
 }
 
 static int clampi_(int v, int lo, int hi){ return v < lo ? lo : (v > hi ? hi : v); }
+
+#ifndef PHONE
+/* A window moved, and shrunk if it has to be, to lie inside the free area. */
+static rect_t fit_into(rect_t r, rect_t a){
+    if(r.w > a.w) r.w = a.w;
+    if(r.h > a.h) r.h = a.h;
+    r.x = (u32)clampi_((int)r.x, (int)a.x, (int)(a.x + a.w - r.w));
+    r.y = (u32)clampi_((int)r.y, (int)a.y, (int)(a.y + a.h - r.h));
+    return r;
+}
+#endif
 
 int win_at(int x, int y){
     for(int i = zn - 1; i >= 0; i--){
@@ -146,6 +157,7 @@ static void place(int a){
     return;
 #else
     u32 avail = (u32)scr_h - 48 - 2 * 12 - 24;      /* screen minus taskbar and margins */
+    if(lay_edge() != EDGE_NONE) avail = work_area().h;
     u32 h = avail * 90 / 100;
     if(h < 560) h = avail < 560 ? avail : 560;
     if(h > 720) h = 720;
@@ -160,6 +172,7 @@ static void place(int a){
     if(ymax < ymin) ymax = ymin;
     y = clampi_(y, ymin, ymax);
     rects[a] = (rect_t){ (u32)clampi_(x, 0, scr_w - (int)w), (u32)y, w, h };
+    if(lay_edge() != EDGE_NONE) rects[a] = fit_into(rects[a], work_area());
 #endif
 }
 
@@ -182,6 +195,9 @@ void win_open_app(int a, u64 now){
     ghost[a].on = 0;
     if(!is_open[a]){
         if(has_mem[a]) rects[a] = remembered[a];   /* where it was last time */
+#ifndef PHONE
+        if(has_mem[a] && lay_edge() != EDGE_NONE) rects[a] = fit_into(rects[a], work_area());
+#endif
         else place(a);
         is_max[a] = 0;
         is_open[a] = 1;
@@ -228,7 +244,15 @@ void win_set_size(int a, int w, int h){
     if(h < WIN_MIN_H) h = WIN_MIN_H;
     if(w > scr_w) w = scr_w;
     /* nothing covers the taskbar strip: a window resized at the bottom stops above it */
-    if((int)rects[a].y + h > scr_h - 60) h = scr_h - 60 - (int)rects[a].y;
+    int bottom = scr_h - 60;
+#ifndef PHONE
+    if(lay_edge() != EDGE_NONE){
+        rect_t wa = work_area();
+        bottom = (int)(wa.y + wa.h);
+        if((int)rects[a].x + w > (int)(wa.x + wa.w)) w = (int)(wa.x + wa.w) - (int)rects[a].x;
+    }
+#endif
+    if((int)rects[a].y + h > bottom) h = bottom - (int)rects[a].y;
     rects[a].w = (u32)w;
     rects[a].h = (u32)h;
 }
@@ -242,7 +266,18 @@ void win_move(int a, int x, int y){
     /* the title bar stays grabbable and the window stops above the taskbar pill */
     if(x < -(int)rects[a].w + 60) x = -(int)rects[a].w + 60;
     if(x > scr_w - 60) x = scr_w - 60;
-    if((int)rects[a].y + (int)rects[a].h > scr_h - 60) y = scr_h - 60 - (int)rects[a].h;
+    int bottom = scr_h - 60, topmost = 0;
+#ifndef PHONE
+    if(lay_edge() != EDGE_NONE){                       /* a docked bar is not to be covered */
+        rect_t wa = work_area();
+        bottom = (int)(wa.y + wa.h);
+        topmost = (int)wa.y;
+        if(lay_edge() == EDGE_LEFT && x < (int)wa.x) x = (int)wa.x;
+        if(lay_edge() == EDGE_RIGHT && x > (int)(wa.x + wa.w - rects[a].w)) x = (int)(wa.x + wa.w - rects[a].w);
+    }
+#endif
+    if(y + (int)rects[a].h > bottom) y = bottom - (int)rects[a].h;
+    if(y < topmost) y = topmost;
     rects[a].x = (u32)x;
     rects[a].y = (u32)y;
 }
@@ -382,8 +417,39 @@ static rect_t ghost_rect(int a, u64 now){
 static rect_t snap_rect(int zone){
     rect_t w = work_area();
     if(zone == 3 || ui_portrait()) return w;     /* on a phone the windows span the screen */
-    return (rect_t){ zone == 1 ? 0 : w.w / 2, w.y, w.w / 2, w.h };
+    return (rect_t){ zone == 1 ? w.x : w.x + w.w / 2, w.y, w.w / 2, w.h };
 }
+
+#ifndef PHONE
+/* The island and taskbar are on a new edge: every window finds its place in the new free
+ * area, and glides there with everything else. */
+static rect_t move_from[UI_MAX_APPS], move_to[UI_MAX_APPS];
+static int moving[UI_MAX_APPS];
+void win_relayout(int animate){
+    rect_t wa = work_area();
+    for(int a = 0; a < UI_MAX_APPS; a++){
+        if(has_mem[a]) remembered[a] = fit_into(remembered[a], wa);
+        moving[a] = 0;
+        if(!is_open[a]) continue;
+        rect_t to;
+        if(is_max[a] == 1) to = wa;
+        else if(is_max[a] == 2) to = snap_rect((int)rects[a].x + (int)rects[a].w / 2 < scr_w / 2 ? 1 : 2);
+        else to = fit_into(rects[a], wa);
+        if(is_max[a]) saved[a] = fit_into(saved[a], wa);
+        if(animate && ui_anim_on){ move_from[a] = rects[a]; move_to[a] = to; moving[a] = 1; }
+        else rects[a] = to;
+        dirty[a] = 1;
+    }
+}
+void win_relayout_step(void){
+    for(int a = 0; a < UI_MAX_APPS; a++){
+        if(!moving[a]) continue;
+        rects[a] = lay_mix_rect(move_from[a], move_to[a]);
+        if(!lay_moving()) moving[a] = 0;
+        dirty[a] = 1;
+    }
+}
+#endif
 
 /* What was last drawn of each window; a difference from now means it must be redrawn,
  * both where it was and where it is. */

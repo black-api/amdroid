@@ -3,9 +3,34 @@
 /* Shared between the GUI core modules (not used by apps). */
 #include "amdroid/ui.h"
 
+/* ---- backdrop.c: the blurred desktop behind the Start menu and the panels ---- */
+#ifndef PHONE
+void bd_desk_tick(int want, u64 now);
+int  bd_desk_ready(void);
+void bd_desk_draw(u64 now);
+#endif
+
 /* ---- gui.c: repainting. A layer calls these when what it shows has changed. ---- */
 void gui_damage(int x, int y, int w, int h);
 void gui_damage_all(void);
+
+/* ---- layout.c: the edge the island and taskbar are on, and the area left free (desktop) ---- */
+enum { EDGE_NONE, EDGE_TOP, EDGE_BOTTOM, EDGE_LEFT, EDGE_RIGHT };   /* NONE: island top, bar bottom */
+#define LAY_STRIP_H 56                /* the taskbar and the island's bar, one above the other */
+#define LAY_STRIP_W 60                 /* the standing taskbar with the island's ball over it */
+void   lay_init(u32 sw, u32 sh);
+void   lay_tick(u64 now);
+int    lay_edge(void);
+rect_t lay_work(void);                 /* the free area now (it glides while the bars move) */
+rect_t lay_work_to(void);              /* ...and where it is going */
+int    lay_t(void);                    /* 0..255, eased: how far a move has got */
+int    lay_moving(void);
+int    lay_mix(int a, int b);
+rect_t lay_mix_rect(rect_t a, rect_t b);
+void   tb_relayout_begin(void);        /* taskbar.c, desktop.c, windows.c: the edge is changing */
+void   desk_relayout_begin(void);
+void   win_relayout(int animate);
+void   win_relayout_step(void);
 
 /* ---- osk.c: the touch keyboard ---- */
 void osk_init(u32 w, u32 h);
@@ -150,6 +175,8 @@ int    tb_clock_hit(rect_t bar, int x, int y);      /* the clock: opens the Noti
 void   tb_draw(const item_t *it, int n, rect_t bar, int hover, int hover_amt, int top, int start_open);
 u32    tb_cpu_tenths(void);               /* CPU use now, in tenths of a percent */
 u32    tb_ram_pct(void);
+int    ui_glass_panel_flat(u32 x, u32 y, u32 w, u32 h, u32 r);   /* ui.c: glass with no edge line */
+void   tb_update(int n, u32 sw, u32 sh);     /* every turn, before anything asks for the bar */
 void   tb_damage(int n, rect_t bar, int hover, int hover_amt, int top, int start_open, u64 now);
 /* The Start menu: a search box and the entries that match it. An entry is an app index,
  * UI_MAX_APPS for Terminal or UI_MAX_APPS + 1 for Sign out. */
@@ -173,9 +200,32 @@ void isl_damage(u64 now);
 int  isl_hit(int x, int y);                   /* is the pointer on the island */
 void isl_press(int x, int y);                 /* a press on it: a click, or the start of a drag */
 int  isl_drag(int mx, int my, int held);      /* every turn: follows the drag; returns the app a click opens, or -1 */
-int  isl_dragging(void);
+int  isl_dragging(void);                /* carried under the pointer */
+int  isl_sliding(void);                 /* being slid up or down its side */
+#define ISL_BAR_CLICK (-2)              /* isl_drag: a click on the one-piece taskbar */
+void isl_press_bar(int x, int y);       /* a press on it: the taskbar's click, or a drag */
+int  isl_drop_take(rect_t *r);          /* once after a drag: where it was let go */
+int  tb_notch_hit(int x, int y);        /* taskbar.c: docked, is (x, y) on the one-piece bar */
+rect_t tb_notch_rect(void);             /* its shape now (w 0 when not docked) */
+int  isl_pressing(void);                /* the button is down on the island or its bar */
+int  tb_face_hit(int x, int y);         /* docked on a side: on the live ball */
+/* face.c: the live ball */
+#define FACE_DONE (-2)                  /* face_click: nothing more to do */
+#define FACE_CARD (-3)                  /* open the island's card */
+void face_tick(u64 now);
+u32  face_sig(void);                    /* changes when it must be drawn again */
+void face_draw(int cx, int cy, int r);
+int  face_click(void);                  /* an app to open, or FACE_* */
+void face_shot(void);                   /* a screenshot was taken */
+void face_note(int app);                /* a notification arrived... */
+void face_seen(void);                   /* ...and has been looked at */
+int  face_holding(void);                /* a card should wait: the ball is showing something short */
+int  store_progress(void);              /* apps/store.c: 0..100 while a download runs, else -1 */
+void tb_hold(int on);                   /* something is open from it: a side bar stays out */
 int  isl_click(void);                         /* returns the app a clicked notification opens, or -1 */
 void isl_reset_position(void);
+void isl_damage_hint(void);
+void isl_draw_hint(void);               /* while it is dragged: the edge it would go to */
 void isl_close(void);
 void isl_toggle_open(void);
 int  isl_step(int cur, int target);           /* one tick of the island's easing */
