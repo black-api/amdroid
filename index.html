@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Am-Droid: an operating system for 64-bit PCs</title>
-<meta name="description" content="Download Am-Droid 0.1.0, a from-scratch operating system with a desktop and a phone interface, and try it in a virtual machine.">
+<meta name="description" content="Download Am-Droid, a from-scratch operating system with a desktop and a phone interface, and try it in a virtual machine.">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Am-Droid: an operating system for 64-bit PCs">
-<meta property="og:description" content="Version 0.1.0: desktop and phone builds to try in QEMU.">
+<meta property="og:description" content="Desktop and phone builds to try in QEMU.">
 <meta property="og:image" content="https://black-api.github.io/amdroid/share.jpg">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
@@ -92,7 +92,7 @@
       <div class="nav__item"><a class="nav__link" href="#run">Setup</a></div>
       <div class="nav__item"><a class="nav__link" href="#limits">Limits</a></div>
     </nav>
-    <div class="nav__actions"><a class="btn btn--primary" href="https://github.com/black-api/amdroid/releases/download/v0.1.0/amdroid-0.1.0-desktop.iso">Download desktop ISO</a></div>
+    <div class="nav__actions"><a class="btn btn--primary" data-dl="desktop" href="https://github.com/black-api/amdroid/releases/download/v0.1.1/amdroid-0.1.1-desktop.iso">Download desktop ISO</a></div>
     <button class="nav__toggle" type="button" aria-expanded="false" aria-label="Menu"><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5h14M2 13h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
   </div>
 </header>
@@ -102,9 +102,9 @@
     <div class="wrap"><div class="hero-text grid hero__grid">
       <div class="hero__text span-5">
         <h1 id="hero-h">Am-Droid, an operating system for 64-bit PCs</h1>
-        <p class="hero__lead">Written from scratch, with a desktop, a phone interface, a web browser and its own apps. Version 0.1.0 is an early release to try in a virtual machine.</p>
-        <div class="btn-row"><a class="btn btn--primary" href="https://github.com/black-api/amdroid/releases/download/v0.1.0/amdroid-0.1.0-desktop.iso">Download desktop ISO</a><a class="btn btn--secondary" href="https://github.com/black-api/amdroid/releases/download/v0.1.0/amdroid-0.1.0-touch.iso">Download phone ISO</a></div>
-        <p class="hero__proof">Each file is about 114 MB.</p>
+        <p class="hero__lead">Written from scratch, with a desktop, a phone interface, a web browser and its own apps. Version <span data-version>0.1.1</span> is an early release to try in a virtual machine.</p>
+        <div class="btn-row"><a class="btn btn--primary" data-dl="desktop" href="https://github.com/black-api/amdroid/releases/download/v0.1.1/amdroid-0.1.1-desktop.iso">Download desktop ISO</a><a class="btn btn--secondary" data-dl="touch" href="https://github.com/black-api/amdroid/releases/download/v0.1.1/amdroid-0.1.1-touch.iso">Download phone ISO</a></div>
+        <p class="hero__proof">Each file is about <span data-size>114</span> MB.</p>
       </div>
       <div class="hero__art span-6 start-7" role="img" aria-label="The Am-Droid desktop with its Settings window open, and the three steps to run it">
         <div class="ly-piece ly-piece--main d-win d-win--dark shot-win" aria-hidden="true">
@@ -155,15 +155,15 @@
       <div class="grid grid--top">
         <div class="span-5">
           <h3 class="t-card">Am-Droid desktop command</h3>
-          <pre class="cmd">qemu-system-x86_64 -m 1G -cdrom amdroid-0.1.0-desktop.iso</pre>
+          <pre class="cmd">qemu-system-x86_64 -m 1G -cdrom <span data-file="desktop">amdroid-0.1.1-desktop.iso</span></pre>
           <h3 class="t-card">Am-Droid phone command</h3>
-          <pre class="cmd">qemu-system-x86_64 -m 1G -vga none -device bochs-display,xres=600,yres=800,xmax=600,ymax=800 -cdrom amdroid-0.1.0-touch.iso</pre>
+          <pre class="cmd">qemu-system-x86_64 -m 1G -vga none -device bochs-display,xres=600,yres=800,xmax=600,ymax=800 -cdrom <span data-file="touch">amdroid-0.1.1-touch.iso</span></pre>
           <div id="limits">
           <h3 class="t-card">Known limits of Am-Droid</h3>
           <ul class="rows">
             <li><p>Tested in QEMU. Real hardware may not work.</p></li>
-            <li><p>The App Store cannot connect yet.</p></li>
-            <li><p>HTTPS sites need a helper program on your computer.</p></li>
+            <li><p>Playing YouTube needs a helper program on your computer.</p></li>
+            <li><p>Many websites will not look or work as they should.</p></li>
             <li><p>No installer or updates from inside the system.</p></li>
             <li><p>Without a virtual disk, changes are not saved.</p></li>
           </ul>
@@ -179,10 +179,10 @@
   <div class="wrap">
     <div class="closing__cta close--type">
       <div class="section-head">
-        <h2 id="close-h">Try Am-Droid 0.1.0</h2>
+        <h2 id="close-h">Try Am-Droid <span data-version>0.1.1</span></h2>
         <p>Start with the desktop build in a virtual machine.</p>
       </div>
-      <a class="btn btn--primary btn--xl btn--wide" href="https://github.com/black-api/amdroid/releases/download/v0.1.0/amdroid-0.1.0-desktop.iso">Download desktop ISO<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
+      <a class="btn btn--primary btn--xl btn--wide" data-dl="desktop" href="https://github.com/black-api/amdroid/releases/download/v0.1.1/amdroid-0.1.1-desktop.iso">Download desktop ISO<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
     </div>
     <div class="closing__links">
       <div class="grid">
@@ -192,7 +192,7 @@
         </div>
         <div class="span-2 footer__col"><h3>Tour</h3><ul><li><a href="#desktop">Desktop</a></li><li><a href="#phone">Phone</a></li></ul></div>
         <div class="span-2 footer__col"><h3>Setup</h3><ul><li><a href="#run">QEMU commands</a></li><li><a href="#limits">Known limits</a></li></ul></div>
-        <div class="span-2 footer__col"><h3>Files</h3><ul><li><a href="https://github.com/black-api/amdroid/releases/download/v0.1.0/amdroid-0.1.0-touch.iso">Phone ISO</a></li><li><a href="https://github.com/black-api/amdroid/releases/tag/v0.1.0">Checksums and licences</a></li></ul></div>
+        <div class="span-2 footer__col"><h3>Files</h3><ul><li><a data-dl="touch" href="https://github.com/black-api/amdroid/releases/download/v0.1.1/amdroid-0.1.1-touch.iso">Phone ISO</a></li><li><a data-dl="release" href="https://github.com/black-api/amdroid/releases/tag/v0.1.1">Checksums and licences</a></li></ul></div>
         <div class="span-2 footer__col"><h3>Project</h3><ul><li><a href="https://github.com/black-api/amdroid">Source code</a></li></ul></div>
       </div>
       <div class="footer__legal"><span>&copy; 2026 Am-Droid</span></div>
@@ -200,9 +200,10 @@
   </div>
 </footer>
 <nav class="actionbar" aria-label="Quick actions">
-  <a class="btn btn--primary" href="https://github.com/black-api/amdroid/releases/download/v0.1.0/amdroid-0.1.0-desktop.iso">Download desktop ISO</a>
+  <a class="btn btn--primary" data-dl="desktop" href="https://github.com/black-api/amdroid/releases/download/v0.1.1/amdroid-0.1.1-desktop.iso">Download desktop ISO</a>
 </nav>
 <script type="module" src="assets/system.js"></script>
 <script type="module" src="assets/layout/layout.js"></script>
+<script type="module" src="assets/release.js"></script>
 </body>
 </html>
