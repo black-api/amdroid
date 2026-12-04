@@ -16,6 +16,8 @@ int  reel_begin(const void *owner);
 /* Ends the presentation if `owner` has it (stops the sound). Reel keeps running. */
 void reel_end(const void *owner);
 int  reel_owned_by(const void *owner);
+/* Someone has a presentation, playing or paused. */
+int  reel_active(void);
 /* Ends the process too (frees its memory). */
 void reel_shutdown(void);
 int  reel_alive(void);

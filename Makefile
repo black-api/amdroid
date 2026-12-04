@@ -473,7 +473,7 @@ disk.img: $(ADP_FILES) $(PKG_OUT)/BROKEN.ADP
 	mkfs.fat -C -F 32 -S 512 -s 1 $@ 65536
 	mcopy -o -i $@ $(ADP_FILES) $(PKG_OUT)/BROKEN.ADP ::/
 	@mkdir -p out
-	@echo "black-api.github.io/amdroid-store" > out/STORE.CFG
+	@echo "https://black-api.github.io/amdroid-store" > out/STORE.CFG
 	mcopy -o -i $@ out/STORE.CFG ::/
 
 disk: disk.img
