@@ -13,6 +13,8 @@
  * always match what is on screen. Motion is time-based and eased; the window is redrawn
  * every tick only while something is moving. */
 #include "amdroid/ui.h"
+#include "amdroid/tls.h"
+#include "string.h"
 #include "amdroid/font.h"
 #include "amdroid/pkg.h"
 #include "amdroid/fuss.h"
@@ -324,7 +326,8 @@ static int updates_count(void){
 
 /* ------------------------------------------------------------------ the store server */
 static char srv_host[48] = "black-api.github.io";
-static u16 srv_port = 80;
+static u16 srv_port = 443;
+static int srv_https = 1;
 static char srv_base[64] = "/amdroid-store";
 static u32 srv_ip;
 
@@ -351,17 +354,28 @@ static void load_config(void){
     while(got && (buf[got-1] == '\n' || buf[got-1] == '\r' || buf[got-1] == ' ')) buf[--got] = 0;
     if(!got) return;
 
+    /* "https://host..." or port 443 means HTTPS; anything else is plain HTTP */
+    srv_https = 0;
+    u32 skip = 0;
+    if(got > 8 && !strncmp(buf, "https://", 8)){ srv_https = 1; skip = 8; }
+    else if(got > 7 && !strncmp(buf, "http://", 7)) skip = 7;
+    if(skip){
+        for(u32 k = skip; k <= got; k++) buf[k - skip] = buf[k];
+        got -= skip;
+    }
+
     u32 n = 0;
     while(n < got && buf[n] != ':' && buf[n] != '/' && n < sizeof srv_host - 1){ srv_host[n] = buf[n]; n++; }
     srv_host[n] = 0;
-    srv_port = 80;
+    srv_port = srv_https ? 443 : 80;
     srv_base[0] = 0;
 
     if(n < got && buf[n] == ':'){
         n++;
         srv_port = 0;
         while(n < got && buf[n] >= '0' && buf[n] <= '9') srv_port = srv_port * 10 + (u16)(buf[n++] - '0');
-        if(!srv_port) srv_port = 80;
+        if(!srv_port) srv_port = srv_https ? 443 : 80;
+        if(srv_port == 443) srv_https = 1;
     }
     if(n < got && buf[n] == '/'){
         u32 bn = 0;
@@ -388,7 +402,7 @@ static job_t job;
 static int queue[QMAX], nqueue;      /* catalog indexes waiting to download */
 
 static void job_free(void){
-    if(job.sock >= 0){ tcp_close(job.sock); job.sock = -1; }
+    if(job.sock >= 0){ stream_close(job.sock); job.sock = -1; }
     if(job.buf){ kfree(job.buf); job.buf = 0; }
 }
 
@@ -445,7 +459,8 @@ static void job_step(void){
         ui_cat(req, " HTTP/1.0\r\nHost: ");
         ui_cat(req, srv_host);
         ui_cat(req, "\r\nUser-Agent: AmDroid-Store/1\r\n\r\n");
-        if(tcp_send(job.sock, req, slen(req)) != 0){ job.state = J_FAIL; return; }
+        if(srv_https && tls_start(job.sock, srv_host) != 0){ job.sock = -1; job.state = J_FAIL; return; }
+        if(stream_send(job.sock, req, slen(req)) != 0){ job.state = J_FAIL; return; }
         job.state = J_RECV;
         job.last = now_ms();
         return;
@@ -461,17 +476,17 @@ static void job_step(void){
             kfree(job.buf);
             job.buf = nb; job.cap *= 2;
         }
-        int got = tcp_recv(job.sock, job.buf + job.len, job.cap - job.len - 1, 0);
+        int got = stream_recv(job.sock, job.buf + job.len, job.cap - job.len - 1, 0);
         if(got <= 0) break;
         job.len += (u32)got;
         job.last = now_ms();
         if(!job.body) parse_head();
     }
-    if(tcp_closed(job.sock) || (job.body && job.total && job.len - job.body >= job.total)){
+    if(stream_closed(job.sock) || (job.body && job.total && job.len - job.body >= job.total)){
         if(!job.body) parse_head();
         job.buf[job.len] = 0;
         job.state = (job.body && job.status == 200) ? J_DONE : J_FAIL;
-        tcp_close(job.sock); job.sock = -1;
+        stream_close(job.sock); job.sock = -1;
         return;
     }
     if(now_ms() - job.last > 8000){ job.state = J_FAIL; }

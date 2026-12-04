@@ -23,8 +23,12 @@ int  tcp_closed(int sock);                        /* 1 once the peer closed and 
 void tcp_close(int sock);
 
 /* DNS and UDP */
-int  net_resolve(const char *name, u32 *ip, u32 server, u16 port);   /* server 0 = the DHCP DNS */
-u32  net_dns(void);
+int  net_resolve(const char *name, u32 *ip, u32 server, u16 port);   /* server 0 = net_dns() */
+u32  net_dns(void);                              /* the DNS server in use */
+u32  net_dns_auto(void);                         /* the one the network handed out (DHCP) */
+u32  net_dns_chosen(void);                       /* the user's own choice; 0 = automatic */
+void net_dns_choose(u32 ip);                     /* 0 = automatic; kept in DNS.CFG */
+int  net_parse_ip(const char *s, u32 *ip);       /* "a.b.c.d" -> 0, anything else -1 */
 int  udp_bind(u16 port, void (*fn)(u32 src, u16 sport, const u8 *d, u32 n));
 void udp_unbind(u16 port);
 int  udp_send(u32 ip, u16 dport, u16 sport, const void *data, u32 len);
