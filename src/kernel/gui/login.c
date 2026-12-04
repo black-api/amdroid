@@ -1,4 +1,5 @@
 /* The login screen: pick an account, type its password, go in. */
+#include "amdroid/logo.h"
 #include "amdroid/gui.h"
 #include "amdroid/fb.h"
 #include "amdroid/mouse.h"
@@ -41,6 +42,7 @@ static void draw_screen(u32 sw, u32 sh, const char *names[], const int uids[], i
     date[2] = (char)('0' + t.year / 10 % 10);   date[3] = (char)('0' + t.year % 10); date[4] = '-';
     date[5] = (char)('0' + t.month / 10); date[6] = (char)('0' + t.month % 10); date[7] = '-';
     date[8] = (char)('0' + t.day / 10);   date[9] = (char)('0' + t.day % 10); date[10] = 0;
+    if(sh / 8 >= 64) ui_logo((int)sw / 2 - 32, (int)sh / 8 - 64, 64);
     ui_text((sw - ui_text_w(clk, 4)) / 2, sh / 8, clk, C_TEXT, 4);
     ui_text((sw - ui_text_w(date, UI_SCALE)) / 2, sh / 8 + 84, date, C_MUTED, UI_SCALE);
 

@@ -89,7 +89,7 @@ static void gpart(void *arg, int p, int np){
 }
 
 static u32 glass_sig(void){
-    u32 h = (u32)ui_wall_index() * 131u + (u32)ui_accent_index() * 17u + (u32)ui_prefs.glass_blur;
+    u32 h = ui_wall_gen() * 131u + (u32)ui_accent_index() * 17u + (u32)ui_prefs.glass_blur;
 #ifdef PHONE
     return h * 1000003u + ph_home_sig();
 #else
@@ -97,17 +97,49 @@ static u32 glass_sig(void){
 #endif
 }
 
+/* The quarter-size pictures the blur works in. */
+static int smalls(void){
+    u32 w = fb_width(), h = fb_height();
+    if(small_a && small_b && lw == w && lh == h) return 1;
+    int save = heap_owner; heap_owner = 0;
+    sw = (w + DS - 1) / DS; sh = (h + DS - 1) / DS;
+    small_a = kmalloc(sw * sh * 4);
+    small_b = kmalloc(sw * sh * 4);
+    heap_owner = save;
+    lw = w; lh = h;
+    return small_a && small_b;
+}
+
+/* Blurs 'layer' in place: shrink, blur and grow back. Every stage is split by rows (or columns)
+ * across the CPU cores, each stage finishing before the next starts. */
+static void blur_layer(int rad){
+    gjob_t j = { 0, rad };
+    j.stage = 0; smp_parallel(gpart, &j);
+    for(int pass = 0; pass < 3; pass++){                 /* three passes each way: close to a gaussian */
+        j.stage = 1; smp_parallel(gpart, &j);
+        j.stage = 2; smp_parallel(gpart, &j);
+    }
+    j.stage = 3; smp_parallel(gpart, &j);
+}
+
+/* The same blur for somebody else's screen-sized picture. */
+int glass_blur_picture(u32 *pic, int rad){
+    if(!smalls()) return 0;
+    u32 *keep = layer;
+    layer = pic;
+    blur_layer(rad);
+    layer = keep;
+    return 1;
+}
+
 static int build(void){
     u32 w = fb_width(), h = fb_height();
-    if(!layer || lw != w || lh != h){
+    if(!smalls()){ failed = 1; return 0; }
+    if(!layer){
         int save = heap_owner; heap_owner = 0;          /* not charged to whichever app is drawing */
         layer = kmalloc(w * h * 4);
-        sw = (w + DS - 1) / DS; sh = (h + DS - 1) / DS;
-        small_a = kmalloc(sw * sh * 4);
-        small_b = kmalloc(sw * sh * 4);
         heap_owner = save;
-        lw = w; lh = h;
-        if(!layer || !small_a || !small_b){ failed = 1; layer = NULL; return 0; }
+        if(!layer){ failed = 1; return 0; }
     }
     /* what is really behind the glass, with no windows on it */
     fb_target(layer, lw, lh);
@@ -118,23 +150,23 @@ static int build(void){
     desk_draw_plain();
 #endif
     fb_target_screen();
-    /* shrink, blur and grow back: every stage is split by rows (or columns) across the CPU
-     * cores, each stage finishing before the next starts */
-    gjob_t j = { 0, BLUR_R[clampi(ui_prefs.glass_blur, 0, 2)] };
-    j.stage = 0; smp_parallel(gpart, &j);
-    for(int pass = 0; pass < 3; pass++){                 /* three passes each way: close to a gaussian */
-        j.stage = 1; smp_parallel(gpart, &j);
-        j.stage = 2; smp_parallel(gpart, &j);
-    }
-    j.stage = 3; smp_parallel(gpart, &j);
+    blur_layer(BLUR_R[clampi(ui_prefs.glass_blur, 0, 2)]);
     built_sig = glass_sig();
     have = 1;
     return 1;
 }
 
 const u32 *glass_backdrop(void){
-    if(!ui_prefs.glass || failed) return NULL;
-    if(!have || built_sig != glass_sig()){ if(!build()) return NULL; }
+    static int building = 0;
+    /* What goes into the picture has glass panels of its own (the phone's widgets): while it is
+     * being made they are told there is no glass, or it would start making itself again. */
+    if(!ui_prefs.glass || failed || building) return NULL;
+    if(!have || built_sig != glass_sig()){
+        building = 1;
+        int ok = build();
+        building = 0;
+        if(!ok) return NULL;
+    }
     return layer;
 }
 

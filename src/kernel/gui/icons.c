@@ -1,5 +1,6 @@
 /* Icons, drawn from rectangles so no image files are needed. Each is 32x32. */
 #include "amdroid/ui.h"
+#include "amdroid/logo.h"
 #include "amdroid/fb.h"
 #include "amdroid/heap.h"
 
@@ -39,11 +40,8 @@ static void arrow(int ax, int ay, u32 c, int dir){
 static void draw_icon(int which, u32 x, u32 y, u32 c){
     int ix = (int)x, iy = (int)y;
     switch(which){
-        case UI_ICO_START:                               /* four rounded tiles */
-            ui_rrect(x + 3,  y + 3,  11, 11, 3, c);
-            ui_rrect(x + 18, y + 3,  11, 11, 3, c);
-            ui_rrect(x + 3,  y + 18, 11, 11, 3, c);
-            ui_rrect(x + 18, y + 18, 11, 11, 3, c);
+        case UI_ICO_START:                               /* the Wings logo */
+            logo_mono(ix, iy, 32, c);
             break;
         case UI_ICO_SEARCH:                              /* lens ring + handle */
             ui_ring(ix + 13, iy + 13, 9, 3, c);
@@ -66,10 +64,8 @@ static void draw_icon(int which, u32 x, u32 y, u32 c){
             }
             break;
         }
-        case UI_ICO_ABOUT:                               /* info badge */
-            ui_ring(ix + 16, iy + 16, 12, 2, c);
-            ui_disc(ix + 16, iy + 10, 2, c);
-            ui_line(ix + 16, iy + 14, ix + 16, iy + 22, 3, c);
+        case UI_ICO_ABOUT:                               /* the Wings logo */
+            logo_mono(ix, iy, 32, c);
             break;
         case UI_ICO_CALC:                                /* rounded body, screen, keys */
             ui_rrect(x + 5, y + 2, 22, 28, 4, c);

@@ -45,10 +45,13 @@ void fb_clear(u32 color);
 void fb_draw_char(u32 x, u32 y, char c, u32 fg, u32 bg);
 void fb_draw_text(u32 x, u32 y, const char *s, u32 fg, u32 bg);
 void fb_blit(const u32 *src);        /* the clipped part of a screen-sized picture */
+/* rows [y, y+h) of a cross-fade between two screen-sized pictures; t: 0 = a .. 256 = b */
+void fb_blit_fade(const u32 *a, const u32 *b, u32 y, u32 h, u32 t);
 void fb_scroll_up(u32 dy, u32 bg);   /* scroll the back buffer up by dy rows */
 
 void fb_swap(void);                              /* show the rows drawn since the last swap */
 void fb_present(u32 x, u32 y, u32 w, u32 h);     /* show one rectangle */
+const u32 *fb_backbuffer(void);                  /* what is drawn: width x height pixels, 0xRRGGBB */
 
 /* Bochs/QEMU VGA only: sets a linear mode of w x h x 32 and returns its base and pitch.
    Returns 0 (and changes nothing) when the card is not present or refuses the mode. */

@@ -134,6 +134,8 @@ C_SRCS = \
  src/kernel/net/wpa_sm.c \
  src/kernel/net/ccmp.c \
  src/kernel/net/net.c \
+ src/kernel/net/tls.c \
+ src/kernel/net/fetch.c \
  src/kernel/tel/tel.c \
  src/kernel/tel/telstore.c \
  src/kernel/crypto/sha256.c \
@@ -300,8 +302,32 @@ mediatest: $(CODECS_DONE)
 
 userprogs: $(USER_ELFS)
 
-$(KERNEL): $(OBJS) out/user/husser.bin out/user/husser_defs.inc out/user/reel.bin out/user/reel_defs.inc
-	$(LD) $(LDFLAGS) $(OBJS) -o $(KERNEL)
+# BearSSL (TLS for HTTPS) is vendored (downloaded + checksummed) by tools/bearssl/fetch.sh and
+# built freestanding into a library; the kernel links only what it uses. Its platform helpers
+# (host RNG, host clock) and its x86 intrinsics are switched off.
+BEAR_DONE   = out/bearssl/.done
+BEAR_DIR    = out/bearssl/src/bearssl-0.6
+BEAR_LIB    = out/bearssl/libbearssl.a
+BEAR_CFLAGS = $(filter-out -Wall -Wextra,$(CFLAGS)) -w -I$(BEAR_DIR)/inc -I$(BEAR_DIR)/src \
+              -DBR_RDRAND=0 -DBR_USE_URANDOM=0 -DBR_USE_GETENTROPY=0 -DBR_USE_WIN32_RAND=0 \
+              -DBR_USE_UNIX_TIME=0 -DBR_USE_WIN32_TIME=0 -DBR_AES_X86NI=0 -DBR_SSE2=0 -DBR_POWER8=0
+
+$(BEAR_DONE):
+	bash tools/bearssl/fetch.sh
+
+# one library from all its sources (listed after the download, so a recursive shell does it)
+$(BEAR_LIB): $(BEAR_DONE)
+	@mkdir -p out/bearssl/obj
+	@echo "bearssl: compiling"
+	@set -e; for f in $$(find $(BEAR_DIR)/src -name '*.c'); do \
+	    $(CC) $(BEAR_CFLAGS) -c $$f -o out/bearssl/obj/$$(basename $$f .c).o; done
+	@rm -f $@ && ar rcs $@ out/bearssl/obj/*.o
+
+src/kernel/net/tls.o: CFLAGS += -I$(BEAR_DIR)/inc
+src/kernel/net/tls.o: $(BEAR_DONE) src/kernel/net/tls_roots.inc
+
+$(KERNEL): $(OBJS) out/user/husser.bin out/user/husser_defs.inc out/user/reel.bin out/user/reel_defs.inc $(BEAR_LIB)
+	$(LD) $(LDFLAGS) $(OBJS) $(BEAR_LIB) -o $(KERNEL)
 
 out/user/%.elf: src/user/c/%.c src/user/c/ulib.c src/user/c/ulib.h src/user/c/linker.ld
 	@mkdir -p out/user

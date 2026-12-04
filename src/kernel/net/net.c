@@ -1,6 +1,7 @@
 /* net.c — Ethernet, ARP, IPv4, ICMP echo, UDP, DHCP, DNS, and TCP (client and
  * server). Polled: callers drive the stack by calling net_poll() while they
  * wait. The address comes from DHCP; 10.0.2.15 is the fallback (QEMU's user net). */
+#include "amdroid/fat32.h"
 #include "amdroid/net.h"
 #include "amdroid/nic.h"
 #include "amdroid/timer.h"
@@ -325,8 +326,7 @@ static int dns_query(u32 server, u16 port, const char *name, u32 *ip){
     return ok;
 }
 
-/* name -> IPv4. Dotted addresses are returned as they are. */
-int net_resolve(const char *name, u32 *ip, u32 server, u16 port){
+int net_parse_ip(const char *name, u32 *ip){
     u32 parts[4]; int k = 0; u32 v = 0; int digits = 0; const char *p = name;
     for(;;){
         if(*p >= '0' && *p <= '9'){ v = v * 10 + (u32)(*p - '0'); digits++; }
@@ -337,14 +337,60 @@ int net_resolve(const char *name, u32 *ip, u32 server, u16 port){
         } else break;
         p++;
     }
-    if(!server) server = dns_ip;
+    return -1;
+}
+
+/* The DNS server: the one DHCP handed out, unless the user chose another (DNS.CFG). */
+#define DNS_FILE  "DNS.CFG"
+#define DNS_CACHE 32
+static struct { char name[64]; u32 ip; u64 at; } cache[DNS_CACHE];
+static u32 dns_own;
+static int dns_own_loaded;
+
+u32 net_dns_chosen(void){
+    if(!dns_own_loaded && fat32_ready()){
+        dns_own_loaded = 1;
+        char s[24];
+        u32 n = 0, ip = 0;
+        if(fat32_read_path(DNS_FILE, s, sizeof s - 1, &n) == 0){
+            if(n > sizeof s - 1) n = sizeof s - 1;
+            s[n] = 0;
+            for(u32 i = 0; i < n; i++) if(s[i] == '\r' || s[i] == '\n'){ s[i] = 0; break; }
+            if(net_parse_ip(s, &ip) == 0) dns_own = ip;
+        }
+    }
+    return dns_own;
+}
+
+void net_dns_choose(u32 ip){
+    dns_own = ip;
+    dns_own_loaded = 1;
+    memset(cache, 0, sizeof cache);              /* the old server's answers no longer count */
+    if(!fat32_ready()) return;                   /* no disk: the choice lasts until reboot */
+    char s[24];
+    int n = 0;
+    for(int part = 3; part >= 0; part--){
+        u32 v = (ip >> (part * 8)) & 0xFF;
+        if(v >= 100) s[n++] = (char)('0' + v / 100);
+        if(v >= 10) s[n++] = (char)('0' + v / 10 % 10);
+        s[n++] = (char)('0' + v % 10);
+        s[n++] = part ? '.' : '\n';
+    }
+    fat32_write_path(DNS_FILE, s, (u32)n);
+}
+
+u32 net_dns(void){ return net_dns_chosen() ? dns_own : dns_ip; }
+u32 net_dns_auto(void){ return dns_ip; }
+
+/* name -> IPv4. Dotted addresses are returned as they are. */
+int net_resolve(const char *name, u32 *ip, u32 server, u16 port){
+    if(net_parse_ip(name, ip) == 0) return 0;
+    if(!server) server = net_dns();
     if(!port) port = 53;
     if(!server) return -1;
     /* answers from the usual server are kept for 5 minutes: a page's images and scripts
        come from a handful of hosts, and each lookup is a round trip */
-    #define DNS_CACHE 32
-    static struct { char name[64]; u32 ip; u64 at; } cache[DNS_CACHE];
-    int cacheable = server == dns_ip && port == 53 && strlen(name) < sizeof cache[0].name;
+    int cacheable = server == net_dns() && port == 53 && strlen(name) < sizeof cache[0].name;
     u64 now = timer_ticks();
     if(cacheable){
         for(int i = 0; i < DNS_CACHE; i++)
@@ -360,8 +406,6 @@ int net_resolve(const char *name, u32 *ip, u32 server, u16 port){
     }
     return r;
 }
-
-u32 net_dns(void){ return dns_ip; }
 
 /* ---------- UDP receive ---------- */
 static void handle_udp(u32 src, const u8 *p, u32 len){
