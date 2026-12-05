@@ -22,6 +22,7 @@ int  keyboard_has_input(void);
 int  keyboard_get_requested_vt(void);
 int  keyboard_peek_requested_vt(void);
 void keyboard_request_vt(int vt);
+int  keyboard_down(int c);                    /* is this key held right now? (PS/2 only; else 0) */
 void keyboard_inject(int c);                 /* a key from another source (USB keyboard) */
 extern void (*keyboard_poll_hook)(void);      /* called while waiting for keys */
 #endif

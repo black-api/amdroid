@@ -160,7 +160,7 @@ class FussSemanticAnalyzer:
         # Capability checks: warn if undeclared dangerous calls are present (so security test packages like SKETCHY can build)
         perms_set = {p.strip().lower() for p in declared_perms.split(",") if p.strip()}
         dangerous_storage = {"write_file", "delete_file", "mkdir_p", "write_ppm"}
-        dangerous_network = {"tcp_connect", "tcp_send", "tcp_recv", "net_up"}
+        dangerous_network = {"tcp_connect", "tcp_send", "tcp_recv", "net_up", "net_open", "net_send", "net_recv", "net_myip"}
 
         for call in self.calls:
             if call in dangerous_storage and "storage" not in perms_set:

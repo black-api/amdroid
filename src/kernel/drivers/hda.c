@@ -411,4 +411,7 @@ void hda_stream_stop(void){
     streaming = 0;
 }
 
+u32 hda_stream_pending(void){ return streaming ? ring_pending() / 4 : 0; }   /* frames written, not played yet */
+int hda_stream_active(void){ return streaming; }
+
 int hda_present(void){ return ready || hda_init() == 0; }
