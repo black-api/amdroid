@@ -222,7 +222,18 @@ static int n_key(int c){
     return 0;
 }
 
+static int n_clip(int op, char *buf, u32 cap){
+    if(op == CLIP_CAN_PASTE) return 2;
+    if(!len) return 0;
+    u32 n = len < cap - 1 ? len : cap - 1;
+    for(u32 i = 0; i < n; i++) buf[i] = text[i];
+    buf[n] = 0;
+    if(op == CLIP_CUT){ len = 0; text[0] = 0; dirty = 1; }
+    return (int)n;
+}
+
 const app_t app_notes = {
+    .clip = n_clip,
     .name = "Notes",
     .icon = UI_ICO_NOTES,
     .open = n_open,

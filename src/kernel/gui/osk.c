@@ -9,6 +9,7 @@
  *    hold-to-repeat on Backspace/Space/Arrows, and zero hover-redraw overhead on touch.
  */
 #include "amdroid/ui.h"
+#include "amdroid/clipboard.h"
 #include "amdroid/keyboard.h"
 #include "amdroid/timer.h"
 #include "gui_internal.h"
@@ -150,6 +151,23 @@ static int str_starts_ci(const char *s, const char *p, int plen){
         if(a != b) return 0;
     }
     return 1;
+}
+
+/* The clipboard chips: Paste leads the word chips when nothing is being typed and something was
+ * copied; in the 123 / #+= / NAV pages the three chips are Copy, Cut and Paste. */
+static const char paste_chip[] = "Paste";
+static const char *chip_text(int i){
+    if(mode == MODE_ABC){
+        if(i == 0 && cur_len == 0 && clip_count() > 0) return paste_chip;
+        return sugg[i];
+    }
+    return i == 0 ? "Copy" : i == 1 ? "Cut" : "Paste";
+}
+static int chip_key(int i){
+    const char *t = chip_text(i);
+    if(t == paste_chip) return 22;
+    if(mode != MODE_ABC) return i == 0 ? 3 : i == 1 ? 24 : 22;
+    return 0;
 }
 
 static void update_suggestions(void){
@@ -354,9 +372,13 @@ int osk_press(int x, int y){
         }
     }
     /* Autocomplete suggestion chips */
+    for(int i = 0; i < 3; i++){
+        int ck = chip_key(i);
+        if(ck && ui_contains(sugg_pill(i), x, y)){ keyboard_inject(ck); osk_damage(); return 1; }
+    }
     if(mode == MODE_ABC){
         for(int i = 0; i < 3; i++){
-            if(sugg[i] && ui_contains(sugg_pill(i), x, y)){
+            if(sugg[i] && chip_text(i) == sugg[i] && ui_contains(sugg_pill(i), x, y)){
                 const char *w = sugg[i];
                 for(int k = cur_len; w[k]; k++) keyboard_inject(w[k]);
                 keyboard_inject(' ');
@@ -488,16 +510,17 @@ void osk_draw(void){
         u32 tw = ui_text_w(mnames[m], 1);
         ui_text(p.x + (p.w - tw) / 2, p.y + 3, mnames[m], act ? T->on_accent : T->muted, 1);
     }
-    if(mode == MODE_ABC){
-        for(int i = 0; i < 3; i++){
-            if(!sugg[i]) continue;
-            rect_t sp = sugg_pill(i);
-            ui_rrect(sp.x, sp.y, sp.w, sp.h, 8, i == 0 && cur_len > 0 ? T->key_down : T->mod);
-            u32 tw = ui_text_w(sugg[i], 1);
-            if(tw + 8 <= sp.w)
-                ui_text(sp.x + (sp.w - tw) / 2, sp.y + 3, sugg[i], i == 0 && cur_len > 0 ? T->accent : T->text, 1);
-        }
-    } else if(caps_lock){
+    for(int i = 0; i < 3; i++){
+        const char *lab = chip_text(i);
+        if(!lab) continue;
+        int clipchip = chip_key(i) != 0;
+        rect_t sp = sugg_pill(i);
+        ui_rrect(sp.x, sp.y, sp.w, sp.h, 8, clipchip ? T->accent : (i == 0 && cur_len > 0 ? T->key_down : T->mod));
+        u32 tw = ui_text_w(lab, 1);
+        if(tw + 8 <= sp.w)
+            ui_text(sp.x + (sp.w - tw) / 2, sp.y + 3, lab, clipchip ? T->on_accent : (i == 0 && cur_len > 0 ? T->accent : T->text), 1);
+    }
+    if(mode != MODE_ABC && caps_lock){
         ui_text((u32)(px + PAD + 4 * 42 + 8), (u32)(py + 8), "CAPS", T->accent, 1);
     }
 

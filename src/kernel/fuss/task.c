@@ -14,6 +14,7 @@
 #include "amdroid/heap.h"
 #include "amdroid/fb.h"
 #include "amdroid/timer.h"
+#include "amdroid/keyboard.h"
 #include "amdroid/sched.h"
 #include <string.h>
 
@@ -41,6 +42,7 @@ struct fz_task {
     int keys[KEYQ]; int kh, kt;
     int cx[CLICKQ], cy[CLICKQ]; int ch, ct;
     int lastx, lasty;
+    u64 key_at;                  /* ticks of the last key this window was given (it has the focus if recent) */
 };
 
 struct fz_task *fz_task_cur;
@@ -81,6 +83,7 @@ static void entry(void){
 /* ---- the program's side (called from the builtins and the evaluator) ---- */
 void fz_task_check(void){
     fz_task_steps = 0;
+    snd_pump();
     u64 now = sched_tsc();
     if(tsc_per_ms ? now - slice_tsc >= SLICE_MS * tsc_per_ms : 0){ yield(); return; }
     if(!tsc_per_ms && timer_ticks() != cal_tick) yield();   /* not calibrated yet: a tick at most */
@@ -104,6 +107,12 @@ int fz_task_click(void){
     if(t->ch == t->ct) return 0;
     t->lastx = t->cx[t->ch]; t->lasty = t->cy[t->ch];
     t->ch = (t->ch + 1) % CLICKQ;
+    return 1;
+}
+/* key_down(): held right now, and only while this window is the one being typed into */
+int fz_task_key_down(int c){
+    if(!keyboard_down(c)) return 0;
+    if(fz_task_cur && timer_ticks() - fz_task_cur->key_at > 150) return 0;
     return 1;
 }
 int fz_task_click_x(void){ return fz_task_cur ? fz_task_cur->lastx : -1; }
@@ -177,6 +186,7 @@ void fuss_task_key(fz_task_t *t, int c){
     int nt = (t->kt + 1) % KEYQ;
     if(nt == t->kh) return;              /* full: drop it */
     t->keys[t->kt] = c; t->kt = nt;
+    t->key_at = timer_ticks();
     t->wake = 0;                         /* a waiting program wakes up */
 }
 void fuss_task_click(fz_task_t *t, int x, int y){
@@ -187,6 +197,7 @@ void fuss_task_click(fz_task_t *t, int x, int y){
 
 void fuss_task_free(fz_task_t *t){
     if(!t) return;
+    fz_release_resources(t);
     fz_gc_release(&t->st);
     /* the compile-time tables; the program's syntax tree stays (it is small) */
     if(t->st.declared) kfree((void *)t->st.declared);

@@ -1,0 +1,9 @@
+id=BUNKER
+name=Bunker
+version=1.0.0
+author=Am-Droid
+icon=10
+desc=A first-person shooter in Fuss: clear the bunker, find the exit, go deeper
+perms=framebuffer,input,storage,network
+requires=amdroid1+
+entry=MAIN.FAS

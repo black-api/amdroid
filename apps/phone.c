@@ -695,6 +695,11 @@ static rect_t cc_end(rect_t b){
     u32 s = 84;
     return (rect_t){ b.x + b.w / 2 - s / 2, b.y + b.h - 120, s, s };
 }
+/* with the keypad up: a button to put it away again, beside the end-call button */
+static rect_t cc_hide(rect_t b){
+    u32 s = 60;
+    return (rect_t){ b.x + b.w * 3 / 4 - s / 2, b.y + b.h - 120 + (84 - s) / 2, s, s };
+}
 static rect_t cc_answer(rect_t b, int accept){
     u32 s = 92;
     u32 y = b.y + b.h - 150;
@@ -714,9 +719,10 @@ static rect_t cc_pad(rect_t b){
 }
 static int cc_pad_geom(rect_t b, int i, int *cx, int *cy){
     rect_t p = cc_pad(b);
-    u32 keyh = (p.h - 150) / 4, stepx = p.w / 3;
+    u32 strip = 36;                                /* the digits sent so far are written above the keys */
+    u32 keyh = (p.h - 150 - strip) / 4, stepx = p.w / 3;
     *cx = (int)(p.x + stepx * (u32)(i % 3) + stepx / 2);
-    *cy = (int)(p.y + keyh * (u32)(i / 3) + keyh / 2);
+    *cy = (int)(p.y + strip + keyh * (u32)(i / 3) + keyh / 2);
     u32 r = stepx / 2 - 14;
     if(r > keyh / 2 - 4) r = keyh / 2 - 4;
     if(r > 40) r = 40;
@@ -756,7 +762,8 @@ void phone_call_draw(rect_t b){
         rect_t p = cc_pad(b);
         if(!ui_glass_panel(p.x, p.y, p.w, p.h, 24)) ui_rrect(p.x, p.y, p.w, p.h, 24, c->surface);
         const char *sent = tel_dtmf_sent();
-        if(sent[0]) mui_text(p, p.y + 12, sent, c->text, m->t_body, MUI_CENTER);
+        { u32 n = 0; while(sent[n]) n++; if(n > 16) sent += n - 16; }  /* the last ones, so it never runs off */
+        if(sent[0]) mui_text(p, p.y + 10, sent, c->text, m->t_body, MUI_CENTER);
         for(int i = 0; i < 12; i++){
             int kx, ky, r = cc_pad_geom(b, i, &kx, &ky);
             char g[2] = { padkeys[i].k, 0 };
@@ -765,6 +772,10 @@ void phone_call_draw(rect_t b){
         rect_t e = cc_end(b);
         mui_action((int)(e.x + e.w / 2), (int)(e.y + e.h / 2), (int)(e.w / 2),
                    UI_ICO_HANGUP, c->bad, 0xFFFFFF, 0);
+        rect_t hd = cc_hide(b);
+        mui_action((int)(hd.x + hd.w / 2), (int)(hd.y + hd.h / 2), (int)(hd.w / 2),
+                   UI_ICO_CLOSE, c->surface, c->text, 0);
+        mui_text(hd, hd.y + hd.h + 6, "Hide", c->text_dim, m->t_label, MUI_CENTER);
         return;
     }
 
@@ -867,6 +878,7 @@ int phone_call_click(rect_t b, int x, int y){
         return 1;                                 /* nothing else on this screen does anything */
     }
     if(k->state == TEL_ACTIVE && ph.call_pad){
+        if(ui_contains(cc_hide(b), x, y) || (u32)y < cc_pad(b).y){ ph.call_pad = 0; ui_redraw(); return 1; }
         for(int i = 0; i < 12; i++){
             int kx, ky, r = cc_pad_geom(b, i, &kx, &ky);
             int dx = x - kx, dy = y - ky;
@@ -1291,7 +1303,30 @@ void phone_show_number(const char *number){
     ui_redraw();
 }
 
+/* Copy and paste in the phone's text places: the keypad's number, the contact fields and the search box */
+static int p_clip(int op, char *buf, u32 cap){
+    char *f = 0;
+    u32 fcap = 0;
+    if(phone_call_wants_screen() || ph.confirm) return 0;
+    if(ph.page == PG_EDIT){
+        f = ph.field == FLD_NAME ? ph.draft.name : ph.field == FLD_NUMBER ? ph.draft.number : ph.draft_addr;
+        fcap = ph.field == FLD_NAME ? TEL_NAME_MAX : (ph.field == FLD_NUMBER ? TEL_NUM_MAX : (u32)sizeof ph.draft_addr);
+    }
+    else if(ph.page == PG_TABS && ph.tab == TAB_KEYPAD){ f = ph.dial; fcap = (u32)sizeof ph.dial; }
+    else if(ph.page == PG_TABS && ph.tab == TAB_CONTACTS && ph.searching){ f = ph.search; fcap = (u32)sizeof ph.search; }
+    if(!f) return 0;
+    if(op == CLIP_CAN_PASTE) return 1;
+    u32 n = ui_len(f);
+    if(!n) return 0;
+    if(n > cap - 1) n = cap - 1;
+    for(u32 i = 0; i < n; i++) buf[i] = f[i];
+    buf[n] = 0;
+    if(op == CLIP_CUT){ f[0] = 0; (void)fcap; if(ph.page == PG_EDIT) ph.draft.addr = parse_addr(ph.draft_addr); }
+    return (int)n;
+}
+
 const app_t app_phone = {
+    .clip = p_clip,
     .name = "Phone",
     .icon = UI_ICO_PHONE,
     .open = p_open,

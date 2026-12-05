@@ -75,7 +75,12 @@ const tel_call_t *tel_call(void);
 int  tel_dial(const char *number);        /* TEL_OK, or a TEL_E* reason */
 int  tel_answer(void);
 int  tel_reject(void);
-int  tel_block(const char *number);       /* the service stops delivering that number's calls to us */
+int  tel_block(const char *number);
+int  tel_service_configured(void);       /* 0: this build has no calling server (config/services.conf, AMTEL.CFG) */
+int  tel_blocked_count(void);            /* the numbers this device has blocked, in the order they were blocked */
+const char *tel_blocked(int i);          /* 9 digits, or "" */
+int  tel_unblock(const char *number);    /* the service delivers that number's calls again */
+void tel_identity_changed(void);         /* the key behind this device's number was replaced: reconnect to the service */       /* the service stops delivering that number's calls to us */
 int  tel_hangup(void);
 void tel_set_mute(int on);
 void tel_set_speaker(int on);

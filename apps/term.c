@@ -295,7 +295,18 @@ static void t_tick(void){
     if(dirty){ ui_redraw(); dirty = 0; }
 }
 
+static int t_clip(int op, char *buf, u32 cap){
+    if(op == CLIP_CAN_PASTE) return 1;
+    if(!ilen) return 0;
+    u32 n = (u32)ilen < cap - 1 ? (u32)ilen : cap - 1;
+    for(u32 i = 0; i < n; i++) buf[i] = input[i];
+    buf[n] = 0;
+    if(op == CLIP_CUT){ ilen = cur = 0; input[0] = 0; dirty = 1; }
+    return (int)n;
+}
+
 const app_t app_term = {
+    .clip = t_clip,
     .name = "Terminal",
     .home = UI_HOME_ROOT,          /* only when Developer Mode is on and the device is rooted + unlocked */
     .icon = UI_ICO_TERM,

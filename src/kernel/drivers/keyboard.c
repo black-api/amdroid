@@ -29,10 +29,24 @@ static const char scancode_shift_map[128] = {
 
 
 static int ctrl=0, alt=0, shift=0;
+static u8 held[256];             /* which keys are down right now: scancode, +128 for the E0 (extended) ones */
 static int e0=0;
 volatile int requested_vt = -1;
 
-void keyboard_init(void){ ctrl=0; alt=0; e0=0; requested_vt=-1; }
+void keyboard_init(void){ ctrl=0; alt=0; e0=0; requested_vt=-1; for(int i = 0; i < 256; i++) held[i] = 0; }
+
+/* Is this key down right now? c is the character it types (either case) or KEY_UP/DOWN/LEFT/RIGHT.
+ * Only a PS/2 keyboard reports releases; for any other keyboard this is always 0. */
+int keyboard_down(int c){
+    if(c >= 'A' && c <= 'Z') c += 32;
+    if(c == KEY_UP) return held[128 | 0x48];
+    if(c == KEY_DOWN) return held[128 | 0x50];
+    if(c == KEY_LEFT) return held[128 | 0x4B];
+    if(c == KEY_RIGHT) return held[128 | 0x4D];
+    if(c <= 0 || c > 127) return 0;
+    for(int sc = 0; sc < 128; sc++) if(scancode_map[sc] == c && held[sc]) return 1;
+    return 0;
+}
 
 void keyboard_irq(void){
     /* Status bit 5 marks a byte from the aux (mouse) port. It must not be
@@ -47,6 +61,7 @@ void keyboard_irq(void){
     if(sc == 0xE0){ e0=1; return; }
     int release = sc & 0x80;
     sc &= 0x7F;
+    held[(e0 ? 128 : 0) | sc] = release ? 0 : 1;
     if(e0){
         e0=0;
         /* extended: ctrl/alt on right, and the navigation keys */
