@@ -372,9 +372,13 @@ void amlink_on_msg(void (*fn)(const char *, const char *)){ h_msg = fn; }
 void amlink_on_ack(void (*fn)(const char *, int, const char *)){ h_ack = fn; }
 int amlink_key(const char *number, u8 pub[65]){
     for(int i = 0; i < 16; i++) if(kc[i].have && !strcmp(kc[i].num, number)){ memcpy(pub, kc[i].pub, 65); return 1; }
-    if(st == L_ONLINE){
+    /* Ask the service once, then again only after 150 ticks (1.5 s). Callers poll this every tick while a
+     * key is on its way; asking each time flooded the service (the reply takes ~150 ms over the internet),
+     * used up the per-socket rate limit and made the call's own replies fail with "slow down". */
+    static char asked[16]; static u64 asked_at;
+    if(st == L_ONLINE && (strcmp(asked, number) || timer_ticks() - asked_at >= 150)){
         char m[64]; ui_copy(m, "{\"t\":\"key\",\"number\":\"", sizeof m); ui_cat(m, number); ui_cat(m, "\"}");
-        ws_send(m);
+        if(ws_send(m) >= 0){ ui_copy(asked, number, sizeof asked); asked_at = timer_ticks(); }
     }
     return 0;
 }
