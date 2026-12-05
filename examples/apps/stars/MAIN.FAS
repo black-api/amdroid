@@ -21,6 +21,7 @@ while i < n {
 }
 speed = 8
 running = true
+phone = env("PHONE") == "1"
 while running {
     k = poll_key()
     while k != none {
@@ -29,7 +30,12 @@ while running {
         if k == 130 and speed > 2 { speed = speed - 2 }
         k = poll_key()
     }
-    if poll_click() == 1 { running = false }
+    if poll_click() == 1 {
+        if not phone { running = false }
+        else if env("CLICK_Y") < cy {
+            if speed < 40 { speed = speed + 4 }
+        } else if speed > 4 { speed = speed - 4 }
+    }
     fb_clear(bg)
     i = 0
     while i < n {
@@ -52,7 +58,9 @@ while running {
         }
         i = i + 1
     }
-    fb_text(32, h - 40, "Starfield   speed " + str(speed) + "   Up/Down faster/slower   Esc quit", muted, bg)
+    how = "   Up/Down faster/slower   Esc quit"
+    if phone { how = "   tap top: faster, bottom: slower" }
+    fb_text(32, h - 40, "Starfield   speed " + str(speed) + how, muted, bg)
     fb_present()
     sleep_ms(16)
 }

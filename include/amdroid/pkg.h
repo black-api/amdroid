@@ -9,6 +9,7 @@
 #define PKG_MAX_APPS   32          /* most installed apps we enumerate */
 #define PKG_ID_MAX     12
 #define PKG_NAME_MAX   48
+#define PKG_ART_MAX    420          /* the icon drawing, see gui/appicon.c */
 
 /* This build's platform version. A package's "requires" field is checked
  * against it (e.g. "amdroid1+", "amdroid.any", "amdroid2.5"). */
@@ -25,6 +26,8 @@ typedef struct {
     char requires[16];             /* platform version, e.g. "amdroid1+" */
     char entry[16];                /* 8.3 program file, e.g. "MAIN.FAS" */
     int  icon;                     /* UI_ICO_* index to show */
+    u32  color;                    /* its tile colour from the store, 0 if it never had one */
+    char art[PKG_ART_MAX];         /* its ICON file (a drawing), empty if it has none */
 } pkg_meta_t;
 
 /* The result of inspecting a package before install: structural integrity,
@@ -68,6 +71,13 @@ int pkg_entry_path(const char *id, char *out, u32 n);
 
 /* 1 if an app with this id is installed. */
 int pkg_installed(const char *id);
+
+/* The colour of an installed app's tile, the same wherever it is shown. */
+u32 pkg_color(const pkg_meta_t *m);
+void pkg_set_color(const char *id, u32 rgb);
+
+/* Changes with every install and removal (never 0). */
+u32 pkg_generation(void);
 
 /* Remove an installed app and its files. 0 on success. */
 int pkg_remove(const char *id);

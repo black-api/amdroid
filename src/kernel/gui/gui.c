@@ -156,6 +156,16 @@ static void gui_power(int restart){
 extern const app_t app_term;
 
 static void launch(int a, u64 now, int *next_vt){
+    if(a >= PH_PKG){                                   /* an installed app's own icon */
+#ifdef PHONE
+        const char *id = ph_pkg_id(a);
+#else
+        const char *id = desk_pkg_id(a);
+#endif
+        if(id) gui_run_pkg(id);
+        start_open = 0;
+        return;
+    }
     if(a == UI_MAX_APPS){                              /* Terminal: a window, not the VT */
         int t = ui_app_index(&app_term);
         if(t >= 0) win_open_app(t, now);
@@ -190,7 +200,7 @@ static __attribute__((unused)) void run_item(item_t it, u64 now, int *next_vt){
 enum { A_OPEN = 1, A_CLOSE, A_MIN, A_MAX, A_RESTORE, A_SNAP_L, A_SNAP_R,
        A_TERM, A_APP, A_WALL, A_SORT, A_ABOUT_APP,
        A_DND, A_ISL_RESET, A_ISL_SET, A_WID_REMOVE, A_WID_RESET, A_WID_TOGGLE, A_WID_SET, A_DOCK_TOGGLE, A_DOCK_SET,
-       A_PIN, A_UNPIN, A_SHOT };
+       A_PIN, A_UNPIN, A_SHOT, A_PKG_ASK, A_PKG_REMOVE, A_KEEP };
 
 /* Settings, on the page for one of the new features. */
 static void open_settings_page(int page, u64 now, int *next_vt){
@@ -212,10 +222,16 @@ static void add(cm_item_t *m, int *n, const char *label, int action, int sep){
 }
 
 /* The context packs what was clicked: an app index, plus 100 for a desktop-background click. */
+static int pkg_menu_x, pkg_menu_y;      /* where a package's menu was opened, to ask there */
 static void on_right_press(rect_t bar, int n, int sw, int sh, int x, int y, u64 now){
     cm_item_t m[CM_MAX];
     int k = 0;
     start_open = 0;
+#ifdef PHONE
+    (void)bar; (void)n; (void)sw; (void)sh; (void)now; (void)m; (void)k;
+    ph_context(x, y);
+    return;
+#endif
     int hi = tb_hit(bar, n, x, y);
     if(hi >= 0){
         item_t it[TB_MAX_ITEMS];
@@ -279,7 +295,11 @@ static void on_right_press(rect_t bar, int n, int sw, int sh, int x, int y, u64 
     if(d >= 0){
         desk_select(d);
         add(m, &k, "Open", A_OPEN, 0);
-        add(m, &k, ui_pinned(d) ? "Unpin from taskbar" : "Pin to taskbar", ui_pinned(d) ? A_UNPIN : A_PIN, 1);
+        if(d >= PH_PKG){
+            pkg_menu_x = x; pkg_menu_y = y;
+            add(m, &k, "Remove app", A_PKG_ASK, 1);
+            m[k - 1].danger = 1;
+        } else add(m, &k, ui_pinned(d) ? "Unpin from taskbar" : "Pin to taskbar", ui_pinned(d) ? A_UNPIN : A_PIN, 1);
         cm_open(x, y, m, k, d, (u32)sw, (u32)sh, now);
         return;
     }
@@ -330,6 +350,27 @@ static void do_action(int action, int a, u64 now, int *next_vt){
         case A_DOCK_TOGGLE: ui_prefs.dock_on = !ui_prefs.dock_on; ui_prefs_changed(); break;
         case A_DOCK_SET:  open_settings_page(2, now, next_vt); break;
         case A_PIN:       ui_pin(a, 1); break;
+        case A_PKG_ASK:{                            /* "Remove app" asks once more */
+            cm_item_t m[CM_MAX];
+            int k = 0;
+            add(m, &k, "Keep it", A_KEEP, 0);
+            add(m, &k, "Yes, remove it", A_PKG_REMOVE, 1);
+            m[k - 1].danger = 1;
+            cm_open(pkg_menu_x, pkg_menu_y, m, k, a, (u32)scr_w, (u32)scr_h, now);
+            break;
+        }
+        case A_PKG_REMOVE:{
+            const char *id = desk_pkg_id(a);
+            if(!id) break;
+            char name[PKG_NAME_MAX], kept[PKG_ID_MAX];
+            ui_copy(name, desk_pkg_name(a), sizeof name);
+            ui_copy(kept, id, sizeof kept);
+            appwin_close(kept);
+            pkg_remove(kept);
+            desk_select(-1);
+            ui_notify(-1, "App removed", name);
+            break;
+        }
         case A_UNPIN:     ui_pin(a, 0); break;
     }
 }
@@ -729,6 +770,7 @@ static void compose(box_t box, u64 now, const item_t *it, int n, rect_t bar, int
         ph_draw_back_hint();
     }
     if(!ph_locked() && !phone_call_wants_screen()){
+        if(!ph_recents_active()) ph_draw_menu();     /* a held icon's menu */
         pn_draw(bar, sw, now);                       /* the notification island */
         if(!pn_which()) isl_draw(now);               /* a notification popping up */
     }
@@ -950,7 +992,8 @@ int gui_run(void){
                 else if(top >= 0) win_minimize(top);  /* recents is what closes it */
             }
             else if(act == 5){ osk_show(!osk_visible()); }
-            else if(act >= 100 && act < 100 + UI_MAX_APPS) launch(act - 100, now, &next_vt);
+            else if((act >= 100 && act < 100 + UI_MAX_APPS) || (act >= 100 + PH_PKG && act < 100 + PH_PKG + PKG_MAX_APPS))
+                launch(act - 100, now, &next_vt);
         }
         if(next_vt) break;
 #endif

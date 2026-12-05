@@ -240,6 +240,7 @@ extern const app_t *const ui_apps[UI_MAX_APPS + 1];
 #define UI_FIRST_WIN 13
 #define UI_NWIN      4
 int appwin_launch(const char *id);          /* opens an installed app in a window; 0 on success */
+void appwin_close(const char *id);          /* closes its windows (before it is removed) */
 int ui_app_count(void);
 
 /* ---- how the screen is doing, over the last second (for the Tasks app) ---- */
