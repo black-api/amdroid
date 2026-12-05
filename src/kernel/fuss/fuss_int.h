@@ -147,12 +147,26 @@ void fz_task_present(void);                  /* fb_present: a frame is ready */
 void fz_task_sleep(u32 ms);
 void fz_task_wait(void);                     /* nothing to do until the next tick */
 int  fz_task_key(void);                      /* -1 when none */
+int  fz_task_key_down(int c);                /* 1 while that key is held down */
 int  fz_task_click(void);                    /* 1 when the window was clicked */
 int  fz_task_click_x(void);
 int  fz_task_click_y(void);
 void fz_task_error(const char *msg);
 
-/* ---------- builtins (lib.c) ---------- */
+/* ---------- builtins (lib.c, r3d.c) ---------- */
+typedef Val (*bfn_t)(Val *a, int n);
+typedef struct { const char *name; int argc; bfn_t fn; } BDef;
+extern const BDef r3d_defs[];            /* r3d.c: textures, the 3D view, sprites */
+extern const int r3d_ndefs;
+extern const BDef fnet_defs[];           /* fnet.c: UDP networking */
+extern const int fnet_ndefs;
+void fnet_release(void *owner);
+void fz_release_resources(void *owner);  /* a program ended: textures, picture, sounds, sockets */
+extern const BDef snd_defs[];            /* snd.c: sound effects and a mixer */
+extern const int snd_ndefs;
+void snd_release(void *owner);
+void snd_pump(void);
+void r3d_release(void *owner);           /* a program ended: give back its textures and picture */
 int  fz_builtin_find(const char *name);
 int  fz_builtin_argc(int id);     /* -1 = any count */
 Val  fz_builtin_call(int id, Val *args, int nargs);

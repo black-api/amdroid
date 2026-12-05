@@ -16,9 +16,6 @@
 #include "amdroid/ui.h"
 #include <string.h>
 
-typedef Val (*bfn_t)(Val *a, int n);
-typedef struct { const char *name; int argc; bfn_t fn; } BDef;
-
 #define BI(name) static Val bi_##name(Val *a, int n)
 #define UNUSED_ARGS (void)a; (void)n
 
@@ -217,6 +214,7 @@ BI(sleep_ms){
     UNUSED_ARGS;
     double ms = fz_numof(a[0]);
     if(ms < 0) ms = 0;
+    snd_pump();
     if(fz_task_cur) fz_task_sleep((u32)ms);    /* in a window: the desktop runs meanwhile */
     else timer_sleep((u64)ms);
     return fz_num(0);
@@ -348,8 +346,17 @@ BI(fb_clear){
 }
 BI(fb_rect){
     UNUSED_ARGS; need_fb();
-    fb_fill_rect((u32)fz_numof(a[0]), (u32)fz_numof(a[1]), (u32)fz_numof(a[2]),
-                 (u32)fz_numof(a[3]), (u32)(long long)fz_numof(a[4]));
+    /* x and y may be off the left or top of the screen (negative); a rectangle with no size draws nothing */
+    double rw = fz_numof(a[2]), rh = fz_numof(a[3]);
+    if(!(rw >= 1) || !(rh >= 1)) return fz_num(0);
+    if(rw > 16384) rw = 16384;
+    if(rh > 16384) rh = 16384;
+    double rx = fz_numof(a[0]), ry = fz_numof(a[1]);
+    if(rx < -16384) rx = -16384;
+    if(ry < -16384) ry = -16384;
+    if(rx > 16384) rx = 16384;
+    if(ry > 16384) ry = 16384;
+    fb_fill_rect((u32)(i32)rx, (u32)(i32)ry, (u32)rw, (u32)rh, (u32)(long long)fz_numof(a[4]));
     return fz_num(0);
 }
 BI(fb_text){
@@ -361,9 +368,32 @@ BI(fb_text){
 }
 BI(fb_present){
     UNUSED_ARGS; need_fb();
+    snd_pump();
     if(fz_task_cur) fz_task_present();          /* in a window: the frame goes to the window */
     else fb_swap();
     return fz_num(0);
+}
+/* key_down(key): 1 while that key is held, else 0. key is a character ("w", or its code) or an arrow
+ * (129 up, 130 down, 131 left, 132 right). It only knows about a PS/2 keyboard (a USB or injected
+ * key is seen as a press by poll_key() but never as "held"), so a game should use both. */
+BI(key_down){
+    UNUSED_ARGS;
+    int c = 0;
+    if(a[0].t == V_STR) c = a[0].s[0] ? (u8)a[0].s[0] : 0;
+    else c = (int)fz_numof(a[0]);
+    return fz_num(fz_task_key_down(c));
+}
+/* rgb(r, g, b): the colour number 0xRRGGBB; each part is held to 0..255 */
+static int clamp255(double v){ return v < 0 ? 0 : v > 255 ? 255 : (int)v; }
+BI(rgb){
+    UNUSED_ARGS;
+    return fz_num((double)((clamp255(fz_numof(a[0])) << 16) | (clamp255(fz_numof(a[1])) << 8) | clamp255(fz_numof(a[2]))));
+}
+/* clamp(v, lo, hi) */
+BI(clamp){
+    UNUSED_ARGS;
+    double v = fz_numof(a[0]), lo = fz_numof(a[1]), hi = fz_numof(a[2]);
+    return fz_num(v < lo ? lo : v > hi ? hi : v);
 }
 /* Non-blocking key read for full-screen apps: a key code, or -1 when none is waiting. */
 BI(poll_key){
@@ -450,17 +480,32 @@ static const BDef BUILTINS[] = {
     { "fb_clear", 1, bi_fb_clear }, { "fb_rect", 5, bi_fb_rect },
     { "fb_text", 5, bi_fb_text }, { "fb_present", 0, bi_fb_present },
     { "poll_key", 0, bi_poll_key }, { "poll_click", 0, bi_poll_click },
+    { "key_down", 1, bi_key_down }, { "rgb", 3, bi_rgb }, { "clamp", 3, bi_clamp },
     { "md_html", 1, bi_md_html }, { "md_draw", 6, bi_md_draw },
 };
 
+#define NMAIN ((int)(sizeof BUILTINS / sizeof BUILTINS[0]))
 int fz_builtin_find(const char *name){
-    for(int i = 0; i < (int)(sizeof BUILTINS / sizeof BUILTINS[0]); i++)
+    for(int i = 0; i < NMAIN; i++)
         if(!strcmp(BUILTINS[i].name, name)) return i;
+    for(int i = 0; i < r3d_ndefs; i++)
+        if(!strcmp(r3d_defs[i].name, name)) return NMAIN + i;
+    for(int i = 0; i < snd_ndefs; i++)
+        if(!strcmp(snd_defs[i].name, name)) return NMAIN + r3d_ndefs + i;
+    for(int i = 0; i < fnet_ndefs; i++)
+        if(!strcmp(fnet_defs[i].name, name)) return NMAIN + r3d_ndefs + snd_ndefs + i;
     return -1;
 }
 
-int fz_builtin_argc(int id){ return BUILTINS[id].argc; }
+static const BDef *bdef(int id){
+    if(id < NMAIN) return &BUILTINS[id];
+    if(id < NMAIN + r3d_ndefs) return &r3d_defs[id - NMAIN];
+    if(id < NMAIN + r3d_ndefs + snd_ndefs) return &snd_defs[id - NMAIN - r3d_ndefs];
+    return &fnet_defs[id - NMAIN - r3d_ndefs - snd_ndefs];
+}
+void fz_release_resources(void *owner){ r3d_release(owner); snd_release(owner); fnet_release(owner); }
+int fz_builtin_argc(int id){ return bdef(id)->argc; }
 
 Val fz_builtin_call(int id, Val *args, int nargs){
-    return BUILTINS[id].fn(args, nargs);
+    return bdef(id)->fn(args, nargs);
 }

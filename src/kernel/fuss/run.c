@@ -128,6 +128,7 @@ int fuss_run_file(const char *name){
     fz_error_count = 0;
     run_status = 0;
     if(__builtin_setjmp(jb)){
+        fz_release_resources(0);
         return run_status;
     }
     char *text; u32 len;
@@ -144,5 +145,6 @@ int fuss_run_file(const char *name){
     fz_glob = kcalloc((size_t)(fz_nglobals ? fz_nglobals : 1), sizeof(Val));
     if(!fz_glob) fz_die("out of memory");
     fz_run_program();
+    fz_release_resources(0);
     return 0;
 }
