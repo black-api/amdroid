@@ -122,6 +122,24 @@ static int ata_write_at(u16 b, u32 lba, u8 count, const void *buf, u8 drv){
     return -1;
 }
 
+/* The disk's size in sectors, from IDENTIFY DEVICE; 0 when it will not say. */
+u64 ata_capacity(void){
+    const u16 b = 0x1F0;
+    if(ata_floating(b, 0xE0)) return 0;
+    ata_idle(b);
+    outb(b + 6, 0xE0);
+    for(int i = 0; i < 4; i++) (void)inb(b + 7);
+    outb(b + 2, 0); outb(b + 3, 0); outb(b + 4, 0); outb(b + 5, 0);
+    outb(b + 7, 0xEC);
+    if(ata_drq(b) != 0) return 0;
+    u16 id[256];
+    for(int i = 0; i < 256; i++) id[i] = inw(b);
+    u64 n = (u64)id[60] | (u64)id[61] << 16;
+    if(id[83] & 0x400)                                  /* 48-bit addresses: the full count */
+        n = (u64)id[100] | (u64)id[101] << 16 | (u64)id[102] << 32 | (u64)id[103] << 48;
+    return n;
+}
+
 int ata_read_sectors(u32 lba, u8 count, void *buf){ return ata_read_at(0x1F0, lba, count, buf, 0xE0); }
 int ata_write_sectors(u32 lba, u8 count, const void *buf){ return ata_write_at(0x1F0, lba, count, buf, 0xE0); }
 

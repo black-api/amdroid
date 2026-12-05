@@ -17,6 +17,7 @@
 #include "string.h"
 #include "amdroid/font.h"
 #include "amdroid/pkg.h"
+#include "amdroid/appicon.h"
 #include "amdroid/fuss.h"
 #include "amdroid/keyboard.h"
 #include "amdroid/mouse.h"
@@ -221,6 +222,7 @@ typedef struct {
     u32 color;
     int featured;
     u32 size;
+    char art[PKG_ART_MAX];            /* its icon drawing, empty if it has none */
 } capp_t;
 
 #define CAT_MAX 32
@@ -250,7 +252,7 @@ static void parse_catalog(const char *d, u32 n){
     if(n < 6 || d[0] != 'S' || d[1] != 'T') return;
     capp_t *a = 0;
     u32 i = 0;
-    char key[16], val[360];
+    char key[16], val[PKG_ART_MAX];
     while(i < n){
         u32 j = i;
         while(j < n && d[j] != '\n') j++;
@@ -283,6 +285,7 @@ static void parse_catalog(const char *d, u32 n){
                 else if(seq(key, "perms")) ui_copy(a->perms, val, sizeof a->perms);
                 else if(seq(key, "requires")) ui_copy(a->requires, val, sizeof a->requires);
                 else if(seq(key, "color")) a->color = hexcol(val);
+                else if(seq(key, "art")) ui_copy(a->art, val, sizeof a->art);
                 else if(seq(key, "featured")) a->featured = val[0] == '1';
                 else if(seq(key, "size")) a->size = num(val);
                 else if(seq(key, "desc") && !a->tagline[0]) ui_copy(a->tagline, val, sizeof a->tagline);
@@ -580,8 +583,9 @@ static int hovered(int kind, int arg){
 
 /* ------------------------------------------------------------------ drawing pieces */
 
-/* the app's tile: a gradient square with its initial */
-static void tile(int x, int y, int size, u32 col, const char *name){
+/* the app's tile: its own drawing, or a gradient square with its initial */
+static void tile(int x, int y, int size, u32 col, const char *name, const char *art){
+    if(art && art[0]){ ui_art_icon(art, col, x, y, size); return; }
     int r = size / 4;
     grad_rr(x, y, size, size, r, lighten(col, 40), darken(col, 70));
     char ch[2] = { name[0] ? name[0] : '?', 0 };
@@ -636,7 +640,7 @@ static void card(int i, int x, int y, int w){
     if(t) rr(x - 1, y - 1, w + 2, CARD_H + 2, 17, ui_lerp(CARD, cat[i].color, t / 5));
     rr(x, y, w, CARD_H, 16, bg);
     hit(x, y, w, CARD_H, H_CARD, i);              /* first: the button's hit goes on top of it */
-    tile(x + 18, y + 18, 60, cat[i].color, cat[i].name);
+    tile(x + 18, y + 18, 60, cat[i].color, cat[i].name, cat[i].art);
     action_button(i, x + w - 18 - 92, y + 18 + 14, 92, 32, H_GET);
     char s[64];
     fit(s, sizeof s, cat[i].name, w - 36, 2);
@@ -783,7 +787,7 @@ static void banner_card(int fi, int x, int y, int w, int h, int dx){
     if(i < 0) return;
     u32 c = cat[i].color;
     grad_rr(x + dx, y, w, h, 22, darken(c, 175), darken(c, 95));
-    tile(x + dx + w - 200, y + (h - 120) / 2, 120, c, cat[i].name);
+    tile(x + dx + w - 200, y + (h - 120) / 2, 120, c, cat[i].name, cat[i].art);
     text(x + dx + 32, y + 28, "FEATURED", lighten(c, 80), 1);
     char s[64];
     fit(s, sizeof s, cat[i].name, w - 280, 3);
@@ -910,7 +914,7 @@ static int draw_detail(rect_t c, int y){
     hit(x - 8, y, 96, 34, H_BACK, 0);
     y += 58;
     /* hero */
-    tile(x, y, 128, a->color, a->name);
+    tile(x, y, 128, a->color, a->name, a->art);
     char s[64];
     fit(s, sizeof s, a->name, w - 160, 3);
     text(x + 160, y + 4, s, TXT, 3);
@@ -974,12 +978,14 @@ static int draw_detail(rect_t c, int y){
     return y + 56 + 24;
 }
 
-static int lib_row(int x, int y, int w, const char *name, u32 col, const char *sub, u32 subc){
+static int lib_row(int x, int y, int w, const char *name, u32 col, const char *art, const char *sub, u32 subc){
     rr(x, y, w, 84, 16, CARD);
-    tile(x + 16, y + 14, 56, col, name);
-    char s[64]; fit(s, sizeof s, name, w - 380, 2);
-    text(x + 88, y + 16, s, TXT, 2);
-    fit(s, sizeof s, sub, w - 380, 1);
+    tile(x + 16, y + 14, 56, col, name, art);
+    int room = w - (w < 600 ? 330 : 380);
+    int big = (int)ui_len(name) * FONT_W * 2 <= room;     /* a long name goes smaller, so more of it shows */
+    char s[64]; fit(s, sizeof s, name, room, big ? 2 : 1);
+    text(x + 88, y + (big ? 16 : 22), s, TXT, big ? 2 : 1);
+    fit(s, sizeof s, sub, room, 1);
     text(x + 88, y + 52, s, subc, 1);
     return y;
 }
@@ -996,20 +1002,23 @@ static int draw_library(rect_t c, int y){
     }
     for(int k = 0; k < ninst; k++){
         int ci = cat_of(inst[k].id);
-        u32 col = ci >= 0 ? cat[ci].color : 0x5A8CF0;
+        u32 col = pkg_color(&inst[k]);
         char sub[64] = "v"; ui_cat(sub, inst[k].version);
         int upd = ci >= 0 && needs_update(ci);
         if(upd){ ui_cat(sub, "  -  update to v"); ui_cat(sub, cat[ci].version); }
         else if(inst[k].desc[0]){ ui_cat(sub, "  -  "); ui_cat(sub, inst[k].desc); }
-        lib_row(x, y, w, inst[k].name, col, sub, upd ? C_WARN : MUTE);
+        lib_row(x, y, w, inst[k].name, col, inst[k].art, sub, upd ? C_WARN : MUTE);
         int bx = x + w - 16;
         bx -= 100;
         pill(bx, y + 24, 100, 36, "Remove", hovered(H_LIB_RM, k) ? 0x4A2A30 : SURF, 0xFF8A8A, 0);
         hit(bx, y + 24, 100, 36, H_LIB_RM, k);
         bx -= 112;
         if(upd){ action_button(ci, bx, y + 24, 100, 36, H_GET); bx -= 112; }
-        pill(bx, y + 24, 100, 36, "Open", ui_accent(), 0x0A0E12, hovered(H_LIB_OPEN, k));
-        hit(bx, y + 24, 100, 36, H_LIB_OPEN, k);
+        if(upd && w < 600) bx += 112;            /* a narrow screen: no room for three; the row opens it */
+        else {
+            pill(bx, y + 24, 100, 36, "Open", ui_accent(), 0x0A0E12, hovered(H_LIB_OPEN, k));
+            hit(bx, y + 24, 100, 36, H_LIB_OPEN, k);
+        }
         hit(x, y, bx - x - 8, 84, H_LIB_ROW, k);
         y += 84 + 14;
     }
@@ -1022,7 +1031,7 @@ static int draw_library(rect_t c, int y){
         y += 64 + 14;
     }
     for(int k = 0; k < ndisk; k++){
-        lib_row(x, y, w, disk_adp[k], 0x7F8D97, "A package file - checked before it installs", MUTE);
+        lib_row(x, y, w, disk_adp[k], 0x7F8D97, "", "A package file - checked before it installs", MUTE);
         pill(x + w - 116, y + 24, 100, 36, "Install", hovered(H_DISK, k) ? lighten(ui_accent(), 30) : ui_accent(), 0x0A0E12, 0);
         hit(x, y, w, 84, H_DISK, k);
         y += 84 + 14;
@@ -1048,7 +1057,7 @@ static void draw_sheet(rect_t b){
     int tx = x + 28, ty = y + 24;
     text(tx, ty, sh_rep.blocking ? "Install blocked" : "Install from disk?", sh_rep.blocking ? C_WARN : MUTE, 1);
     ty += 30;
-    tile(tx, ty, 64, 0x7F8D97, sh_meta.name[0] ? sh_meta.name : sh_file);
+    tile(tx, ty, 64, 0x7F8D97, sh_meta.name[0] ? sh_meta.name : sh_file, "");
     char s[64]; fit(s, sizeof s, sh_meta.name[0] ? sh_meta.name : sh_file, w - 140, 2);
     text(tx + 84, ty + 4, s, TXT, 2);
     char l[96] = "v"; ui_cat(l, sh_meta.version);
@@ -1239,6 +1248,7 @@ static void finish_job(void){
         pkg_meta_t out;
         int was = inst_of(cat[i].id) >= 0;
         if(pkg_install(data, n, &out, err, sizeof err) == 0){
+            pkg_set_color(out.id, cat[i].color);
             ui_copy(msg, out.name, sizeof msg);
             ui_cat(msg, was ? " updated" : " installed");
             say(msg, C_GOOD);
@@ -1325,6 +1335,8 @@ static void s_close(void){
 }
 
 static void s_tick(void){
+    static u32 gen = 0;
+    if(gen != pkg_generation()){ gen = pkg_generation(); refresh_installed(); ui_redraw(); }
     int anim = 0;
     u64 n = now_ms();
 

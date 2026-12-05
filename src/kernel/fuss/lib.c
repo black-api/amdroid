@@ -221,7 +221,19 @@ BI(sleep_ms){
     else timer_sleep((u64)ms);
     return fz_num(0);
 }
-BI(env){ UNUSED_ARGS; return fz_strv(""); }
+/* env("PHONE"): "1" on the phone. env("CLICK_X") / env("CLICK_Y"): where the click that
+ * poll_click() last returned was, inside the app. Older systems answer "" to all of them,
+ * so an app that asks first keeps working there. */
+BI(env){
+    UNUSED_ARGS;
+    need_str(a[0], "env()");
+#ifdef PHONE
+    if(!strcmp(a[0].s, "PHONE")) return fz_strv("1");
+#endif
+    if(!strcmp(a[0].s, "CLICK_X")) return fz_num((double)fz_task_click_x());
+    if(!strcmp(a[0].s, "CLICK_Y")) return fz_num((double)fz_task_click_y());
+    return fz_strv("");
+}
 
 /* ----- files (FAT32 root, read-only) ----- */
 BI(read_file){

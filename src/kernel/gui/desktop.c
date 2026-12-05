@@ -1,9 +1,11 @@
-/* Desktop icons: a tile for each app on a grid down the left of the screen.
+/* Desktop icons: a tile for each app, built in or installed, on a grid down the left of
+ * the screen. An icon is a number: a built-in app's index, or PH_PKG + n for a package.
  * Click selects one, double-click opens it, and dragging moves it to another grid cell
  * (swapping with an icon already there). Positions last for the session. */
 #include "gui_internal.h"
 #include "amdroid/fb.h"
 #include "amdroid/appicon.h"
+#include "amdroid/pkg.h"
 
 #define DK_X0     28
 #define DK_Y0     20          /* from the top of the free area */
@@ -11,7 +13,8 @@
 #define DK_CELL_H 124
 #define DK_TILE   64
 
-static int cell_of[UI_MAX_APPS];      /* grid cell of each app's icon */
+#define DK_IDS (PH_PKG + PKG_MAX_APPS)
+static int cell_of[DK_IDS];           /* grid cell of each icon */
 static int rows = 6;
 static u32 scr_w, scr_h;
 static int sel = -1;                  /* selected icon (an app index) */
@@ -21,19 +24,63 @@ static int dragging = 0;
 static int last_app = -1;             /* for double-clicks */
 static u64 last_at = 0;
 static int hov = -1;                  /* the icon under the pointer */
-static int sh_cells[UI_MAX_APPS];     /* where each icon was last drawn */
+static int sh_cells[DK_IDS];          /* where each icon was last drawn */
+
+static pkg_meta_t pkgs[PKG_MAX_APPS];
+static int npkgs = 0;
+static char cell_id[DK_IDS - PH_PKG][PKG_ID_MAX];      /* whose cell_of[PH_PKG + n] that is */
+
+/* the n-th icon on the desktop, and how many there are */
+static int icon_count(void){ return ui_app_count() + npkgs; }
+static int icon_id(int n){ return n < ui_app_count() ? n : PH_PKG + n - ui_app_count(); }
+static int cell_used(int c, int upto){                 /* by a built-in or one of the first 'upto' packages */
+    for(int a = 0; a < ui_app_count(); a++) if(cell_of[a] == c) return 1;
+    for(int k = 0; k < upto; k++) if(cell_of[PH_PKG + k] == c) return 1;
+    return 0;
+}
+/* After an install or a removal: each package keeps its place, a new one takes the first free. */
+static void pkg_sync(void){
+    static u32 seen = 0;
+    if(seen == pkg_generation()) return;
+    seen = pkg_generation();
+    static char old_id[PKG_MAX_APPS][PKG_ID_MAX];
+    static int old_cell[PKG_MAX_APPS];
+    int nold = npkgs;
+    for(int k = 0; k < nold; k++){ ui_copy(old_id[k], cell_id[k], PKG_ID_MAX); old_cell[k] = cell_of[PH_PKG + k]; }
+    npkgs = pkg_list(pkgs, PKG_MAX_APPS);
+    for(int k = 0; k < npkgs; k++){
+        ui_copy(cell_id[k], pkgs[k].id, PKG_ID_MAX);
+        cell_of[PH_PKG + k] = -1;
+        for(int j = 0; j < nold; j++) if(ui_streq(old_id[j], pkgs[k].id)) cell_of[PH_PKG + k] = old_cell[j];
+    }
+    for(int k = 0; k < npkgs; k++){
+        if(cell_of[PH_PKG + k] >= 0) continue;
+        int c = 0;
+        while(cell_used(c, npkgs)) c++;
+        cell_of[PH_PKG + k] = c;
+    }
+    for(int k = 0; k < PKG_MAX_APPS; k++) sh_cells[PH_PKG + k] = -1;
+    gui_damage_all();
+}
+const char *desk_pkg_id(int a){ return a >= PH_PKG && a - PH_PKG < npkgs ? pkgs[a - PH_PKG].id : 0; }
+const char *desk_pkg_name(int a){
+    if(a < PH_PKG || a - PH_PKG >= npkgs) return "";
+    return pkgs[a - PH_PKG].name[0] ? pkgs[a - PH_PKG].name : pkgs[a - PH_PKG].id;
+}
 
 void desk_set_hover(int a){ hov = a; }
 
 void desk_sort(void){
     for(int a = 0; a < UI_MAX_APPS; a++) cell_of[a] = a;
+    for(int k = 0; k < npkgs; k++) cell_of[PH_PKG + k] = ui_app_count() + k;
 }
 
 void desk_init(u32 sw, u32 sh){
     scr_w = sw; scr_h = sh;
-    for(int a = 0; a < UI_MAX_APPS; a++) sh_cells[a] = -1;
+    for(int a = 0; a < DK_IDS; a++) sh_cells[a] = -1;
     static int done = 0;
     if(!done){ desk_sort(); done = 1; }     /* keep the arrangement across sign-ins */
+    pkg_sync();
 }
 
 /* The icon grid lies in the free area, clear of a dock on the left and above one along the
@@ -52,10 +99,10 @@ static rect_t cell_rect(int c){
 }
 
 /* Where app a's icon is: its cell, or on the way there while the bars move. */
-static rect_t from_rect[UI_MAX_APPS];
+static rect_t from_rect[DK_IDS];
 static rect_t app_rect(int a){ return lay_mix_rect(from_rect[a], cell_rect(cell_of[a])); }
 void desk_relayout_begin(void){
-    for(int a = 0; a < UI_MAX_APPS; a++) from_rect[a] = app_rect(a);
+    for(int i = 0; i < icon_count(); i++) from_rect[icon_id(i)] = app_rect(icon_id(i));
 }
 
 static rect_t hit_rect(int a){
@@ -75,8 +122,9 @@ static int cell_at(int x, int y){
 }
 
 int desk_hit(int x, int y){
-    for(int a = 0; a < ui_app_count(); a++)
-        if(ui_contains(hit_rect(a), x, y)) return a;
+    pkg_sync();
+    for(int i = 0; i < icon_count(); i++)
+        if(ui_contains(hit_rect(icon_id(i)), x, y)) return icon_id(i);
     return -1;
 }
 
@@ -107,8 +155,10 @@ void desk_update(int x, int y, int down){
     if(dragging){
         int c = cell_at(x, y);
         if(c >= 0 && c != cell_of[press_app]){
-            for(int b = 0; b < ui_app_count(); b++)
+            for(int i = 0; i < icon_count(); i++){
+                int b = icon_id(i);
                 if(b != press_app && cell_of[b] == c){ cell_of[b] = cell_of[press_app]; break; }   /* swap */
+            }
             cell_of[press_app] = c;
         }
         last_app = -1;                  /* a drag is not half of a double-click */
@@ -127,11 +177,13 @@ static void tile(int a, u32 x, u32 y, int selected, int hover){
     /* the icon on a rounded tile with a shadow */
     u32 tx = x + (DK_CELL_W - DK_TILE) / 2, ty = y + 12;
     ui_rrect(tx + 2, ty + 4, DK_TILE, DK_TILE, 19, C_SHADOW);
-    ui_app_icon(ui_apps[a]->icon, (int)tx, (int)ty, DK_TILE);
+    const char *full = a < PH_PKG ? ui_apps[a]->name : desk_pkg_name(a);
+    if(a < PH_PKG) ui_app_icon(ui_apps[a]->icon, (int)tx, (int)ty, DK_TILE);
+    else ui_pkg_tile(full, pkgs[a - PH_PKG].art, pkg_color(&pkgs[a - PH_PKG]), (int)tx, (int)ty, DK_TILE);
     /* the name under it, with a shadow so it reads on any wallpaper */
     char name[16];
-    ui_copy(name, ui_apps[a]->name, 14);
-    if(ui_len(ui_apps[a]->name) > 13){ name[11] = '.'; name[12] = '.'; name[13] = 0; }
+    ui_copy(name, full, 16);                    /* a cell holds fifteen letters */
+    if(ui_len(full) > 15){ name[13] = '.'; name[14] = '.'; name[15] = 0; }
     u32 w = ui_text_w(name, 1);
     u32 lx = x + (DK_CELL_W - w) / 2, ly = ty + DK_TILE + 12;
     ui_text(lx + 1, ly + 1, name, 0x000000, 1);
@@ -158,9 +210,13 @@ static void damage_cell(int c){
 }
 
 void desk_damage(int mx, int my){
-    int n = ui_app_count(), moved = 0;
-    for(int a = 0; a < n; a++) if(sh_cells[a] != cell_of[a]){ damage_cell(sh_cells[a]); damage_cell(cell_of[a]); moved = 1; }
-    if(moved) for(int a = 0; a < n; a++) sh_cells[a] = cell_of[a];
+    pkg_sync();
+    int n = icon_count(), moved = 0;
+    for(int i = 0; i < n; i++){
+        int a = icon_id(i);
+        if(sh_cells[a] != cell_of[a]){ damage_cell(sh_cells[a]); damage_cell(cell_of[a]); moved = 1; }
+    }
+    if(moved) for(int i = 0; i < n; i++) sh_cells[icon_id(i)] = cell_of[icon_id(i)];
     int h = dragging ? -1 : hov;
     if(h != sh_hov){
         if(sh_hov >= 0) damage_cell(cell_of[sh_hov]);
@@ -190,8 +246,9 @@ void desk_damage(int mx, int my){
 }
 
 void desk_draw_plain(void){
-    int n = ui_app_count();
-    for(int a = 0; a < n; a++){
+    pkg_sync();
+    for(int i = 0; i < icon_count(); i++){
+        int a = icon_id(i);
         rect_t r = app_rect(a);
         tile(a, r.x, r.y, 0, 0);
     }
@@ -199,13 +256,15 @@ void desk_draw_plain(void){
 
 u32 desk_signature(void){
     u32 h = (u32)grid_x0() * 31u + (u32)grid_rows() + (u32)grid_y0() * 977u + (u32)lay_t() * 7919u;
-    for(int a = 0; a < UI_MAX_APPS; a++) h = h * 33u + (u32)cell_of[a] + 1u;
+    for(int i = 0; i < icon_count(); i++) h = h * 33u + (u32)cell_of[icon_id(i)] + 1u;
+    h += pkg_generation() * 131071u;
     return h;
 }
 
 void desk_draw(void){
-    int n = ui_app_count();
-    for(int a = 0; a < n; a++){
+    pkg_sync();
+    for(int i = 0; i < icon_count(); i++){
+        int a = icon_id(i);
         if(dragging && a == press_app) continue;
         rect_t r = app_rect(a);
         tile(a, r.x, r.y, a == sel, a == hov && !dragging);

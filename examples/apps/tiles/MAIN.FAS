@@ -108,6 +108,7 @@ fn restart(b, st) {
 restart(b, st)
 running = true
 dirty = true
+phone = env("PHONE") == "1"
 while running {
     k = poll_key()
     while k != none {
@@ -125,13 +126,37 @@ while running {
         dirty = true
         k = poll_key()
     }
-    if poll_click() == 1 { running = false }
+    if poll_click() == 1 {
+        if not phone { running = false }
+        else {
+            tx = env("CLICK_X")
+            ty = env("CLICK_Y")
+            if ty >= 56 and ty < 104 and tx >= ox + size - 160 and tx < ox + size { restart(b, st) }
+            else if tx >= ox and tx < ox + size and ty >= oy and ty < oy + size {
+                # the side of the board that was tapped: the four triangles between its diagonals
+                ax = tx - ox - size / 2
+                ay = ty - oy - size / 2
+                wide = ax * ax > ay * ay
+                d = 3
+                if wide and ax < 0 { d = 0 }
+                else if wide { d = 1 }
+                else if ay < 0 { d = 2 }
+                if move(b, d, st) { add_tile(b) }
+                if st[0] > st[1] { st[1] = st[0] }
+            }
+            dirty = true
+        }
+    }
     if dirty {
         dirty = false
         fb_clear(bg)
         fb_text(ox, 64, "TILES", accent, bg)
         fb_text(ox, 92, "Score " + str(st[0]) + "    Best " + str(st[1]), white, bg)
-        fb_text(ox + size - 272, 92, "Arrows slide  N new  Esc quit", muted, bg)
+        if phone {
+            if can_move(b) { fb_text(ox, oy + size + 8, "Tap a side of the board to slide that way.", muted, bg) }
+            fb_rect(ox + size - 160, 56, 160, 48, boardc)
+            fb_text(ox + size - 112, 72, "New game", white, boardc)
+        } else { fb_text(ox + size - 272, 92, "Arrows slide  N new  Esc quit", muted, bg) }
         fb_rect(ox, oy, size, size, boardc)
         i = 0
         while i < 16 {
@@ -149,7 +174,13 @@ while running {
             }
             i = i + 1
         }
-        if not can_move(b) { fb_text(ox + floor(size / 2) - 116, oy + size + 24, "No moves left - N to play again", accent, bg) }
+        stuck = "No moves left - N to play again"
+        sy = oy + size + 24
+        if phone {
+            stuck = "No moves left - tap New game"
+            sy = oy + size + 8
+        }
+        if not can_move(b) { fb_text(ox + floor(size / 2) - len(stuck) * 4, sy, stuck, accent, bg) }
         fb_present()
     }
     sleep_ms(10)

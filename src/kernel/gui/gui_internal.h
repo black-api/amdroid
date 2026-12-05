@@ -73,6 +73,8 @@ void ph_lock_now(void);
 void ph_draw_lock(void);
 void ph_draw_app_bar(int a);
 int  ph_press(int x, int y, u64 now, int top_app);
+void ph_context(int x, int y);              /* right button on an icon: its menu */
+void ph_draw_menu(void);                    /* the held icon's menu, over everything */
 int  ph_update(int x, int y, int down, u64 now, int top_app); /* 0 none, 1 home, 2 notifications, 3 back, 4 scroll, 100+app */
 int  ph_recents_active(void);
 void ph_draw_recents(void);
@@ -186,6 +188,10 @@ void   tb_damage(int n, rect_t bar, int hover, int hover_amt, int top, int start
 rect_t tb_menu(rect_t bar, u32 sw);
 void   tb_menu_reset(void);                   /* when it opens: an empty search */
 const char *tb_menu_pkg(int id);              /* installed-app id for a menu id, or NULL */
+/* the phone's lists hold installed apps too, numbered from PH_PKG (the desktop's Start menu
+   uses the few numbers just past UI_MAX_APPS) */
+#define PH_PKG 64
+const char *ph_pkg_id(int a);                /* the package behind number a, or NULL */
 void   gui_run_pkg(const char *id);           /* launch an installed .adp app full screen */
 int    tb_menu_hit(rect_t m, int x, int y);   /* the entry at (x, y), or -1 */
 int    tb_menu_key(int c);                    /* an entry to open, or one of TB_KEY_* */
@@ -274,6 +280,8 @@ void dk_draw(void);
 void gui_present_all(void);                   /* show the whole back buffer again (brightness changed) */
 
 /* ---- desktop.c: icons on the desktop ---- */
+const char *desk_pkg_id(int a);              /* an installed app's desktop icon: its package, or NULL */
+const char *desk_pkg_name(int a);
 void desk_init(u32 sw, u32 sh);
 void desk_draw_plain(void);                   /* the icons with no selection, hover or drag (for the glass) */
 u32  desk_signature(void);                    /* changes when an icon moves */

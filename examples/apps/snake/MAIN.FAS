@@ -65,6 +65,7 @@ fx = f[0]
 fy = f[1]
 ndx = dx
 ndy = dy
+phone = env("PHONE") == "1"
 
 while running {
     k = poll_key()
@@ -93,7 +94,39 @@ while running {
         }
         k = poll_key()
     }
-    if poll_click() == 1 { running = false }
+    if poll_click() == 1 {
+        if not phone { running = false }
+        else {
+            tx = env("CLICK_X")
+            ty = env("CLICK_Y")
+            if dead {
+                reset(sx, sy, cols, rows)
+                dx = 1
+                dy = 0
+                ndx = 1
+                ndy = 0
+                score = 0
+                step = 9
+                dead = false
+                started = false
+            } else if paused { paused = false }
+            else if ty < oy - 6 { paused = true }
+            else {
+                hx = ox + sx[0] * cell + cell / 2
+                hy = oy + sy[0] * cell + cell / 2
+                if dx != 0 and (started or ty < hy - 2 * cell or ty > hy + 2 * cell) {
+                    ndx = 0
+                    ndy = 1
+                    if ty < hy { ndy = 0 - 1 }
+                } else if dy != 0 {
+                    ndy = 0
+                    ndx = 1
+                    if tx < hx { ndx = 0 - 1 }
+                }
+                started = true
+            }
+        }
+    }
 
     now = ticks()
     if started and not dead and not paused and now - last >= step {
@@ -147,9 +180,16 @@ while running {
     }
     fb_text(ox, 48, "SNAKE", head, bg)
     fb_text(ox, 72, "Score " + str(score) + "    Best " + str(best), white, bg)
-    fb_text(ox + cols * cell - 320, 72, "Arrows steer  P pause  Esc quit", muted, bg)
-    if dead { fb_text(ox + floor(cols * cell / 2) - 140, oy + floor(rows * cell / 2), "Game over - Space to play again", white, board) }
-    if not started and not dead { fb_text(ox + floor(cols * cell / 2) - 112, oy + floor(rows * cell / 2) + 40, "Press an arrow key to start", white, board) }
+    over = "Game over - Space to play again"
+    begin = "Press an arrow key to start"
+    if phone {
+        over = "Game over - tap to play again"
+        begin = "Tap where the snake should go"
+        fb_text(ox, oy + rows * cell + 20, "Tap beside the snake to turn. Tap the score to pause.", muted, bg)
+    } else { fb_text(ox + cols * cell - 320, 72, "Arrows steer  P pause  Esc quit", muted, bg) }
+    mid = ox + floor(cols * cell / 2)
+    if dead { fb_text(mid - len(over) * 4, oy + floor(rows * cell / 2), over, white, board) }
+    if not started and not dead { fb_text(mid - len(begin) * 4, oy + floor(rows * cell / 2) + 40, begin, white, board) }
     if paused and not dead { fb_text(ox + floor(cols * cell / 2) - 28, oy + floor(rows * cell / 2), "Paused", white, board) }
     fb_present()
     sleep_ms(10)

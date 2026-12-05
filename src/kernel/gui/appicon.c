@@ -117,8 +117,9 @@ static int inside(const shape_t *s, int x, int y){
     }
 }
 
-#define KEEP 48
-typedef struct { int icon, size; u32 *px; } pic_t;
+#define KEEP 96
+#define ART_SHAPES 24
+typedef struct { int icon, size; u32 key; u32 *px; } pic_t;          /* key: a package's drawing */
 static pic_t pics[KEEP];
 static int npics = 0, next_out = 0;
 
@@ -129,7 +130,7 @@ static int design_of(int icon){
 }
 
 /* premultiplied colour, with the share of the background that shows through in the top byte */
-static void make(u32 *px, int k, int size){
+static void make(u32 *px, const shape_t *shapes, int nshapes, u32 top, u32 bottom, int size){
     static const shape_t squircle = BOX(0, 0, 1000, 1000, 300, 0);
     for(int y = 0; y < size; y++) for(int x = 0; x < size; x++){
         u32 r = 0, g = 0, b = 0, hit = 0;
@@ -138,10 +139,10 @@ static void make(u32 *px, int k, int size){
             if(!inside(&squircle, sx, sy)) continue;
             u32 col = 0;
             int found = 0;
-            for(int s = design[k].n - 1; s >= 0 && !found; s--)
-                if(inside(&design[k].s[s], sx, sy)){ col = design[k].s[s].color; found = 1; }
+            for(int s = nshapes - 1; s >= 0 && !found; s--)
+                if(inside(&shapes[s], sx, sy)){ col = shapes[s].color; found = 1; }
             if(!found){                           /* the background: top colour to bottom colour */
-                u32 t = design[k].top, u = design[k].bottom;
+                u32 t = top, u = bottom;
                 for(int sh = 0; sh <= 16; sh += 8){
                     int c0 = (int)((t >> sh) & 255), c1 = (int)((u >> sh) & 255);
                     col |= (u32)(c0 + (c1 - c0) * sy / 1000) << sh;
@@ -154,20 +155,92 @@ static void make(u32 *px, int k, int size){
     }
 }
 
+/* a free place in the cache for a size x size picture */
+static pic_t *new_picture(int size){
+    int save = heap_owner; heap_owner = 0;            /* the kernel's, not the app's that drew it first */
+    u32 *px = kmalloc((u32)(size * size) * 4);
+    heap_owner = save;
+    if(!px) return 0;
+    pic_t *p;
+    if(npics < KEEP) p = &pics[npics++];
+    else { p = &pics[next_out]; next_out = (next_out + 1) % KEEP; kfree(p->px); }
+    p->size = size; p->px = px; p->key = 0;
+    return p;
+}
+
 static const u32 *picture(int icon, int size){
-    pic_t *p = 0;
-    for(int i = 0; i < npics && !p; i++) if(pics[i].icon == icon && pics[i].size == size) p = &pics[i];
-    if(!p){
-        int save = heap_owner; heap_owner = 0;            /* the kernel's, not the app's that drew it first */
-        u32 *px = kmalloc((u32)(size * size) * 4);
-        heap_owner = save;
-        if(!px) return 0;
-        if(npics < KEEP) p = &pics[npics++];
-        else { p = &pics[next_out]; next_out = (next_out + 1) % KEEP; kfree(p->px); }
-        p->icon = icon; p->size = size; p->px = px;
-        make(px, design_of(icon), size);
-    }
+    for(int i = 0; i < npics; i++) if(!pics[i].key && pics[i].icon == icon && pics[i].size == size) return pics[i].px;
+    pic_t *p = new_picture(size);
+    if(!p) return 0;
+    p->icon = icon;
+    int k = design_of(icon);
+    make(p->px, design[k].s, design[k].n, design[k].top, design[k].bottom, size);
     return p->px;
+}
+
+/* ---- a package's own drawing ----
+ * Its ICON file is a few shapes on the same 1000 x 1000 square, one to a line (or ';'):
+ *   b x0 y0 x1 y1 radius      d cx cy r      r cx cy outer inner
+ *   l x0 y0 x1 y1 half-width  t x0 y0 x1 y1 x2 y2
+ * each followed by an optional rrggbb colour (white without one). */
+static int art_parse(const char *s, shape_t *out){
+    int n = 0;
+    while(*s && n < ART_SHAPES){
+        while(*s == ' ' || *s == ';' || *s == '\n' || *s == '\r') s++;
+        char kind = *s;
+        int want = kind == 'b' || kind == 'l' ? 5 : kind == 'd' ? 3 : kind == 'r' ? 4 : kind == 't' ? 6 : 0;
+        if(*s) s++;
+        int v[6] = { 0 }, got = 0;
+        u32 color = W;
+        while(*s && *s != ';' && *s != '\n' && *s != '\r'){
+            if(*s == ' '){ s++; continue; }
+            u32 dec = 0, hex = 0;
+            int len = 0, bad = 0;
+            for(; *s && *s != ' ' && *s != ';' && *s != '\n' && *s != '\r'; s++, len++){
+                char c = *s;
+                int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+                if(d < 0) bad = 1;
+                else { hex = hex * 16 + (u32)d; if(d > 9) bad |= 2; else dec = dec * 10 + (u32)d; if(dec > 100000) dec = 100000; }
+            }
+            if(bad & 1) continue;
+            if(got < want){ if(!(bad & 2)) v[got++] = dec > 1000 ? 1000 : (int)dec; }
+            else if(len == 6) color = hex;
+        }
+        if(!want || got != want) continue;
+        shape_t sh = { 0, (short)v[0], (short)v[1], (short)v[2], (short)v[3], (short)v[4], (short)v[5], color };
+        sh.kind = kind == 'b' ? S_BOX : kind == 'd' ? S_DISC : kind == 'r' ? S_RING : kind == 'l' ? S_LINE : S_TRI;
+        out[n++] = sh;
+    }
+    return n;
+}
+
+static u32 art_shade(u32 c, int towards, int share){          /* share/100 of the way to black or white */
+    u32 out = 0;
+    for(int sh = 0; sh <= 16; sh += 8){
+        int v = (int)((c >> sh) & 255);
+        out |= (u32)(v + (towards - v) * share / 100) << sh;
+    }
+    return out;
+}
+
+void ui_art_icon(const char *art, u32 color, int x, int y, int size){
+    if(size < 4 || size > 160 || !fb_clip_hits(x, y, size, size)) return;
+    u32 key = 2166136261u;
+    for(const char *p = art; *p; p++) key = (key ^ (u8)*p) * 16777619u;
+    key = (key ^ color) * 16777619u;
+    if(!key) key = 1;
+    const u32 *px = 0;
+    for(int i = 0; i < npics && !px; i++) if(pics[i].key == key && pics[i].size == size) px = pics[i].px;
+    if(!px){
+        static shape_t shapes[ART_SHAPES];
+        int n = art_parse(art, shapes);
+        pic_t *p = new_picture(size);
+        if(!p) return;
+        p->icon = -1; p->key = key;
+        make(p->px, shapes, n, art_shade(color, 255, 12), art_shade(color, 0, 30), size);
+        px = p->px;
+    }
+    fb_blit_over(x, y, (u32)size, (u32)size, px);
 }
 
 void ui_app_icon(int icon, int x, int y, int size){
@@ -184,4 +257,12 @@ void ui_app_icon_stretch(int icon, int x, int y, int size, int from){
     if(!px) return;
     fb_blit_over_scaled(x, y, (u32)size, (u32)size, (u32)from, (u32)from, px);
     if(icon == UI_ICO_ABOUT && x >= 0 && y >= 0) ui_logo(x + size / 8, y + size / 8, size * 3 / 4);
+}
+
+void ui_pkg_tile(const char *name, const char *art, u32 color, int x, int y, int size){
+    if(art && art[0]){ ui_art_icon(art, color, x, y, size); return; }
+    ui_rrect((u32)x, (u32)y, (u32)size, (u32)size, (u32)size * 3 / 10, color);
+    char ch[2] = { name[0] ? name[0] : '?', 0 };
+    u32 sc = size >= 56 ? 3 : size >= 28 ? 2 : 1;
+    ui_text((u32)x + ((u32)size - ui_text_w(ch, sc)) / 2, (u32)y + ((u32)size - 16 * sc) / 2, ch, 0xFFFFFF, sc);
 }
