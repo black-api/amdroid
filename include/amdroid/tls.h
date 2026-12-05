@@ -12,6 +12,11 @@
  * 0 on success; -1 and tls_error() says why (the socket is closed then). */
 int  tls_start(int sock, const char *host);
 
+/* The same handshake without blocking: tls_begin once, then tls_step every turn until it
+ * returns 1 (done) or -1 (failed; the socket is closed and tls_error() says why). */
+int  tls_begin(int sock, const char *host);
+int  tls_step(int sock);
+
 /* tcp_open + wait + tls_start when secure is set. -1 on failure. */
 int  stream_connect(u32 ip, u16 port, const char *host, int secure);
 

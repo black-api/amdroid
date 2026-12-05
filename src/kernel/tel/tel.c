@@ -1,21 +1,23 @@
-/* tel.c — the call engine.
+/* tel.c — the call engine, AMTEL/2.
  *
- * A call is real audio between two machines on the same network. Nothing here is
- * pretended: if there is no network the service says so and tel_dial() refuses, and if
- * there is no sound card a call still connects but the UI is told the audio path is
- * missing.
+ * A call is real audio between two machines, and nothing here is pretended: without the
+ * calling service tel_dial() refuses, and without a sound card a call still connects but the
+ * UI is told the audio path is missing.
  *
- *   signalling  UDP 5060, one line of text per message:
- *                 AMTEL/1 INVITE  id=<n> from=<number> name=<caller name>
- *                 AMTEL/1 RINGING id=<n>
- *                 AMTEL/1 ACCEPT  id=<n>
- *                 AMTEL/1 REJECT  id=<n>
- *                 AMTEL/1 BUSY    id=<n>
- *                 AMTEL/1 BYE     id=<n>
- *                 AMTEL/1 HOLD    id=<n> on=<0|1>
- *                 AMTEL/1 DTMF    id=<n> d=<digit>
- *   audio       UDP 5004, "ATA1" + sequence + 160 samples of 8 kHz mono 16-bit PCM
- *               (20 ms per packet)
+ *   signalling  text messages passed through the service (amlink.c), each one SIGNED by the
+ *               sender's identity key (ident.h), so the service can neither forge nor read
+ *               them undetected:
+ *                 A2 INVITE  cid to from ts eph cand        the caller's ephemeral X25519 key
+ *                 A2 RINGING cid to from ts
+ *                 A2 ACCEPT  cid to from ts eph cand ih     ih = hash of the invite it answers
+ *                 A2 REJECT / BUSY / BYE  cid to from ts
+ *   session     X25519 between the two ephemeral keys, HKDF over the hash of both signed texts
+ *               -> a key per direction + the safety code both people read out (amcrypto.c)
+ *   media       UDP 5004 straight between the devices: every packet ChaCha20-Poly1305 sealed,
+ *               160 bytes of G.711 mu-law (20 ms) per audio packet. HOLD and the keypad digits
+ *               travel in the same sealed stream, so the service never sees them.
+ *   path        each side lists its addresses (own LAN one + a STUN one) and both send sealed
+ *               "punch" packets to all of the other's until one gets through.
  *
  * The microphone arrives as 48 kHz stereo and is averaged down to 8 kHz mono in groups
  * of six frames; the other side's audio goes back up to 48 kHz stereo with a straight
@@ -32,9 +34,16 @@
 #include "amdroid/gui.h"
 #include "string.h"
 #include "tel_internal.h"
+#include "amlink.h"
+#include "amcrypto.h"
+#include "amdroid/ident.h"
+#include "amdroid/fat32.h"
+#include "amdroid/sha256.h"
+#include "amdroid/rand.h"
+#include "amdroid/serial.h"
 
-#define SIG_PORT   5060
 #define AUD_PORT   5004
+#define STUN_PORT  3478
 #define SR         8000              /* the rate on the wire */
 #define FRAME      160               /* samples per packet: 20 ms */
 #define OUT_SR     48000             /* what the sound card runs at */
@@ -44,19 +53,19 @@
 #define TARGET_BY  (OUT_SR * 4 * TARGET_MS / 1000)
 
 #define RING_TICKS   3000            /* 30 s of ringing, then nobody answered */
-#define INVITE_RETRY 150             /* resend the invitation after 1.5 s */
-#define DIAL_GIVEUP  600             /* 6 s with no answer at all: unreachable */
+#define DIAL_GIVEUP  1500            /* 15 s with no sign of the other side at all: unreachable */
+#define PUNCH_GIVEUP 2000            /* 20 s of punching with no answer: there is no direct path */
+#define STUN_WAIT    50              /* wait at most 0.5 s for the STUN answer before inviting */
+#define TS_WINDOW    120             /* seconds an invitation may be old or from the future */
 #define ENDED_TICKS  250             /* "Call ended" stays up for 2.5 s */
 
 static tel_call_t call;
 static int inited = 0, audio_on = 0, mic_on = 0, bound = 0;
 static u32 call_id = 0;
-static u64 last_invite = 0;
 static u64 ended_at = 0;
 static char my_num[TEL_NUM_MAX];
 static char service[64];
 static char dtmf_log[32];
-static u32 tx_seq = 0;
 static int lvl_tx = 0, lvl_rx = 0;
 
 /* ---- the sine table: one period of a sine, read with an 8-bit phase ---- */
@@ -150,47 +159,34 @@ static i16 cap_scratch[1024 * 2];
 static u64 wrote_bytes = 0;         /* bytes handed to the card since this call's stream started */
 static i16 up_last = 0;             /* the last 8 kHz sample, to draw a line from */
 
-/* ---- numbers ---- */
+static void dbg(const char *a, const char *b){ for(const char *p = "[amtel] "; *p; p++) serial_putc(*p); for(; *a; a++) serial_putc(*a); if(b){ serial_putc(' '); for(; *b; b++) serial_putc(*b); } serial_putc('\n'); }
+
+
+/* ---- time ---- */
+static u32 unix_now(void){
+    rtc_time_t t;
+    rtc_read(&t);
+    int y = t.year, m = t.month, d = t.day;
+    y -= m <= 2;
+    int era = y / 400, yoe = y - era * 400;
+    int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    long days = (long)era * 146097 + doe - 719468;
+    return (u32)(days * 86400 + t.hour * 3600 + t.min * 60 + t.sec);
+}
+
+/* ---- numbers: 9 digits, given out by the service ---- */
 static void digits_of(const char *s, char *out, u32 cap){
     u32 n = 0;
     for(; s && *s && n + 1 < cap; s++) if(*s >= '0' && *s <= '9') out[n++] = *s;
     out[n] = 0;
 }
-static void num_of_ip(u32 ip, char *out){
-    for(int i = 0; i < 4; i++){
-        u32 o = (ip >> (24 - i * 8)) & 255;
-        out[i * 3 + 0] = (char)('0' + o / 100);
-        out[i * 3 + 1] = (char)('0' + (o / 10) % 10);
-        out[i * 3 + 2] = (char)('0' + o % 10);
-    }
-    out[12] = 0;
-}
-/* 12 digits are an IPv4 address written three digits per octet. */
-static u32 ip_of_num(const char *d){
-    if(strlen(d) != 12) return 0;
-    u32 ip = 0;
-    for(int i = 0; i < 4; i++){
-        u32 o = (u32)(d[i*3] - '0') * 100 + (u32)(d[i*3+1] - '0') * 10 + (u32)(d[i*3+2] - '0');
-        if(o > 255) return 0;
-        ip = (ip << 8) | o;
-    }
-    return ip;
-}
-/* Where a dialled number actually goes: a contact's address first, then the 12-digit form. */
-static u32 route_for(const char *number, int *contact_out){
-    char d[TEL_NUM_MAX];
-    digits_of(number, d, sizeof d);
-    int ci = tel_contact_by_number(number);
-    if(contact_out) *contact_out = ci;
-    if(ci >= 0){
-        const tel_contact_t *c = tel_contact(ci);
-        if(c && c->addr) return c->addr;
-        char cd[TEL_NUM_MAX];
-        digits_of(c ? c->number : "", cd, sizeof cd);
-        u32 ip = ip_of_num(cd);
-        if(ip) return ip;
-    }
-    return ip_of_num(d);
+static int valid_num(const char *d){ return strlen(d) == 9 && d[0] >= '1' && d[0] <= '9'; }
+static void ip_text(u32 ip, u16 port, char *out){
+    char n[12];
+    out[0] = 0;
+    for(int i = 0; i < 4; i++){ ui_num((ip >> (24 - i * 8)) & 255, n); ui_cat(out, n); ui_cat(out, i < 3 ? "." : ":"); }
+    ui_num(port, n); ui_cat(out, n);
 }
 
 /* ---- capabilities and the service line ---- */
@@ -199,36 +195,157 @@ int tel_caps(void){
     if(net_up()) c |= TEL_CAP_NET;
     if(hda_present()) c |= TEL_CAP_SPK;
     if(hda_mic_present()) c |= TEL_CAP_MIC;
+    if(amlink_state() == AML_ONLINE) c |= TEL_CAP_ONLINE;
     return c;                       /* TEL_CAP_CELL is never set: there is no modem driver */
 }
 const char *tel_my_number(void){
-    if(!net_up()) return "";
-    u32 ip, gw; u8 mac[6];
-    net_info(&ip, &gw, mac);
-    num_of_ip(ip, my_num);
+    u32 n = ident_number();
+    if(!n) return "";
+    for(int i = 8; i >= 0; i--){ my_num[i] = (char)('0' + n % 10); n /= 10; }
+    my_num[9] = 0;
     return my_num;
 }
 const char *tel_service_text(void){
     int c = tel_caps();
     if(!(c & TEL_CAP_NET)) return "No service - no network";
-    ui_copy(service, "LAN calling - ", sizeof service);
-    ui_cat(service, tel_my_number());
-    if(!(c & TEL_CAP_SPK)) ui_cat(service, " (no sound card)");
-    else if(!(c & TEL_CAP_MIC)) ui_cat(service, " (no microphone)");
+    ui_copy(service, "AMTEL - ", sizeof service);
+    if(!(c & TEL_CAP_ONLINE)){ ui_cat(service, amlink_text()); return service; }
+    const char *m = tel_my_number();
+    char f[16];
+    ident_number_text(f);
+    ui_cat(service, m[0] ? f : "online");
+    if(!ident_persistent()) ui_cat(service, " (guest)");
+    if(!(c & TEL_CAP_SPK)) ui_cat(service, " - no sound card");
+    else if(!(c & TEL_CAP_MIC)) ui_cat(service, " - no microphone");
     return service;
 }
 
-/* ---- signalling ---- */
-static void sig_send(u32 ip, const char *verb, const char *extra){
-    char line[256];
-    char idn[12];
-    ui_copy(line, "AMTEL/1 ", sizeof line);
-    ui_cat(line, verb);
-    ui_cat(line, " id=");
-    ui_num(call_id, idn);
-    ui_cat(line, idn);
-    if(extra && extra[0]){ ui_cat(line, " "); ui_cat(line, extra); }
-    udp_send(ip, SIG_PORT, SIG_PORT, line, (u32)strlen(line));
+/* ---- keys we have seen: the first key a number shows is remembered, a different one later is a warning ---- */
+#define PIN_MAX 64
+static struct { char num[10]; u8 fp[8]; } pins[PIN_MAX];
+static int npin, pins_dirty;
+static void pins_load(void){
+    u32 n = 0;
+    static u8 buf[PIN_MAX * 18];
+    if(!fat32_ready() || fat32_read_path("AMPINS.DB", buf, sizeof buf, &n) != 0) return;
+    for(u32 i = 0; i + 18 <= n && npin < PIN_MAX; i += 18){ memcpy(pins[npin].num, buf + i, 10); memcpy(pins[npin].fp, buf + i + 10, 8); npin++; }
+}
+static void pins_save(void){
+    static u8 buf[PIN_MAX * 18];
+    for(int i = 0; i < npin; i++){ memcpy(buf + i * 18, pins[i].num, 10); memcpy(buf + i * 18 + 10, pins[i].fp, 8); }
+    if(fat32_ready()) fat32_write_path("AMPINS.DB", buf, (u32)npin * 18);
+    pins_dirty = 0;
+}
+/* 0: first time (remembered now), 1: the same key as before, 2: a different key */
+static int pin_check(const char *num, const u8 pub[65]){
+    u8 fp[32];
+    sha256(pub, 65, fp);
+    for(int i = 0; i < npin; i++)
+        if(!strcmp(pins[i].num, num)) return memcmp(pins[i].fp, fp, 8) ? 2 : 1;
+    int at = npin < PIN_MAX ? npin++ : 0;
+    memcpy(pins[at].num, num, 10);
+    memcpy(pins[at].fp, fp, 8);
+    pins_dirty = 1;
+    return 0;
+}
+
+/* ---- the call's secrets and the way to the other side ---- */
+static amsess_t sess;
+static int sess_on;
+static u8 eph_priv[32], eph_pub[32], peer_eph[32];
+static char cid_hex[10];
+static char inv_text[560];                    /* the signed text of the invitation, both sides keep it */
+static char peer_cand_txt[100];
+static struct { u32 ip; u16 port; } cands[3];
+static int ncand, media_ok, inv_pending;
+static u64 inv_due, last_punch, last_tx;
+static u32 seen_cid[16];
+static int seen_n;
+
+static u32 be32(const u8 *p){ return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
+
+/* ---- STUN: what address does the outside world see for UDP 5004? ---- */
+static u32 stun_ip;
+static u64 stun_retry, stun_tx;
+static int stun_wait;
+static u8 stun_txid[12];
+static char srflx[24];
+static void stun_prepare(void){
+    if(stun_ip || timer_ticks() < stun_retry || amlink_state() != AML_ONLINE) return;
+    stun_retry = timer_ticks() + 30000;
+    if(net_resolve("stun.cloudflare.com", &stun_ip, 0, 0) != 0) stun_ip = 0;
+}
+static void stun_send(void){
+    if(!stun_ip || amlink_cfg()->cand[0]) return;
+    u8 q[20] = { 0x00, 0x01, 0, 0, 0x21, 0x12, 0xA4, 0x42 };
+    rand_fill(q + 8, 12);
+    memcpy(stun_txid, q + 8, 12);
+    udp_send(stun_ip, STUN_PORT, AUD_PORT, q, 20);
+    stun_tx = timer_ticks();
+    stun_wait = 1;
+}
+static void stun_in(const u8 *d, u32 n){
+    if(n < 20 || d[0] != 0x01 || d[1] != 0x01 || be32(d + 4) != 0x2112A442u || memcmp(d + 8, stun_txid, 12)) return;
+    u32 len = ((u32)d[2] << 8) | d[3];
+    if(len + 20 > n) return;
+    for(u32 o = 20; o + 4 <= 20 + len; ){
+        u32 t = ((u32)d[o] << 8) | d[o + 1], l = ((u32)d[o + 2] << 8) | d[o + 3];
+        if(o + 4 + l > 20 + len) break;
+        if(t == 0x0020 && l >= 8 && d[o + 5] == 1){        /* XOR-MAPPED-ADDRESS, IPv4 */
+            u16 port = (u16)((((u32)d[o + 6] << 8) | d[o + 7]) ^ 0x2112);
+            u32 ip = be32(d + o + 8) ^ 0x2112A442u;
+            ip_text(ip, port, srflx);
+            stun_wait = 0;
+            return;
+        }
+        o += 4 + ((l + 3) & ~3u);
+    }
+}
+
+/* the addresses we offer: the test override, or our LAN address and the STUN one */
+static void my_cands(char *out){
+    const am_cfg_t *cf = amlink_cfg();
+    if(cf->cand[0]){ ui_copy(out, cf->cand, 100); return; }
+    u32 ip, gw; u8 mac[6];
+    net_info(&ip, &gw, mac);
+    ip_text(ip, AUD_PORT, out);
+    if(srflx[0] && !ui_streq(srflx, out)){ ui_cat(out, ","); ui_cat(out, srflx); }
+}
+static void parse_cands(const char *s){
+    ncand = 0;
+    while(*s && ncand < 3){
+        char one[24]; u32 n = 0;
+        while(*s && *s != ',' && n + 1 < sizeof one) one[n++] = *s++;
+        one[n] = 0;
+        if(*s == ',') s++;
+        char *colon = 0;
+        for(char *p = one; *p; p++) if(*p == ':') colon = p;
+        if(!colon) continue;
+        *colon = 0;
+        u32 ip, port = 0;
+        for(char *p = colon + 1; *p >= '0' && *p <= '9'; p++) port = port * 10 + (u32)(*p - '0');
+        /* the other side chooses these, so refuse anything that could not be a device (and with it a way
+         * to aim our packets at a stranger's loopback or at a broadcast address) */
+        if(net_parse_ip(one, &ip) == 0 && port >= 1024 && port < 65536 && (ip >> 24) != 0 && (ip >> 24) != 127 && (ip >> 24) < 224){ cands[ncand].ip = ip; cands[ncand].port = (u16)port; ncand++; }
+    }
+}
+
+/* ---- signed messages ---- */
+static int send_signed(const char *to, const char *cid, const char *verb, const char *extra, char *text_out, u32 text_cap){
+    char text[560], hexsig[130], body[720], ts[12];
+    u8 sig[64];
+    ui_num(unix_now(), ts);
+    ui_copy(text, "A2 ", sizeof text); ui_cat(text, verb);
+    ui_cat(text, " cid="); ui_cat(text, cid);
+    ui_cat(text, " to="); ui_cat(text, to);
+    ui_cat(text, " from="); ui_cat(text, tel_my_number());
+    ui_cat(text, " ts="); ui_cat(text, ts);
+    if(extra && extra[0]){ ui_cat(text, " "); ui_cat(text, extra); }
+    if(ident_sign("amtel2-msg", text, (u32)strlen(text), sig) != 0) return -1;
+    am_hex(sig, 64, hexsig);
+    ui_copy(body, text, sizeof body); ui_cat(body, " sig="); ui_cat(body, hexsig);
+    if(text_out) ui_copy(text_out, text, text_cap);
+    return amlink_send(to, body, cid);
 }
 
 /* the value of key= in a message, copied into out */
@@ -240,22 +357,13 @@ static int sig_field(const char *msg, const char *key, char *out, u32 cap){
         if(!strncmp(q, key, kl) && q[kl] == '='){
             const char *v = q + kl + 1;
             u32 n = 0;
-            /* name= runs to the end of the line; everything else stops at a space */
-            int to_end = !strcmp(key, "name");
-            while(v[n] && (to_end || v[n] != ' ') && n + 1 < cap){ out[n] = v[n]; n++; }
+            while(v[n] && v[n] != ' ' && n + 1 < cap){ out[n] = v[n]; n++; }
             out[n] = 0;
             return 1;
         }
     }
     out[0] = 0;
     return 0;
-}
-static u32 sig_num(const char *msg, const char *key){
-    char v[16];
-    if(!sig_field(msg, key, v, sizeof v)) return 0;
-    u32 n = 0;
-    for(const char *p = v; *p >= '0' && *p <= '9'; p++) n = n * 10 + (u32)(*p - '0');
-    return n;
 }
 
 /* ---- audio plumbing ---- */
@@ -279,7 +387,18 @@ static void mic_start(void){
     if(hda_capture_start() == 0) mic_on = 1;
 }
 
-/* the microphone -> 8 kHz mono -> 20 ms packets on the wire */
+/* sealed packets to wherever the other side has been heard from, or to every address it offered */
+static void media_send(u8 type, const void *pt, u32 n){
+    if(!sess_on) return;
+    u8 pkt[AM_HDR + 200 + AM_TAG];
+    if(n > 200) return;
+    int len = am_seal(&sess, type, pt, n, pkt);
+    if(media_ok) udp_send(call.peer_ip, call.peer_port, AUD_PORT, pkt, (u32)len);
+    else for(int i = 0; i < ncand; i++) udp_send(cands[i].ip, cands[i].port, AUD_PORT, pkt, (u32)len);
+    last_tx = timer_ticks();
+}
+
+/* the microphone -> 8 kHz mono -> mu-law -> sealed 20 ms packets */
 static void pump_mic(void){
     if(!mic_on) return;
     u32 got = hda_capture_read(cap_scratch, 1024);
@@ -297,19 +416,10 @@ static void pump_mic(void){
     if(got) lvl_tx = call.mute ? 0 : peak / 128;
     if(call.state != TEL_ACTIVE || call.hold) { tx_n = 0; return; }
     while(tx_n >= FRAME){
-        if(!call.mute){
-            u8 pkt[12 + FRAME * 2];
-            pkt[0] = 'A'; pkt[1] = 'T'; pkt[2] = 'A'; pkt[3] = '1';
-            pkt[4] = (u8)(tx_seq >> 24); pkt[5] = (u8)(tx_seq >> 16);
-            pkt[6] = (u8)(tx_seq >> 8);  pkt[7] = (u8)tx_seq;
-            pkt[8] = (u8)(FRAME >> 8); pkt[9] = (u8)FRAME;
-            pkt[10] = 0; pkt[11] = 0;
-            for(int i = 0; i < FRAME; i++){
-                pkt[12 + i * 2]     = (u8)(tx_pend[i] & 255);
-                pkt[12 + i * 2 + 1] = (u8)((tx_pend[i] >> 8) & 255);
-            }
-            udp_send(call.peer_ip, AUD_PORT, AUD_PORT, pkt, sizeof pkt);
-            tx_seq++;
+        if(!call.mute && media_ok){
+            u8 ul[FRAME];
+            for(int i = 0; i < FRAME; i++) ul[i] = am_ulaw_enc(tx_pend[i]);
+            media_send(AM_T_AUDIO, ul, FRAME);
             call.tx_packets++;
         }
         tx_n -= FRAME;
@@ -373,6 +483,12 @@ static void log_call(int kind){
     tel_log_add(&e);
 }
 
+static void wipe_secrets(void){
+    memset(&sess, 0, sizeof sess); sess_on = 0;
+    memset(eph_priv, 0, sizeof eph_priv);
+    media_ok = 0; inv_pending = 0; ncand = 0;
+}
+
 static void finish(int reason, int log_kind){
     if(call.state == TEL_IDLE || call.state == TEL_ENDED) return;
     if(log_kind >= 0) log_call(log_kind);
@@ -380,123 +496,205 @@ static void finish(int reason, int log_kind){
     call.end_reason = reason;
     ended_at = timer_ticks();
     audio_stop();
+    wipe_secrets();
+    if(pins_dirty) pins_save();
     gui_damage_all();
 }
 
-/* ---- incoming signalling ---- */
-static void sig_in(u32 src, u16 sport, const u8 *d, u32 n){
-    (void)sport;
-    char msg[256];
-    u32 len = n < sizeof msg - 1 ? n : sizeof msg - 1;
-    memcpy(msg, d, len);
-    msg[len] = 0;
-    if(strncmp(msg, "AMTEL/1 ", 8)) return;
-    const char *verb = msg + 8;
-    u32 id = sig_num(msg, "id");
+/* the call is answered: both sides have both ephemeral keys and both signed texts */
+static int start_session(int initiator, const char *acc){
+    u8 th[32], cid[4];
+    char t[1200];
+    ui_copy(t, "amtel2 transcript\n", sizeof t);
+    ui_cat(t, inv_text); ui_cat(t, "\n"); ui_cat(t, acc);
+    sha256(t, (u32)strlen(t), th);
+    am_unhex(cid_hex, cid, 4);
+    if(am_session(&sess, initiator, eph_priv, peer_eph, th, cid) != 0) return -1;
+    sess_on = 1;
+    memset(eph_priv, 0, sizeof eph_priv);
+    ui_copy(call.safety, sess.safety, sizeof call.safety);
+    call.state = TEL_ACTIVE;
+    call.answered = timer_ticks();
+    media_ok = 0; last_punch = 0;
+    tone_stop();
+    jit_reset();
+    audio_start();
+    mic_start();
+    gui_damage_all();
+    return 0;
+}
+
+/* ---- incoming messages from the service ---- */
+typedef struct { char from[12]; char body[720]; u64 at; int used; } pend_t;
+static pend_t pend[4];
+
+static int cid_seen(u32 c){
+    for(int i = 0; i < 16; i++) if(seen_cid[i] == c) return 1;
+    seen_cid[seen_n++ & 15] = c;
+    return 0;
+}
+
+static void handle(const char *from, char *body, const u8 pub[65]){
+    char *sp = strstr(body, " sig=");
+    if(!sp) return;
+    u8 sig[64];
+    if(am_unhex(sp + 5, sig, 64) != 0) return;
+    u32 tl = (u32)(sp - body);
+    if(ident_verify(pub, "amtel2-msg", body, tl, sig) != 0){ dbg("bad signature from", from); return; }       /* not from that key */
+    *sp = 0;                                                               /* body is now the signed text */
+    if(strncmp(body, "A2 ", 3)) return;
+    const char *verb = body + 3;
+    char cid[12], to[12], fr[12], tss[16];
+    sig_field(body, "cid", cid, sizeof cid); sig_field(body, "to", to, sizeof to);
+    sig_field(body, "from", fr, sizeof fr); sig_field(body, "ts", tss, sizeof tss);
+    if(strlen(cid) != 8 || strcmp(fr, from) || strcmp(to, tel_my_number())) return;
+    u32 ts = 0; for(const char *q = tss; *q >= '0' && *q <= '9'; q++) ts = ts * 10 + (u32)(*q - '0');
+    u32 now = unix_now();
+    if((ts > now ? ts - now : now - ts) > TS_WINDOW) return;               /* too old to be live: a replay */
+    u8 cb[4];
+    if(am_unhex(cid, cb, 4) != 0) return;
+    u32 cn = be32(cb);
 
     if(!strncmp(verb, "INVITE", 6)){
-        /* The other side repeats its invitation until it hears something back, so an
-         * invitation we are already ringing for gets another RINGING, not "busy". */
-        if(call.state == TEL_INCOMING && id == call_id && src == call.peer_ip){
-            sig_send(src, "RINGING", "");
-            return;
-        }
-        if(call.state == TEL_ACTIVE && id == call_id && src == call.peer_ip){
-            sig_send(src, "ACCEPT", "");        /* ...and one we have already answered */
-            return;
-        }
+        if(cid_seen(cn)) return;
         if(call.state != TEL_IDLE && call.state != TEL_ENDED){
-            u32 keep = call_id;
-            call_id = id;
-            sig_send(src, "BUSY", "");
-            call_id = keep;
+            send_signed(from, cid, "BUSY", 0, 0, 0);
             return;
         }
-        char from[TEL_NUM_MAX], nm[TEL_NAME_MAX];
-        sig_field(msg, "from", from, sizeof from);
-        sig_field(msg, "name", nm, sizeof nm);
+        char eph[80], cand[100];
+        sig_field(body, "eph", eph, sizeof eph); sig_field(body, "cand", cand, sizeof cand);
+        if(am_unhex(eph, peer_eph, 32) != 0) return;
         memset(&call, 0, sizeof call);
         call.state = TEL_INCOMING;
         call.outgoing = 0;
-        call.peer_ip = src;
         call.began = timer_ticks();
-        call.contact = -1;
-        call_id = id;
-        if(from[0]) ui_copy(call.number, from, sizeof call.number);
-        else { num_of_ip(src, call.number); }
-        int ci = tel_contact_by_number(call.number);
-        call.contact = ci;
-        const tel_contact_t *c = tel_contact(ci);
+        ui_copy(call.number, from, sizeof call.number);
+        call.contact = tel_contact_by_number(from);
+        const tel_contact_t *c = tel_contact(call.contact);
         if(c) ui_copy(call.name, c->name, sizeof call.name);
-        else if(nm[0]) ui_copy(call.name, nm, sizeof call.name);
+        call.unknown = call.contact < 0;
+        call.key_changed = pin_check(from, pub) == 2;
+        ui_copy(cid_hex, cid, sizeof cid_hex);
+        call_id = cn;
+        ui_copy(inv_text, body, sizeof inv_text);
+        ui_copy(peer_cand_txt, cand, sizeof peer_cand_txt);
+        parse_cands(peer_cand_txt);
         dtmf_log[0] = 0;
-        sig_send(src, "RINGING", "");
+        dbg(call.unknown ? "incoming call request from" : "incoming call from", from);
+        stun_send();
+        send_signed(from, cid, "RINGING", 0, 0, 0);
         audio_start();
-        { int np; const step_t *p = ring_of(tel_prefs.ringtone, &np); tone_pattern(p, np, tel_prefs.ring_volume); }
+        if(!call.unknown){                          /* a stranger only gets a request: nothing rings */
+            int np; const step_t *p = ring_of(tel_prefs.ringtone, &np); tone_pattern(p, np, tel_prefs.ring_volume);
+        }
         int phone = -1;
-#ifndef PHONE                                   /* on the desktop, clicking the card opens Phone */
+#ifndef PHONE                                       /* on the desktop, clicking the card opens Phone */
         for(int k = 0; k < ui_app_count(); k++) if(ui_apps[k]->icon == UI_ICO_PHONE) phone = k;
 #endif
-        ui_notify(phone, "Incoming call", call.name[0] ? call.name : call.number);
+        ui_notify(phone, call.unknown ? "Call request" : "Incoming call", call.name[0] ? call.name : call.number);
         gui_damage_all();
         return;
     }
-    if(id != call_id) return;                       /* a message about some other call */
+    /* everything else belongs to the call in progress, from the number we are talking to */
+    if(call.state == TEL_IDLE || call.state == TEL_ENDED) return;
+    if(strcmp(cid, cid_hex) || strcmp(from, call.number)) return;
     if(!strncmp(verb, "RINGING", 7)){
         if(call.state == TEL_DIALING){
             call.state = TEL_RINGING;
             tone_pattern(ringback, (int)(sizeof ringback / sizeof(step_t)), tel_prefs.ring_volume);
             gui_damage_all();
         }
-        return;
-    }
-    if(!strncmp(verb, "ACCEPT", 6)){
-        if(call.state == TEL_DIALING || call.state == TEL_RINGING){
-            call.state = TEL_ACTIVE;
-            call.answered = timer_ticks();
-            tone_stop();
-            jit_reset();
-            mic_start();
-            gui_damage_all();
-        }
-        return;
-    }
-    if(!strncmp(verb, "REJECT", 6)){ finish(TEL_END_REJECTED, TEL_LOG_OUT); return; }
-    if(!strncmp(verb, "BUSY", 4)){   finish(TEL_END_BUSY, TEL_LOG_OUT); return; }
-    if(!strncmp(verb, "BYE", 3)){
+    } else if(!strncmp(verb, "ACCEPT", 6)){
+        if(call.state != TEL_DIALING && call.state != TEL_RINGING) return;
+        char eph[80], cand[100], ih[24], want[24];
+        u8 h[32];
+        sig_field(body, "eph", eph, sizeof eph); sig_field(body, "cand", cand, sizeof cand); sig_field(body, "ih", ih, sizeof ih);
+        sha256(inv_text, (u32)strlen(inv_text), h);
+        am_hex(h, 8, want);
+        if(strcmp(ih, want) || am_unhex(eph, peer_eph, 32) != 0) return;   /* it must answer exactly what we sent */
+        ui_copy(peer_cand_txt, cand, sizeof peer_cand_txt);
+        parse_cands(peer_cand_txt);
+        call.key_changed = pin_check(from, pub) == 2;
+        if(start_session(1, body) != 0) finish(TEL_END_UNREACHABLE, TEL_LOG_OUT);
+    } else if(!strncmp(verb, "REJECT", 6)){ finish(TEL_END_REJECTED, TEL_LOG_OUT);
+    } else if(!strncmp(verb, "BUSY", 4)){   finish(TEL_END_BUSY, TEL_LOG_OUT);
+    } else if(!strncmp(verb, "BYE", 3)){
         int kind = call.outgoing ? TEL_LOG_OUT : (call.answered ? TEL_LOG_IN : TEL_LOG_MISSED);
         finish(TEL_END_REMOTE, kind);
-        return;
-    }
-    if(!strncmp(verb, "HOLD", 4)){
-        /* the other side put us on hold: stop sending, and say so on the screen */
-        call.hold = sig_num(msg, "on") ? 1 : 0;
-        gui_damage_all();
-        return;
-    }
-    if(!strncmp(verb, "DTMF", 4)){
-        char dg[8];
-        if(sig_field(msg, "d", dg, sizeof dg) && dg[0]) tel_dtmf(dg[0]);
-        return;
     }
 }
 
-static void aud_in(u32 src, u16 sport, const u8 *d, u32 n){
-    (void)sport;
-    if(n < 12 || d[0] != 'A' || d[1] != 'T' || d[2] != 'A' || d[3] != '1') return;
-    if(call.state != TEL_ACTIVE || src != call.peer_ip) return;
-    u32 ns = ((u32)d[8] << 8) | d[9];
-    if(ns * 2 + 12 > n) ns = (n - 12) / 2;
-    if(jit_have() > JIT - FRAME * 2) jit_r = jit_w - FRAME;      /* too far behind: drop to the newest */
-    for(u32 i = 0; i < ns; i++){
-        i16 s = (i16)((u16)d[12 + i * 2] | ((u16)d[12 + i * 2 + 1] << 8));
-        jit[jit_w++ % JIT] = s;
+static void on_msg(const char *from, const char *body){
+    dbg("message from", from);
+    if(strlen(body) >= sizeof pend[0].body || strlen(from) >= sizeof pend[0].from) return;
+    for(int i = 0; i < 4; i++) if(!pend[i].used){
+        ui_copy(pend[i].from, from, sizeof pend[i].from);
+        ui_copy(pend[i].body, body, sizeof pend[i].body);
+        pend[i].at = timer_ticks(); pend[i].used = 1;
+        return;
     }
-    call.rx_packets++;
+}
+static void pend_tick(void){
+    for(int i = 0; i < 4; i++){
+        if(!pend[i].used) continue;
+        u8 pub[65];
+        if(amlink_key(pend[i].from, pub)){
+            pend[i].used = 0;                      /* freed first: handle() may take a while and nest */
+            static char b[720];
+            ui_copy(b, pend[i].body, sizeof b);
+            handle(pend[i].from, b, pub);
+        } else if(timer_ticks() - pend[i].at > 500) pend[i].used = 0;     /* no key in 5 s: drop it */
+    }
+}
+static void on_ack(const char *id, int ok, const char *why){
+    dbg(ok ? "ack ok" : "ack FAILED", why);
+    if(ok) return;
+    if((call.state == TEL_DIALING || call.state == TEL_RINGING) && !strcmp(id, cid_hex))
+        finish(TEL_END_UNREACHABLE, TEL_LOG_OUT);                     /* offline, blocked, or no such number */
+}
+
+/* ---- sealed media in ---- */
+static void dtmf_play(char digit);
+static void aud_in(u32 src, u16 sport, const u8 *d, u32 n){
+    if(n >= 20 && d[0] == 0x01 && d[1] == 0x01){ stun_in(d, n); return; }
+    if(call.state != TEL_ACTIVE || !sess_on) return;
+    u8 pt[300], type;
+    if(n > sizeof pt + AM_HDR + AM_TAG) return;
+    int len = am_open(&sess, d, n, pt, &type);
+    if(len < 0) return;                                   /* not from our peer: nothing is believed */
+    int first = !media_ok || call.peer_ip != src || call.peer_port != sport;
+    call.peer_ip = src; call.peer_port = sport;           /* it may roam: wherever authentic packets come from */
+    if(!media_ok){ media_ok = 1; call.media = 1; gui_damage_all(); }
+    (void)first;
+    if(type == AM_T_AUDIO && len == FRAME && !call.hold){
+        if(jit_have() > JIT - FRAME * 2) jit_r = jit_w - FRAME;
+        for(int i = 0; i < FRAME; i++) jit[jit_w++ % JIT] = am_ulaw_dec(pt[i]);
+        call.rx_packets++;
+    } else if(type == AM_T_PUNCH){
+        if(timer_ticks() - last_punch >= 10){ last_punch = timer_ticks(); media_send(AM_T_PUNCH, "P", 1); }
+    } else if(type == AM_T_CTRL && len >= 1){
+        if(pt[0] == 'H' && len >= 2){ call.hold = pt[1] == '1'; gui_damage_all(); }
+        else if(pt[0] == 'D' && len >= 2) dtmf_play((char)pt[1]);
+        else if(pt[0] == 'B'){
+            int kind = call.outgoing ? TEL_LOG_OUT : TEL_LOG_IN;
+            finish(TEL_END_REMOTE, kind);
+        }
+    }
 }
 
 /* ---- the public call controls ---- */
 const tel_call_t *tel_call(void){ return &call; }
+
+static void send_invite(void){
+    char extra[240], cands_txt[100], eh[72];
+    my_cands(cands_txt);
+    am_hex(eph_pub, 32, eh);
+    ui_copy(extra, "eph=", sizeof extra); ui_cat(extra, eh);
+    ui_cat(extra, " cand="); ui_cat(extra, cands_txt);
+    send_signed(call.number, cid_hex, "INVITE", extra, inv_text, sizeof inv_text);
+    inv_pending = 0;
+    dbg("invite sent", call.number);
+}
 
 int tel_dial(const char *number){
     if(!inited) tel_init();
@@ -505,60 +703,69 @@ int tel_dial(const char *number){
     char d[TEL_NUM_MAX];
     digits_of(number, d, sizeof d);
     if(!d[0]) return TEL_EBADNUM;
-    int ci = -1;
-    u32 ip = route_for(number, &ci);
-    if(!ip) return TEL_ENOROUTE;
+    if(!valid_num(d) || !strcmp(d, tel_my_number())) return TEL_EBADNUM;
+    if(amlink_state() != AML_ONLINE || !tel_my_number()[0]) return TEL_ENOSERVICE;
+    int ci = tel_contact_by_number(d);
     memset(&call, 0, sizeof call);
     call.state = TEL_DIALING;
     call.outgoing = 1;
-    call.peer_ip = ip;
     call.began = timer_ticks();
-    call.speaker = 0;
     call.contact = ci;
     ui_copy(call.number, d, sizeof call.number);
     const tel_contact_t *c = tel_contact(ci);
     if(c) ui_copy(call.name, c->name, sizeof call.name);
     dtmf_log[0] = 0;
-    call_id = (u32)timer_ticks() ^ (ip << 3) ^ 0x5A17;
+    u8 cb[4]; rand_fill(cb, 4);
+    am_hex(cb, 4, cid_hex);
+    call_id = be32(cb);
+    cid_seen(call_id);
+    am_x25519_keygen(eph_priv, eph_pub);
+    stun_send();                                      /* fresh address first, but never wait long for it */
+    inv_pending = 1;
+    inv_due = timer_ticks() + STUN_WAIT;
     audio_start();
-    {
-        char extra[TEL_NAME_MAX + TEL_NUM_MAX + 24];
-        ui_copy(extra, "from=", sizeof extra);
-        ui_cat(extra, tel_my_number());
-        ui_cat(extra, " name=");
-        ui_cat(extra, "Am-Droid ");
-        ui_cat(extra, tel_my_number());
-        sig_send(ip, "INVITE", extra);
-    }
-    last_invite = timer_ticks();
     gui_damage_all();
     return TEL_OK;
 }
 
 int tel_answer(void){
     if(call.state != TEL_INCOMING) return TEL_EBUSY;
-    sig_send(call.peer_ip, "ACCEPT", "");
-    call.state = TEL_ACTIVE;
-    call.answered = timer_ticks();
-    tone_stop();
-    jit_reset();
-    audio_start();
-    mic_start();
-    gui_damage_all();
+    char extra[260], cands_txt[100], eh[72], ih[24], acc[560];
+    u8 h[32];
+    am_x25519_keygen(eph_priv, eph_pub);
+    my_cands(cands_txt);
+    am_hex(eph_pub, 32, eh);
+    sha256(inv_text, (u32)strlen(inv_text), h);
+    am_hex(h, 8, ih);
+    ui_copy(extra, "eph=", sizeof extra); ui_cat(extra, eh);
+    ui_cat(extra, " cand="); ui_cat(extra, cands_txt);
+    ui_cat(extra, " ih="); ui_cat(extra, ih);
+    if(send_signed(call.number, cid_hex, "ACCEPT", extra, acc, sizeof acc) != 0){ finish(TEL_END_UNREACHABLE, TEL_LOG_IN); return TEL_ENOSERVICE; }
+    if(start_session(0, acc) != 0){ finish(TEL_END_UNREACHABLE, TEL_LOG_IN); return TEL_ENOSERVICE; }
     return TEL_OK;
 }
 
 int tel_reject(void){
     if(call.state != TEL_INCOMING) return TEL_EBUSY;
-    sig_send(call.peer_ip, "REJECT", "");
+    send_signed(call.number, cid_hex, "REJECT", 0, 0, 0);
     finish(TEL_END_LOCAL, TEL_LOG_IN);        /* declined: it is in the log with no duration */
+    return TEL_OK;
+}
+
+int tel_block(const char *number){
+    char d[TEL_NUM_MAX];
+    digits_of(number, d, sizeof d);
+    if(!valid_num(d)) return TEL_EBADNUM;
+    amlink_block(d, 1);
+    if(call.state == TEL_INCOMING && !strcmp(call.number, d)) tel_reject();
     return TEL_OK;
 }
 
 int tel_hangup(void){
     if(call.state == TEL_IDLE || call.state == TEL_ENDED) return TEL_EBUSY;
     if(call.state == TEL_INCOMING) return tel_reject();
-    sig_send(call.peer_ip, "BYE", "");
+    if(sess_on) media_send(AM_T_CTRL, "B", 1);              /* the quick way, straight to the other side */
+    send_signed(call.number, cid_hex, "BYE", 0, 0, 0);       /* and the sure way, through the service */
     finish(TEL_END_LOCAL, call.outgoing ? TEL_LOG_OUT : TEL_LOG_IN);
     return TEL_OK;
 }
@@ -577,12 +784,12 @@ void tel_set_speaker(int on){
 void tel_set_hold(int on){
     if(call.state != TEL_ACTIVE) return;
     call.hold = on ? 1 : 0;
-    sig_send(call.peer_ip, "HOLD", call.hold ? "on=1" : "on=0");
+    media_send(AM_T_CTRL, call.hold ? "H1" : "H0", 2);
     gui_damage_all();
 }
 
 /* the two tones a keypad key really makes */
-int tel_dtmf(char digit){
+static int dtmf_tone(char digit){
     static const char keys[] = "123456789*0#";
     static const u16 row[] = { 697, 770, 852, 941 };
     static const u16 col[] = { 1209, 1336, 1477 };
@@ -594,10 +801,14 @@ int tel_dtmf(char digit){
         tone_stop();
         tone_set(row[at / 3], col[at % 3], SR * 90 / 1000, 60);
     }
+    return 0;
+}
+static void dtmf_play(char digit){ dtmf_tone(digit); }       /* a digit from the other side: tone only */
+int tel_dtmf(char digit){
+    if(dtmf_tone(digit) != 0) return -1;
     if(call.state == TEL_ACTIVE){
-        char extra[8] = "d= ";
-        extra[2] = digit; extra[3] = 0;
-        sig_send(call.peer_ip, "DTMF", extra);
+        u8 m[2] = { 'D', (u8)digit };
+        media_send(AM_T_CTRL, m, 2);                           /* sealed: the service never sees a PIN */
         u32 n = (u32)strlen(dtmf_log);
         if(n + 1 < sizeof dtmf_log){ dtmf_log[n] = digit; dtmf_log[n + 1] = 0; }
     }
@@ -639,8 +850,10 @@ int tel_init(void){
     memset(&call, 0, sizeof call);
     call.contact = -1;
     tel_store_load();
+    pins_load();
+    amlink_on_msg(on_msg);
+    amlink_on_ack(on_ack);
     if(!net_up()) return -1;
-    udp_bind(SIG_PORT, sig_in);
     udp_bind(AUD_PORT, aud_in);
     bound = 1;
     return 0;
@@ -649,30 +862,35 @@ int tel_init(void){
 void tel_tick(void){
     if(!inited) tel_init();
     u64 now = timer_ticks();
+    amlink_tick();
     if(net_up()){
-        /* the network may have come up after tel_init(): bind the ports the first time it has */
-        if(!bound){ udp_bind(SIG_PORT, sig_in); udp_bind(AUD_PORT, aud_in); bound = 1; }
+        /* the network may have come up after tel_init(): bind the port the first time it has */
+        if(!bound){ udp_bind(AUD_PORT, aud_in); bound = 1; }
         net_poll();                         /* nothing else drains the card while the GUI runs */
     }
+    stun_prepare();
+    pend_tick();
     switch(call.state){
-        case TEL_DIALING:
-            if(now - last_invite >= INVITE_RETRY && now - call.began < DIAL_GIVEUP){
-                char extra[TEL_NAME_MAX + TEL_NUM_MAX + 24];
-                ui_copy(extra, "from=", sizeof extra);
-                ui_cat(extra, tel_my_number());
-                sig_send(call.peer_ip, "INVITE", extra);
-                last_invite = now;
-            }
-            if(now - call.began >= DIAL_GIVEUP) finish(TEL_END_UNREACHABLE, TEL_LOG_OUT);
-            break;
-        case TEL_RINGING:
-            if(now - call.began >= RING_TICKS){
-                sig_send(call.peer_ip, "BYE", "");
+        case TEL_DIALING: case TEL_RINGING:
+            if(inv_pending && (!stun_wait || now >= inv_due)) send_invite();
+            if(call.state == TEL_DIALING && now - call.began >= DIAL_GIVEUP) finish(TEL_END_UNREACHABLE, TEL_LOG_OUT);
+            if(call.state == TEL_RINGING && now - call.began >= RING_TICKS){
+                send_signed(call.number, cid_hex, "BYE", 0, 0, 0);
                 finish(TEL_END_NOANSWER, TEL_LOG_OUT);
             }
             break;
         case TEL_INCOMING:
             if(now - call.began >= RING_TICKS) finish(TEL_END_NOANSWER, TEL_LOG_MISSED);
+            break;
+        case TEL_ACTIVE:
+            /* find a way through: sealed punches to every address offered, until one is answered;
+             * afterwards one every 10 s, so the router keeps the path open while nobody speaks */
+            if(!media_ok && now - call.answered >= PUNCH_GIVEUP){          /* never found a way through */
+                send_signed(call.number, cid_hex, "BYE", 0, 0, 0);
+                finish(TEL_END_UNREACHABLE, call.outgoing ? TEL_LOG_OUT : TEL_LOG_IN);
+            }
+            else if(!media_ok && now - last_punch >= 10){ last_punch = now; media_send(AM_T_PUNCH, "P", 1); }
+            else if(media_ok && now - last_tx >= 1000) media_send(AM_T_PUNCH, "P", 1);
             break;
         case TEL_ENDED:
             if(now - ended_at >= ENDED_TICKS){
@@ -690,4 +908,4 @@ void tel_tick(void){
     tel_store_tick(now);
 }
 
-void tel_flush(void){ tel_store_flush(); }
+void tel_flush(void){ tel_store_flush(); if(pins_dirty) pins_save(); }

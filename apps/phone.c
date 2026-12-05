@@ -103,9 +103,9 @@ static int kind_icon(int kind){
 /* what went wrong, in words the user can act on */
 static const char *dial_error(int rc){
     switch(rc){
-        case TEL_ENOSERVICE: return "No network: a call needs a connection";
+        case TEL_ENOSERVICE: return "Not connected to the calling service";
         case TEL_EBUSY:      return "Already in a call";
-        case TEL_EBADNUM:    return "Enter a number first";
+        case TEL_EBADNUM:    return "Enter a 9-digit number";
         case TEL_ENOROUTE:   return "That number is not on this network";
         default:             return "The call could not be placed";
     }
@@ -703,6 +703,11 @@ static rect_t cc_answer(rect_t b, int accept){
 }
 /* The in-call keypad takes everything below a compact header, with room left at the
  * bottom for the end-call button. */
+/* "Block this number", above Decline and Answer, shown for a call from a stranger */
+static rect_t cc_block(rect_t b){
+    u32 w = 300, h = 44;
+    return (rect_t){ b.x + b.w / 2 - w / 2, b.y + b.h - 150 - 64, w, h };      /* above the two round buttons */
+}
 static rect_t cc_pad(rect_t b){
     u32 top = b.h > 620 ? 160u : 120u;
     return (rect_t){ b.x, b.y + top, b.w, b.h - top };
@@ -722,8 +727,8 @@ static const char *call_status(const tel_call_t *k){
     switch(k->state){
         case TEL_DIALING:  return "Calling...";
         case TEL_RINGING:  return "Ringing";
-        case TEL_INCOMING: return "Incoming call";
-        case TEL_ACTIVE:   return k->hold ? "On hold" : "";
+        case TEL_INCOMING: return k->unknown ? "Call request" : "Incoming call";
+        case TEL_ACTIVE:   return k->hold ? "On hold" : (!k->media ? "Connecting audio..." : "");
         case TEL_ENDED:    return tel_end_text(k->end_reason);
         default:           return "";
     }
@@ -787,6 +792,24 @@ void phone_call_draw(rect_t b){
         y += FONT_H * m->t_title + 18;
     }
 
+    /* the safety code: both people read it out, and if it differs somebody is in the middle */
+    if(k->state == TEL_ACTIVE && k->safety[0]){
+        mui_text(b, y, "Safety code", c->text_faint, 1, MUI_CENTER);
+        y += FONT_H + 4;
+        mui_text(b, y, k->safety, c->text, m->t_label, MUI_CENTER);
+        y += FONT_H * m->t_label + 6;
+        if(k->key_changed){
+            mui_text(b, y, "Their key changed since last time", c->bad, 1, MUI_CENTER);
+            y += FONT_H + 6;
+        }
+        y += 6;
+    }
+    if(k->state == TEL_INCOMING && k->unknown){
+        mui_text(b, y, "Not in your contacts", c->warn, 1, MUI_CENTER);
+        y += FONT_H + 6;
+        if(k->key_changed) mui_text(b, y, "Their key changed since last time", c->bad, 1, MUI_CENTER);
+    }
+
     /* the audio that is really moving, so a silent call looks silent */
     if(k->state == TEL_ACTIVE){
         u32 mw = b.w / 3;
@@ -810,6 +833,7 @@ void phone_call_draw(rect_t b){
                    UI_ICO_HANGUP, c->bad, 0xFFFFFF, 0);
         ui_text(cc_answer(b, 0).x + 10, cc_answer(b, 0).y + 100, "Decline", c->text_faint, 1);
         ui_text(cc_answer(b, 1).x + 20, cc_answer(b, 1).y + 100, "Answer", c->text_faint, 1);
+        if(k->unknown) mui_button(cc_block(b), "Block this number", MUI_TONAL, 0);
         return;
     }
 
@@ -839,6 +863,7 @@ int phone_call_click(rect_t b, int x, int y){
     if(k->state == TEL_INCOMING){
         if(ui_contains(cc_answer(b, 1), x, y)){ tel_answer(); return 1; }
         if(ui_contains(cc_answer(b, 0), x, y)){ tel_reject(); return 1; }
+        if(k->unknown && ui_contains(cc_block(b), x, y)){ tel_block(k->number); return 1; }
         return 1;                                 /* nothing else on this screen does anything */
     }
     if(k->state == TEL_ACTIVE && ph.call_pad){
