@@ -33,6 +33,7 @@
 #include "amdroid/ui.h"
 #include "amdroid/gui.h"
 #include "string.h"
+#include "amdroid/services.h"
 #include "tel_internal.h"
 #include "amlink.h"
 #include "amcrypto.h"
@@ -273,7 +274,7 @@ static char srflx[24];
 static void stun_prepare(void){
     if(stun_ip || timer_ticks() < stun_retry || amlink_state() != AML_ONLINE) return;
     stun_retry = timer_ticks() + 30000;
-    if(net_resolve("stun.cloudflare.com", &stun_ip, 0, 0) != 0) stun_ip = 0;
+    if(!SVC_STUN_SERVER[0] || net_resolve(SVC_STUN_SERVER, &stun_ip, 0, 0) != 0) stun_ip = 0;
 }
 static void stun_send(void){
     if(!stun_ip || amlink_cfg()->cand[0]) return;
@@ -674,7 +675,7 @@ static void aud_in(u32 src, u16 sport, const u8 *d, u32 n){
         if(timer_ticks() - last_punch >= 10){ last_punch = timer_ticks(); media_send(AM_T_PUNCH, "P", 1); }
     } else if(type == AM_T_CTRL && len >= 1){
         if(pt[0] == 'H' && len >= 2){ call.hold = pt[1] == '1'; gui_damage_all(); }
-        else if(pt[0] == 'D' && len >= 2) dtmf_play((char)pt[1]);
+        else if(pt[0] == 'D' && len >= 2){ char dg[2] = { (char)pt[1], 0 }; dbg("keypad tone from the other side:", dg); dtmf_play((char)pt[1]); }
         else if(pt[0] == 'B'){
             int kind = call.outgoing ? TEL_LOG_OUT : TEL_LOG_IN;
             finish(TEL_END_REMOTE, kind);
@@ -752,11 +753,59 @@ int tel_reject(void){
     return TEL_OK;
 }
 
+/* ---- the numbers this device has blocked (the service does the blocking; this list is so they can be seen and undone) ---- */
+#define BLK_MAX 32
+static char blocked[BLK_MAX][10];
+static int nblocked, blk_loaded;
+static void blk_save(void){
+    static char buf[BLK_MAX * 10 + 1];
+    u32 n = 0;
+    for(int i = 0; i < nblocked; i++){ memcpy(buf + n, blocked[i], 9); n += 9; buf[n++] = '\n'; }
+    if(!fat32_ready()) return;
+    if(n) fat32_write_path("AMBLK.DB", buf, n); else fat32_delete_path("AMBLK.DB");
+}
+static void blk_load(void){
+    if(blk_loaded) return;
+    blk_loaded = 1;
+    static char buf[BLK_MAX * 10 + 1];
+    u32 got = 0;
+    if(!fat32_ready() || fat32_read_path("AMBLK.DB", buf, sizeof buf - 1, &got) != 0) return;
+    for(u32 i = 0; i + 9 <= got && nblocked < BLK_MAX; i += 10){
+        int ok = 1;
+        for(int k = 0; k < 9; k++) if(buf[i + k] < '0' || buf[i + k] > '9') ok = 0;
+        if(ok){ memcpy(blocked[nblocked], buf + i, 9); blocked[nblocked][9] = 0; nblocked++; }
+    }
+}
+int tel_service_configured(void){ return amlink_cfg()->host[0] != 0; }
+int tel_blocked_count(void){ blk_load(); return nblocked; }
+const char *tel_blocked(int i){ blk_load(); return i >= 0 && i < nblocked ? blocked[i] : ""; }
+int tel_unblock(const char *number){
+    blk_load();
+    char d[TEL_NUM_MAX];
+    digits_of(number, d, sizeof d);
+    if(!valid_num(d)) return TEL_EBADNUM;
+    amlink_block(d, 0);
+    for(int i = 0; i < nblocked; i++) if(!strcmp(blocked[i], d)){
+        for(int k = i; k + 1 < nblocked; k++) memcpy(blocked[k], blocked[k + 1], 10);
+        nblocked--;
+        blk_save();
+        break;
+    }
+    return TEL_OK;
+}
+void tel_identity_changed(void){ amlink_reconnect(); }
+
 int tel_block(const char *number){
     char d[TEL_NUM_MAX];
     digits_of(number, d, sizeof d);
     if(!valid_num(d)) return TEL_EBADNUM;
+    blk_load();
     amlink_block(d, 1);
+    {
+        int have = 0;
+        for(int i = 0; i < nblocked; i++) if(!strcmp(blocked[i], d)) have = 1;
+        if(!have && nblocked < BLK_MAX && strlen(d) == 9){ memcpy(blocked[nblocked], d, 10); nblocked++; blk_save(); }
+    }
     if(call.state == TEL_INCOMING && !strcmp(call.number, d)) tel_reject();
     return TEL_OK;
 }

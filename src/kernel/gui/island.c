@@ -11,6 +11,7 @@
  *    its cards, which grow out of that bar. "Reset island position" puts it back. */
 #include "amdroid/dictation.h"
 #include "gui_internal.h"
+#include "amdroid/nlog.h"
 #include "amdroid/pmm.h"
 #include "amdroid/net.h"
 #include "amdroid/fb.h"
@@ -62,6 +63,7 @@ void ui_notify(int app, const char *title, const char *body){
     ui_copy(n.title, title ? title : "", sizeof n.title);
     ui_copy(n.body, body ? body : "", sizeof n.body);
     n.at = timer_ticks();
+    nlog_add(app, n.title, n.body);                  /* the history on the disk, whatever happens to this list */
     if(nhist == UI_HIST_MAX) nhist--;                /* full: the oldest one goes */
     for(int i = nhist; i > 0; i--) hist[i] = hist[i - 1];
     hist[0] = n;

@@ -40,3 +40,8 @@ out/quickjs/
 
 # AMTEL/2 Cloudflare Worker: private, never pushed
 worker/
+
+# service addresses: private per builder (config/services.example.conf is the template)
+config/services.conf
+include/amdroid/services_gen.h
+include/amdroid/services_gen.h.tmp

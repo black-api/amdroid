@@ -219,7 +219,12 @@ typedef struct app {
                                                * fills the screen (no shell title bar above it) */
     int  (*back)(void);                       /* the phone build: the shell's back arrow; return 1
                                                * when the app went back a level itself (optional) */
+    int  (*clip)(int op, char *buf, u32 cap); /* the clipboard (optional): CLIP_COPY / CLIP_CUT put the text in
+                                               * buf and return its length (0: nothing to copy; a cut also removes
+                                               * it); CLIP_CAN_PASTE returns 1 when a text field has the keys (2
+                                               * when it takes new lines too). Paste itself arrives as key presses. */
 } app_t;
+enum { CLIP_COPY = 0, CLIP_CUT, CLIP_CAN_PASTE };
 /* Which apps appear on the phone home grid. NORMAL: always. HIDDEN: never (moved into Settings).
  * DEV: only in Developer Mode. ROOT: only when developer + rooted + unlocked (e.g. Terminal). */
 enum { UI_HOME_NORMAL = 0, UI_HOME_HIDDEN = 2, UI_HOME_DEV = 1, UI_HOME_ROOT = 3 };

@@ -1836,7 +1836,20 @@ static void b_scroll_px(rect_t b, int x, int y, int dy){
     scroll_to(scroll + dy);
 }
 
+static int b_clip(int op, char *buf, u32 cap){
+    if(op == CLIP_CAN_PASTE) return editing;
+    const char *src = editing ? addr : cur_url;
+    u32 n = ui_len(src);
+    if(!n) return 0;
+    if(n > cap - 1) n = cap - 1;
+    for(u32 i = 0; i < n; i++) buf[i] = src[i];
+    buf[n] = 0;
+    if(op == CLIP_CUT && editing){ addr_len = 0; addr[0] = 0; }
+    return (int)n;
+}
+
 const app_t app_browser = {
+    .clip = b_clip,
     .name = "Browser",
     .icon = UI_ICO_BROWSER,
     .close = b_close,

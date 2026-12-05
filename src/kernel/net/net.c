@@ -97,7 +97,8 @@ static u16 send_ip(u32 dst, u8 proto, const u8 *payload, u32 len){
     u8 pkt[1500];
     if(len + 20 > sizeof pkt) return 0;
     u8 mac[6];
-    if(in_rx){
+    if(dst == 0xFFFFFFFF) memcpy(mac, bcast_mac, 6);          /* a broadcast needs no address lookup */
+    else if(in_rx){
         /* inside the receive path we must not wait: use the cache, or ask for
            the address and let the peer's retransmission try again */
         u32 hop = ((dst & netmask) == (my_ip & netmask)) ? dst : gw_ip;
@@ -641,6 +642,8 @@ int net_init(void){
     }
     /* no DHCP server answered: use QEMU's user-network defaults */
     my_ip = IP(10,0,2,15); gw_ip = IP(10,0,2,2); dns_ip = IP(10,0,2,3);
+    /* two machines on one bare network (no DHCP) must not both be .15: QEMU's own MAC keeps it, others pick by MAC */
+    if(my_mac[5] != 0x56) my_ip = IP(10,0,2,(u8)(20 + my_mac[5] % 200));
     netmask = IP(255,255,255,0);
     u8 gwm[6];
     resolve(gw_ip, gwm);
@@ -767,6 +770,11 @@ int tcp_connect(u32 ip, u16 port){
         if(r) return r > 0 ? id : -1;
         proc_yield();
     }
+}
+
+u32 tcp_peer_ip(int sock){
+    if(sock < 0 || sock >= MAX_SOCK || !socks[sock].used) return 0;
+    return socks[sock].ip;
 }
 
 int tcp_listen(u16 port){

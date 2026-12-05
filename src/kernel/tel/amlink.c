@@ -8,10 +8,11 @@
 #include "amdroid/rand.h"
 #include "amdroid/serial.h"
 #include "amdroid/ui.h"
+#include "amdroid/services.h"
 #include "string.h"
 
 #define CFG_FILE "AMTEL.CFG"
-#define DEFAULT_SERVER "amtel.shimba.workers.dev"   /* the free calling service; AMTEL.CFG "server=" overrides it */
+#define DEFAULT_SERVER SVC_AMTEL_SERVER   /* from config/services.conf (empty: calling is off); AMTEL.CFG "server=" overrides it */
 #define RXMAX    8192
 #define FRMAX    4200
 
@@ -381,6 +382,11 @@ int amlink_key(const char *number, u8 pub[65]){
         if(ws_send(m) >= 0){ ui_copy(asked, number, sizeof asked); asked_at = timer_ticks(); }
     }
     return 0;
+}
+void amlink_reconnect(void){
+    if(sock >= 0){ stream_close(sock); sock = -1; }
+    st = L_IDLE; next_try = 0; backoff_s = 3; ticket[0] = 0;
+    for(int i = 0; i < 16; i++) kc[i].have = 0;
 }
 void amlink_block(const char *number, int on){
     char m[64]; ui_copy(m, on ? "{\"t\":\"block\",\"number\":\"" : "{\"t\":\"unblock\",\"number\":\"", sizeof m);

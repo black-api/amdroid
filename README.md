@@ -134,6 +134,20 @@ host compiler in `~/py/fuss`, with these differences:
 - Extra builtins: `input()` (keyboard/serial), `ticks()`, `sleep_ms(ms)`,
   `files()`, `file_exists(name)`, `read_file(name)`, and framebuffer
   `fb_width() fb_height() fb_clear(c) fb_rect(x,y,w,h,c) fb_text(x,y,s,fg,bg) fb_present()`.
+  Also `rgb(r,g,b)`, `clamp(v,lo,hi)` and `key_down(key)` (1 while a key is held; PS/2 keyboards only, so pair it with `poll_key()`).
+- A small textured 3D engine (`src/kernel/fuss/r3d.c`), used by the Bunker game: `tex_new/tex_rect/tex_set/tex_noise/
+  tex_flakes/tex_shade/tex_rle` make pictures; `r3d_init(w,h)`, `r3d_map`, `r3d_wall`, `r3d_flat`, `r3d_light` set up a
+  grid world with ceiling lamps; each frame `r3d_scene(x,y,angle,horizon)`, `r3d_sprite(...)` (far to near),
+  `r3d_draw(...)` for the weapon, `r3d_rect(...)`, then `r3d_present(x,y,w,h)`. `r3d_cast` and `r3d_hit` answer line-of-sight
+  questions; `fb_text2(x,y,text,colour,scale)` draws big text. The picture is drawn small and stretched with filtering.
+- Sound (`src/kernel/fuss/snd.c`): `snd_init()` (1 if there is a sound card and nothing else is using it), `snd_make(kind)`
+  makes a synthesised effect (0 gunshot, 1 far gunshot, 2 footstep, 3 magazine out, 4 magazine in, 5 bolt, 6 hurt, 7 pickup,
+  8 hit tick, 9 body falls, 10 empty click, 11 beep), `snd_play(id, volume, pan, rate)` plays it. A small mixer keeps the
+  speaker fed from `fb_present`, `sleep_ms` and the scheduler; no sound files are needed.
+- Network (`src/kernel/fuss/fnet.c`, needs the `network` permission): `net_open(port)` listens on a UDP port, `net_send(ip, port, text)`
+  sends a text datagram (up to 1000 bytes; "255.255.255.255" broadcasts), `net_recv()` gives the next datagram as text ("" when none),
+  `net_from_ip()` / `net_from_port()` say who sent it, `net_myip()` is this device's address, `net_close()` stops listening.
+  Bunker uses it for LAN multiplayer.
 - Runtime errors and `exit` are handled with `__builtin_setjmp`.
 
 Build a test disk with `mkfs.fat -F 32` and `mcopy`, then boot with
@@ -170,3 +184,12 @@ src/kernel/      main, idt, memory, fs, sched, shell, drivers
 src/lib/         console, string
 include/         headers
 ```
+
+## Your own services (calling, store)
+
+The source code names no server. The calling service (AMTEL/2), the App Store and the STUN server
+are set in `config/services.conf`, which is **not** in git: copy `config/services.example.conf`
+to it and fill in your own. Deploy your own calling service from `worker/` (Cloudflare Workers) and
+put its host name in `AMTEL_SERVER`; make a store with `tools/store-export.py` and put its address in
+`STORE_URL`. A build with those lines empty has no calling and no store, and the OS says so.
+On a running device `AMTEL.CFG` (`server=host`) and `STORE.CFG` on the disk override the built-in values.

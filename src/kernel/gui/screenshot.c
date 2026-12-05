@@ -163,6 +163,8 @@ static u8 *make_png(u32 *size){
     return png;
 }
 
+u8 *shot_png(u32 *size){ return make_png(size); }
+
 static void say(char *msg, u32 cap, const char *t){
     u32 i = 0;
     while(t[i] && i + 1 < cap){ msg[i] = t[i]; i++; }
