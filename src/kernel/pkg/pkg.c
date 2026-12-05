@@ -319,6 +319,9 @@ int pkg_check(const char *data, u32 len, pkg_meta_t *meta, pkg_report_t *rep){
 
 /* ---- install ---- */
 
+static u32 g_changes = 1;                     /* installs and removals, so lists can follow */
+u32 pkg_generation(void){ return g_changes; }
+
 int pkg_install(const char *data, u32 len, pkg_meta_t *out, char *err, u32 errcap){
     if(err && errcap) err[0] = 0;
     pkg_meta_t m;
@@ -377,6 +380,7 @@ int pkg_install(const char *data, u32 len, pkg_meta_t *out, char *err, u32 errca
     if(fat32_write_path(meta_path, data, hlen) != 0) PKG_FAIL("could not write to the disk");
 
     if(out) *out = m;
+    g_changes++;
     return 0;
 #undef PKG_FAIL
 }
@@ -463,9 +467,37 @@ static void list_cb(const char *name, int is_dir, u32 size){
     if(fat32_read_path(meta_path, buf, sz, &got) == 0){
         buf[got] = 0;
         pkg_meta_t m;
-        if(pkg_parse_header(buf, got, &m) == 0) g_list[g_list_n++] = m;
+        if(pkg_parse_header(buf, got, &m) == 0){
+            u8 rgb[3];
+            u32 n = 0;
+            path_join(meta_path, "APPS", m.id, "COLOR");
+            if(fat32_read_path(meta_path, rgb, sizeof rgb, &n) == 0 && n == 3)
+                m.color = (u32)rgb[0] << 16 | (u32)rgb[1] << 8 | rgb[2];
+            u32 an = 0, asz = 0;
+            path_join(meta_path, "APPS", m.id, "ICON");
+            if(fat32_read_path(meta_path, 0, 0, &asz) == 0 && asz && asz < PKG_ART_MAX &&
+               fat32_read_path(meta_path, m.art, asz, &an) == 0 && an <= asz)
+                m.art[an] = 0;
+            else m.art[0] = 0;
+            g_list[g_list_n++] = m;
+        }
     }
     kfree(buf);
+}
+
+u32 pkg_color(const pkg_meta_t *m){
+    if(m->color) return m->color;
+    static const u32 colours[8] = { 0x2FA37A, 0x3B7DD8, 0x8A5CF0, 0xD9772F, 0xCF4C75, 0x2A93AD, 0xA98032, 0x5666CC };
+    u32 h = 0;
+    for(const char *p = m->id; *p; p++) h = h * 31u + (u8)*p;
+    return colours[h % 8];
+}
+
+void pkg_set_color(const char *id, u32 rgb){
+    char path[8 + PKG_ID_MAX + 8];
+    u8 b[3] = { (u8)(rgb >> 16), (u8)(rgb >> 8), (u8)rgb };
+    path_join(path, "APPS", id, "COLOR");
+    if(fat32_write_path(path, b, sizeof b) == 0) g_changes++;
 }
 
 int pkg_list(pkg_meta_t *out, int max){
@@ -551,5 +583,6 @@ int pkg_remove(const char *id){
         fat32_delete_path(fpath);
     }
     fat32_delete_path(base);
+    g_changes++;
     return 0;
 }

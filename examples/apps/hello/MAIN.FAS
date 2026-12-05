@@ -18,6 +18,7 @@ box = 140
 
 none = 0 - 1
 running = true
+phone = env("PHONE") == "1"
 while running {
     # drain every key waiting this frame; Esc or Q exits
     k = poll_key()
@@ -25,7 +26,7 @@ while running {
         if k == 27 or k == 113 or k == 81 { running = false }
         k = poll_key()
     }
-    if poll_click() == 1 { running = false }   # or click anywhere to exit
+    if poll_click() == 1 and not phone { running = false }   # or click anywhere to exit
 
     x = x + dx
     y = y + dy
@@ -34,9 +35,15 @@ while running {
 
     fb_clear(bg)
     fb_rect(x, y, box, box, accent)
-    fb_text(80, 80,  "Hello from a .adp app!", white, bg)
-    fb_text(80, 120, "Installed through the Am-Droid App Store.", muted, bg)
-    fb_text(80, 160, "Click anywhere or press Esc to return.", muted, bg)
+    left = 80
+    leave = "Click anywhere or press Esc to return."
+    if phone {
+        left = 32
+        leave = "The back arrow leaves."
+    }
+    fb_text(left, 80,  "Hello from a .adp app!", white, bg)
+    fb_text(left, 120, "Installed through the Am-Droid App Store.", muted, bg)
+    fb_text(left, 160, leave, muted, bg)
     fb_present()
     sleep_ms(16)
 }

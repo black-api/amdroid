@@ -88,6 +88,13 @@ static int w_key(int k, int c){
     return 1;                                    /* Esc too: the app decides when to quit */
 }
 
+/* the wheel, or a finger dragged up and down: keys 150 (back) and 151 (on) */
+static void w_scroll(int k, int dz){
+    slot_t *s = &slots[k];
+    if(!s->task) return;
+    for(int i = 0; i < (dz < 0 ? -dz : dz) && i < 8; i++) fuss_task_key(s->task, dz > 0 ? 151 : 150);
+}
+
 static void w_click(int k, rect_t b, int x, int y){
     (void)b;
     slot_t *s = &slots[k];
@@ -105,12 +112,18 @@ static void w_click(int k, rect_t b, int x, int y){
     static void draw##k(rect_t b, int f){ (void)f; w_draw(k, b); } \
     static int  key##k(int c){ return w_key(k, c); } \
     static void click##k(rect_t b, int x, int y){ w_click(k, b, x, y); } \
-    static void tick##k(void){ w_tick(k); }
+    static void tick##k(void){ w_tick(k); } \
+    static void scroll##k(rect_t b, int x, int y, int dz){ (void)b; (void)x; (void)y; w_scroll(k, dz); }
 SLOT(0) SLOT(1) SLOT(2) SLOT(3)
 
 #define APP(k) { .name = slots[k].name, .icon = UI_ICO_STORE, .open = open##k, .close = close##k, \
-                 .draw = draw##k, .key = key##k, .click = click##k, .tick = tick##k }
+                 .draw = draw##k, .key = key##k, .click = click##k, .tick = tick##k, .scroll = scroll##k }
 app_t app_win[UI_NWIN] = { APP(0), APP(1), APP(2), APP(3) };
+
+void appwin_close(const char *id){
+    for(int k = 0; k < UI_NWIN; k++)
+        if(slots[k].id[0] && ui_streq(slots[k].id, id) && win_is_open(slot_index(k))) ui_app_close(slot_index(k));
+}
 
 /* Opens an installed app in a window (or brings its window to the front). 0 on success. */
 int appwin_launch(const char *id){

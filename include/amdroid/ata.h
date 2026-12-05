@@ -2,6 +2,7 @@
 #define AMDROID_ATA_H
 #include "amdroid/types.h"
 int ata_init(void);
+u64 ata_capacity(void);                                   /* sectors on the primary disk, 0 unknown */
 int ata_read_sectors(u32 lba, u8 count, void *buf);
 int ata_write_sectors(u32 lba, u8 count, const void *buf);
 int ata_flush(void);
