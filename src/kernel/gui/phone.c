@@ -36,6 +36,8 @@
 #include "gui_internal.h"
 #include "amdroid/appicon.h"
 #include "amdroid/phwidgets.h"
+#include "amdroid/pkg.h"
+#include "amdroid/fat32.h"
 
 #define STATUS_H  40
 #define NAV_H     16
@@ -78,10 +80,24 @@ static int hg_app = -1, hg_end = 0;                  /* an app being swiped away
 static rect_t hg_now, hg_to;                         /* its card */
 static u32 *hg_px = 0, hg_cap = 0;                   /* its picture, screen sized */
 static int grab_y = 0;
+/* what ph_update tells gui.c to do (100 + n: open app n) */
+enum { PH_A_NONE = 0, PH_A_HOME, PH_A_NOTIF, PH_A_BACK, PH_A_SCROLL, PH_A_KBD, PH_A_PULL, PH_A_HOME_DONE };
+/* ---- the menu that opens when an icon is held ---- */
+#define LONG_PRESS 50                                /* ticks (10 ms each) held still */
+#define HM_W       300
+#define HM_HEAD    44
+#define HM_ROW     52
+enum { HM_OPEN = 1, HM_DOCK_ADD, HM_DOCK_REMOVE, HM_DOCK_FULL, HM_REMOVE, HM_YES, HM_NO };
+static int hm_app = -1;                              /* whose menu is up */
+static int hm_sure = 0;                              /* asking "Remove?" */
+static int hm_hold = 0;                              /* the finger that opened it is still down */
+static int hm_x = 0, hm_y = 0;                       /* where it was held */
+static u32 dock_gen = 0;                             /* counts dock changes, for the glass behind it */
+static void hm_close(void);
 int ph_locked(void){ return locked || lk_setup_active() || lk_auth_active(); }
 
 void ph_lock_now(void){
-    locked = 1; lk_cover(); recents = 0; drawer = 0; folder = 0; query[0] = 0;
+    locked = 1; lk_cover(); recents = 0; drawer = 0; folder = 0; query[0] = 0; hm_app = -1; hm_hold = 0;
     dr_pos = dr_v = folder_t = lock_off = back_x = 0; hg_app = -1; gest = G_NONE;
     home_dirty = 1; gui_damage_all();
 }
@@ -239,8 +255,94 @@ static int app_home_visible(int a){
         default:             return 0;            /* UI_HOME_HIDDEN */
     }
 }
-static int ph_nhome(void){ int n = 0; for(int a = 0; a < ui_app_count(); a++) if(app_home_visible(a)) n++; return n; }
-static int ph_homeapp(int k){ for(int a = 0, i = 0; a < ui_app_count(); a++){ if(!app_home_visible(a)) continue; if(i++ == k) return a; } return -1; }
+/* Installed apps (.adp packages from the Store) follow the built-in ones: PH_PKG + k.
+ * The list is read from the disk again only after an install or a removal. */
+static pkg_meta_t pkgs[PKG_MAX_APPS];
+static int npkgs = 0;
+/* Installed apps in the dock: ph_dock[i] is DOCK_PKG and the id is in PHDOCK.CFG. */
+#define DOCK_PKG  (-3)
+#define DOCK_NONE (-2)                               /* emptied by hand: not filled again */
+static char dock_ids[UI_PH_DOCK][PKG_ID_MAX];
+static void dock_load(void){
+    static int done = 0;
+    if(done) return;
+    done = 1;
+    u32 n = 0;
+    if(fat32_read_path("PHDOCK.CFG", dock_ids, sizeof dock_ids, &n) != 0 || n != sizeof dock_ids)
+        for(int i = 0; i < UI_PH_DOCK; i++) dock_ids[i][0] = 0;
+    for(int i = 0; i < UI_PH_DOCK; i++) dock_ids[i][PKG_ID_MAX - 1] = 0;
+}
+static void pkg_sync(void){
+    static u32 seen = 0;
+    if(seen == pkg_generation()) return;
+    seen = pkg_generation();
+    npkgs = pkg_list(pkgs, PKG_MAX_APPS);
+    dock_load();
+    home_dirty = 1;
+}
+const char *ph_pkg_id(int a){ return a >= PH_PKG && a - PH_PKG < npkgs ? pkgs[a - PH_PKG].id : 0; }
+static const char *app_name(int a){
+    if(a < PH_PKG) return ui_apps[a]->name;
+    const pkg_meta_t *p = &pkgs[a - PH_PKG];
+    return p->name[0] ? p->name : p->id;
+}
+/* a built-in app's own icon; an installed one has its package's drawing */
+static void app_icon(int a, int x, int y, int size){
+    if(a < PH_PKG){ ui_app_icon(ui_apps[a]->icon, x, y, size); return; }
+    const pkg_meta_t *p = &pkgs[a - PH_PKG];
+    ui_pkg_tile(app_name(a), p->art, pkg_color(p), x, y, size);
+}
+/* what is in dock slot i: an app number, or -1 */
+static int dock_val(int i){
+    int v = ui_prefs.ph_dock[i];
+    if(v >= 0) return v < ui_app_count() && ui_apps[v] ? v : -1;
+    if(v == DOCK_PKG){
+        pkg_sync();
+        for(int k = 0; k < npkgs; k++) if(dock_ids[i][0] && ui_streq(pkgs[k].id, dock_ids[i])) return PH_PKG + k;
+    }
+    return -1;
+}
+static int dock_slot_of(int a){
+    for(int i = 0; i < UI_PH_DOCK; i++) if(dock_val(i) == a) return i;
+    return -1;
+}
+static int dock_free(void){
+    for(int i = 0; i < UI_PH_DOCK; i++) if(dock_val(i) < 0) return i;
+    return -1;
+}
+static void dock_changed(void){
+    dock_gen++;
+    ui_prefs_changed();
+    home_dirty = 1;
+}
+static void dock_add(int a){
+    int i = dock_free();
+    if(i < 0 || dock_slot_of(a) >= 0) return;
+    if(a >= PH_PKG){
+        ui_prefs.ph_dock[i] = DOCK_PKG;
+        ui_copy(dock_ids[i], pkgs[a - PH_PKG].id, PKG_ID_MAX);
+        fat32_write_path("PHDOCK.CFG", dock_ids, sizeof dock_ids);
+    } else ui_prefs.ph_dock[i] = a;
+    dock_changed();
+}
+static void dock_remove(int a){
+    int i = dock_slot_of(a);
+    if(i < 0) return;
+    ui_prefs.ph_dock[i] = DOCK_NONE;
+    dock_changed();
+}
+
+static int ph_nhome(void){
+    pkg_sync();
+    int n = npkgs;
+    for(int a = 0; a < ui_app_count(); a++) if(app_home_visible(a)) n++;
+    return n;
+}
+static int ph_homeapp(int k){
+    int i = 0;
+    for(int a = 0; a < ui_app_count(); a++){ if(!app_home_visible(a)) continue; if(i++ == k) return a; }
+    return k >= i && k - i < npkgs ? PH_PKG + (k - i) : -1;
+}
 
 /* The home screen is horizontal pages of a grid. Widgets take several cells, the folder and
  * each app one; everything goes into the first place it fits, widgets first. scroll /
@@ -258,10 +360,7 @@ static int rows(void){
     int r = ((int)sh - GRID_Y - DOCK_H - NAV_H - 24) / CELL_H;
     return r < 2 ? 2 : r > MAXROWS ? MAXROWS : r;
 }
-static int in_dock(int a){
-    for(int i = 0; i < UI_PH_DOCK; i++) if(ui_prefs.ph_dock[i] == a) return 1;
-    return 0;
-}
+static int in_dock(int a){ return dock_slot_of(a) >= 0; }
 /* the small tools live together in one folder */
 static int in_folder(int a){
     int c = ui_apps[a]->icon;
@@ -310,6 +409,8 @@ static void layout(void){
     if(grouped) place_item(used, IT_PHFOLDER, 0, 1, 1);
     for(int a = 0; a < ui_app_count(); a++)
         if(app_home_visible(a) && !in_dock(a) && !(grouped && in_folder(a))) place_item(used, IT_PHAPP, a, 1, 1);
+    pkg_sync();
+    for(int k = 0; k < npkgs; k++) if(!in_dock(PH_PKG + k)) place_item(used, IT_PHAPP, PH_PKG + k, 1, 1);
 }
 
 /* Changes when the home screen would look different, so the glass backdrop behind the
@@ -317,7 +418,7 @@ static void layout(void){
 u32 ph_home_sig(void){
     static int rest = 0;
     if(gest != G_PAGES && scroll == scroll_tgt) rest = scroll;
-    return (u32)ph_nhome() * 131u + (u32)rest * 7u + (u32)ui_accent_index() + phw_mask() * 1009u;
+    return (u32)ph_nhome() * 131u + (u32)rest * 7u + (u32)ui_accent_index() + phw_mask() * 1009u + dock_gen * 7907u + pkg_generation() * 131071u;
 }
 
 static int pages(void){ layout(); return npage; }
@@ -351,18 +452,13 @@ static rect_t dock_icon(int i, int n){
  * that same app. Empty slots are skipped, so a dock of three is centred like a dock of four. */
 static int dock_count(void){
     int n = 0;
-    for(int i = 0; i < UI_PH_DOCK; i++){
-        int a = ui_prefs.ph_dock[i];
-        if(a >= 0 && a < ui_app_count() && ui_apps[a]) n++;
-    }
+    for(int i = 0; i < UI_PH_DOCK; i++) if(dock_val(i) >= 0) n++;
     return n;
 }
 static int dock_app(int slot){
-    int n = 0;
-    for(int i = 0; i < UI_PH_DOCK; i++){
-        int a = ui_prefs.ph_dock[i];
-        if(a < 0 || a >= ui_app_count() || !ui_apps[a]) continue;
-        if(n++ == slot) return a;
+    for(int i = 0, n = 0; i < UI_PH_DOCK; i++){
+        int a = dock_val(i);
+        if(a >= 0 && n++ == slot) return a;
     }
     return -1;
 }
@@ -394,7 +490,7 @@ static int contains(const char *name, const char *q){
 static int dr_match(int k){                       /* the k-th app the search field lets through */
     for(int i = 0, n = 0; i < ph_nhome(); i++){
         int a = ph_homeapp(i);
-        if(contains(ui_apps[a]->name, query) && n++ == k) return a;
+        if(contains(app_name(a), query) && n++ == k) return a;
     }
     return -1;
 }
@@ -409,7 +505,7 @@ static int dr_app(int k){
         for(int j = 0; j < n; j++){
             if(j == i) continue;
             int b = dr_match(j);
-            const char *x = ui_apps[a]->name, *y = ui_apps[b]->name;
+            const char *x = app_name(a), *y = app_name(b);
             int cmp = 0;
             for(int c = 0; !cmp; c++){
                 char cx = x[c], cy = y[c];
@@ -476,7 +572,7 @@ static int browser_app(void){
 int ph_drawer_key(int c){
     if(!drawer || win_top_app() >= 0) return -1;
     u32 n = ui_len(query);
-    if(c == 27){ drawer_close(); return 0; }
+    if(c == 27){ if(hm_app >= 0) hm_close(); else drawer_close(); return 0; }
     if(c == '\n' || c == '\r'){
         int a = query[0] ? dr_app(0) : -1;
         if(a < 0 && query[0]){ web_search(); a = browser_app(); }
@@ -545,19 +641,115 @@ int ph_hit(int x, int y){
     return PH_NONE;
 }
 
+static int hm_rows(int *what){
+    int n = 0;
+    if(hm_sure){ what[n++] = HM_YES; what[n++] = HM_NO; return n; }
+    what[n++] = HM_OPEN;
+    what[n++] = dock_slot_of(hm_app) >= 0 ? HM_DOCK_REMOVE : dock_free() >= 0 ? HM_DOCK_ADD : HM_DOCK_FULL;
+    if(hm_app >= PH_PKG) what[n++] = HM_REMOVE;
+    return n;
+}
+static rect_t hm_rect(void){
+    int what[4], h = HM_HEAD + hm_rows(what) * HM_ROW + 8;
+    int x = hm_x - HM_W / 2, y = hm_y - h - 40;
+    if(x > (int)sw - HM_W - 12) x = (int)sw - HM_W - 12;
+    if(x < 12) x = 12;
+    if(y < STATUS_H + 8) y = hm_y + 48;                         /* no room above: under the icon */
+    if(y > (int)sh - h - 12) y = (int)sh - h - 12;
+    return (rect_t){ (u32)x, (u32)y, HM_W, (u32)h };
+}
+static void hm_close(void){
+    if(hm_app < 0) return;
+    hm_app = -1; hm_sure = 0;
+    home_dirty = 1; gui_damage_all();
+}
+static void hm_open(int a, int x, int y){
+    if(a < 0 || (a >= PH_PKG && a - PH_PKG >= npkgs)) return;
+    hm_app = a; hm_sure = 0; hm_x = x; hm_y = y;
+    home_dirty = 1; gui_damage_all();
+}
+/* the app under (x, y) on whatever is showing: the list, the folder, the dock or the grid */
+static int icon_at(int x, int y){
+    if(drawer && dr_pos >= dr_h()) return dr_at(x, y);
+    if(folder && folder_t >= 256){
+        for(int k = 0; k < folder_count(); k++) if(ui_contains(folder_cell(k), x, y)) return folder_app(k);
+        return -1;
+    }
+    if(drawer || folder || dr_pos || folder_t || recents) return -1;
+    int a = ph_hit(x, y);
+    return a >= 0 ? a : -1;
+}
+/* the right mouse button on an icon is the same as holding it */
+void ph_context(int x, int y){
+    if(ph_locked() || win_top_app() >= 0) return;
+    hm_close();
+    hm_open(icon_at(x, y), x, y);
+}
+static void remove_package(int a){
+    char id[PKG_ID_MAX], name[PKG_NAME_MAX];
+    ui_copy(id, pkgs[a - PH_PKG].id, sizeof id);
+    ui_copy(name, app_name(a), sizeof name);
+    dock_remove(a);
+    appwin_close(id);
+    pkg_remove(id);
+    pkg_sync();
+    ui_notify(-1, "App removed", name);
+}
+/* a tap while the menu is up; the action for gui.c, as ph_update returns it */
+static int hm_tap(int x, int y){
+    rect_t r = hm_rect();
+    if(!ui_contains(r, x, y)){ hm_close(); return PH_A_SCROLL; }
+    int what[4], n = hm_rows(what), k = (y - (int)r.y - HM_HEAD) / HM_ROW;
+    if(y < (int)r.y + HM_HEAD || k >= n) return PH_A_SCROLL;
+    int a = hm_app;
+    home_dirty = 1; gui_damage_all();
+    switch(what[k]){
+        case HM_OPEN:        hm_close(); drawer_gone(); folder = 0; folder_t = 0; return a + 100;
+        case HM_DOCK_ADD:    dock_add(a); hm_close(); break;
+        case HM_DOCK_REMOVE: dock_remove(a); hm_close(); break;
+        case HM_REMOVE:      hm_sure = 1; break;
+        case HM_YES:         hm_close(); remove_package(a); break;
+        case HM_NO:          hm_close(); break;
+        default:             break;                               /* a full dock: nothing to do */
+    }
+    return PH_A_SCROLL;
+}
+void ph_draw_menu(void){
+    if(hm_app < 0 || (hm_app >= PH_PKG && hm_app - PH_PKG >= npkgs)) return;
+    rect_t r = hm_rect();
+    ui_rrect(r.x + 3, r.y + 6, r.w, r.h, 22, C_SHADOW);
+    ui_rrect(r.x, r.y, r.w, r.h, 22, 0x2A343C);
+    ui_rrect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, 21, 0x1B242A);
+    char title[40];
+    if(hm_sure){ ui_copy(title, "Remove ", sizeof title); ui_cat(title, app_name(hm_app)); }
+    else ui_copy(title, app_name(hm_app), sizeof title);
+    if(ui_len(title) > 28){ title[26] = '.'; title[27] = '.'; title[28] = 0; }
+    if(hm_sure && ui_len(title) < 28) ui_cat(title, "?");
+    ui_text(r.x + 18, r.y + 15, title, C_MUTED, 1);
+    int what[4], n = hm_rows(what);
+    for(int k = 0; k < n; k++){
+        u32 y = r.y + HM_HEAD + (u32)k * HM_ROW;
+        ui_fill((rect_t){ r.x + 16, y, r.w - 32, 1 }, 0x303C45);
+        const char *label = what[k] == HM_OPEN ? "Open" : what[k] == HM_DOCK_ADD ? "Add to dock"
+                          : what[k] == HM_DOCK_REMOVE ? "Remove from dock" : what[k] == HM_DOCK_FULL ? "Dock is full"
+                          : what[k] == HM_REMOVE ? "Remove app" : what[k] == HM_YES ? "Remove" : "Keep";
+        u32 col = what[k] == HM_DOCK_FULL ? 0x66747E : what[k] == HM_REMOVE || what[k] == HM_YES ? 0xFF8A8A : C_TEXT;
+        ui_text(r.x + 18, y + 18, label, col, 2);
+    }
+}
+
 /* Returns 1 when the press belongs to the shell. The action is taken on release,
  * so a swipe that starts on an icon never launches it. */
 int ph_press(int x, int y, u64 now, int top_app){
     (void)now;
     if(ph_locked()) return 1;
-    if(drawer || folder || dr_pos || folder_t || hg_app >= 0) return 1;     /* decided as the finger moves */
+    if(hm_app >= 0 || drawer || folder || dr_pos || folder_t || hg_app >= 0) return 1;     /* decided as the finger moves */
     int h = ph_hit(x, y);
     if(top_app >= 0) return h == PH_BACK || h == PH_KBD;     /* back and keyboard toggle belong to the shell */
     if(h != PH_NONE) return 1;
     return y >= STATUS_H;                     /* empty home: consume it, nothing to do */
 }
 
-enum { PH_A_NONE = 0, PH_A_HOME, PH_A_NOTIF, PH_A_BACK, PH_A_SCROLL, PH_A_KBD, PH_A_PULL, PH_A_HOME_DONE };
 
 /* Every widget does something when tapped. */
 static int widget_tap(int w){
@@ -790,6 +982,28 @@ int ph_update(int x, int y, int down, u64 now, int top_app){
     static u64 last_t = 0;
     if(down && px >= 0 && now - last_t > 80){ px = py = -1; pending = PH_NONE; gest = G_NONE; }
     if(down) last_t = now;
+    if(hm_app >= 0 && (top_app >= 0 || ph_locked())) hm_close();
+    if(hm_hold){                                      /* the finger that opened the menu: its lift is not a tap */
+        if(!down) hm_hold = 0;
+        return PH_A_NONE;
+    }
+    if(hm_app >= 0){
+        static int mx0 = -1, my0 = -1;
+        if(down){ if(mx0 < 0){ mx0 = x; my0 = y; } return PH_A_NONE; }
+        if(mx0 < 0) return PH_A_NONE;
+        int tx = mx0, ty = my0;
+        mx0 = my0 = -1;
+        return hm_tap(tx, ty);
+    }
+    if(down && px >= 0 && !swiping && gest == G_NONE && top_app < 0 && !ph_locked() && now - press_at >= LONG_PRESS){
+        int a = icon_at(px, py);
+        if(a >= 0){
+            hm_open(a, px, py);
+            hm_hold = 1;
+            px = py = -1; pending = PH_NONE;
+            return PH_A_SCROLL;
+        }
+    }
     if(down && px < 0){
         px = x; py = y; swiping = 0; press_at = now; gest = G_NONE;
         pending = ph_hit(x, y);
@@ -1005,21 +1219,31 @@ void ph_tick(void){
 
 void ph_damage(void){ if(home_dirty){ gui_damage_all(); home_dirty = 0; } }
 
+static void label_line(rect_t c, u32 y, const char *s){
+    u32 tw = ui_text_w(s, 1), x = c.x + (c.w - tw) / 2;
+    ui_text(x + 1, y + 1, s, 0, 1);
+    ui_text(x, y, s, C_TEXT, 1);
+}
+/* a name under its icon: on two lines when it is long, split at a space if there is one */
 static void label_under(rect_t c, u32 y, const char *text){
-    char name[16];
-    u32 fit = c.w / 8 < 14 ? c.w / 8 : 14;
-    ui_copy(name, text, sizeof name);
-    if(ui_len(name) > fit){ name[fit - 2] = '.'; name[fit - 1] = '.'; name[fit] = 0; }
-    u32 tw = ui_text_w(name, 1), x = c.x + (c.w - tw) / 2;
-    ui_text(x + 1, y + 1, name, 0, 1);
-    ui_text(x, y, name, C_TEXT, 1);
+    char line[16];
+    u32 fit = c.w / 8 < 14 ? c.w / 8 : 14, len = ui_len(text);
+    if(len <= fit){ label_line(c, y, text); return; }
+    u32 cut = fit, next = fit;
+    for(u32 i = fit; i > 0; i--) if(text[i] == ' '){ cut = i; next = i + 1; break; }
+    ui_copy(line, text, cut + 1);
+    label_line(c, y, line);
+    const char *rest = text + next;
+    ui_copy(line, rest, fit + 1);
+    if(ui_len(rest) > fit){ line[fit - 2] = '.'; line[fit - 1] = '.'; line[fit] = 0; }
+    label_line(c, y + 16, line);
 }
 
 static void app_tile(int a, rect_t c, int selected){
     if(selected) ui_rrect(c.x + 6, c.y, c.w - 12, c.h - 6, 18, 0x2C373F);
     u32 ix = c.x + (c.w - HOME_ICO) / 2, iy = c.y + 8;
-    ui_app_icon(ui_apps[a]->icon, (int)ix, (int)iy, HOME_ICO);
-    label_under(c, iy + HOME_ICO + 10, ui_apps[a]->name);
+    app_icon(a, (int)ix, (int)iy, HOME_ICO);
+    label_under(c, iy + HOME_ICO + 5, app_name(a));
 }
 
 static void folder_tile(rect_t c){
@@ -1027,7 +1251,7 @@ static void folder_tile(rect_t c){
     ui_rrect(ix, iy, HOME_ICO, HOME_ICO, 20, 0xDDE4EA);
     for(int k = 0; k < folder_count() && k < 9; k++)
         ui_app_icon(ui_apps[folder_app(k)]->icon, (int)ix + 7 + (k % 3) * 19, (int)iy + 7 + (k / 3) * 19, 16);
-    label_under(c, iy + HOME_ICO + 10, "Tools");
+    label_under(c, iy + HOME_ICO + 5, "Tools");
 }
 
 static void search_bar(rect_t r, const char *text, const char *hint, int cursor){
@@ -1069,8 +1293,8 @@ void ph_draw_dock(void){
         int a = dock_app(i);
         if(a < 0) continue;
         rect_t t = dock_icon(i, n);
-        ui_app_icon(ui_apps[a]->icon, (int)t.x, (int)t.y, (int)t.w);
-        if(win_is_open(a)) ui_disc((int)(t.x + t.w / 2), (int)(t.y + t.w + 8), 2, ui_accent());
+        app_icon(a, (int)t.x, (int)t.y, (int)t.w);
+        if(a < PH_PKG && win_is_open(a)) ui_disc((int)(t.x + t.w / 2), (int)(t.y + t.w + 8), 2, ui_accent());
     }
     ph_draw_nav();
 }
@@ -1140,8 +1364,8 @@ void ph_draw_drawer(void){
         if(a < 0) continue;
         u32 size = 64;
         u32 ix = c.x + (c.w - size) / 2, iy = c.y + 6;
-        ui_app_icon(ui_apps[a]->icon, (int)ix, (int)iy, (int)size);
-        label_under(c, iy + size + 10, ui_apps[a]->name);
+        app_icon(a, (int)ix, (int)iy, (int)size);
+        label_under(c, iy + size + 5, app_name(a));
     }
     if(query[0]){
         rect_t w = web_row();

@@ -443,13 +443,13 @@ ADP_FILES = $(PKG_OUT)/HELLO.ADP $(PKG_OUT)/BARS.ADP $(PKG_OUT)/SKETCHY.ADP $(PK
 
 # the newer apps: examples/apps/<lowercase id> -> out/pkg/<ID>.ADP
 STORE_APPS = snake tiles life stars
-$(foreach a,$(STORE_APPS),$(eval $(PKG_OUT)/$(shell echo $(a) | tr a-z A-Z).ADP: examples/apps/$(a)/app.manifest examples/apps/$(a)/MAIN.FAS tools/adp-build.py ; @mkdir -p $(PKG_OUT) && python3 tools/adp-build.py examples/apps/$(a) -o $$@))
+$(foreach a,$(STORE_APPS),$(eval $(PKG_OUT)/$(shell echo $(a) | tr a-z A-Z).ADP: examples/apps/$(a)/app.manifest examples/apps/$(a)/MAIN.FAS $$(wildcard examples/apps/$(a)/ICON) tools/adp-build.py ; @mkdir -p $(PKG_OUT) && python3 tools/adp-build.py examples/apps/$(a) -o $$@))
 
-$(PKG_OUT)/HELLO.ADP: examples/apps/hello/app.manifest examples/apps/hello/MAIN.FAS tools/adp-build.py
+$(PKG_OUT)/HELLO.ADP: examples/apps/hello/app.manifest examples/apps/hello/MAIN.FAS examples/apps/hello/ICON tools/adp-build.py
 	@mkdir -p $(PKG_OUT)
 	python3 tools/adp-build.py examples/apps/hello -o $@
 
-$(PKG_OUT)/BARS.ADP: examples/apps/bars/app.manifest examples/apps/bars/MAIN.FAS tools/adp-build.py
+$(PKG_OUT)/BARS.ADP: examples/apps/bars/app.manifest examples/apps/bars/MAIN.FAS examples/apps/bars/ICON tools/adp-build.py
 	@mkdir -p $(PKG_OUT)
 	python3 tools/adp-build.py examples/apps/bars -o $@
 
@@ -457,7 +457,7 @@ $(PKG_OUT)/SKETCHY.ADP: examples/apps/sketchy/app.manifest examples/apps/sketchy
 	@mkdir -p $(PKG_OUT)
 	python3 tools/adp-build.py examples/apps/sketchy -o $@
 
-$(PKG_OUT)/MDVIEW.ADP: examples/apps/mdview/app.manifest examples/apps/mdview/MAIN.FAS tools/adp-build.py
+$(PKG_OUT)/MDVIEW.ADP: examples/apps/mdview/app.manifest examples/apps/mdview/MAIN.FAS examples/apps/mdview/ICON tools/adp-build.py
 	@mkdir -p $(PKG_OUT)
 	python3 tools/adp-build.py examples/apps/mdview -o $@
 

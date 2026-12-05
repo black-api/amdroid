@@ -43,7 +43,8 @@ static int ata_fl(void *c){ (void)c; return ata_flush(); }
 
 void blk_init(void){
     if(ata_init() == 0){
-        blkdev_t d = { .name = "ata0", .model = "IDE disk", .sectors = 0x0FFFFFFF,
+        u64 size = ata_capacity();                     /* (the most LBA28 reaches, if it will not say) */
+        blkdev_t d = { .name = "ata0", .model = "IDE disk", .sectors = size ? size : 0x0FFFFFFF,
                        .read = ata_rd, .write = ata_wr, .flush = ata_fl };
         blk_register(&d);
     }

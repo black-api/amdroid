@@ -65,7 +65,7 @@ static void sanitize(void){
     p->wall_fit = p->wall_fit ? 1 : 0;
     p->wall_file[sizeof p->wall_file - 1] = 0;
     for(int i = 0; i < UI_PH_DOCK; i++)
-        if(p->ph_dock[i] < -1 || p->ph_dock[i] >= UI_FIRST_WIN) p->ph_dock[i] = -1;
+        if(p->ph_dock[i] < -3 || p->ph_dock[i] >= UI_FIRST_WIN) p->ph_dock[i] = -1;   /* -2 emptied, -3 a package */
 }
 
 static void apply(void){

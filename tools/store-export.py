@@ -67,6 +67,10 @@ def export_store(appsdir, outdir):
         entry.update(meta)
         entry["id"] = app_id
         entry["size"] = str(os.path.getsize(adp_target))
+        art = os.path.join(p, "ICON")
+        if os.path.exists(art):
+            with open(art, encoding="ascii") as f:
+                entry["art"] = ";".join(l.strip() for l in f if l.strip())
         apps.append(entry)
 
     # Sort: featured first, then alphabetical by name
@@ -77,7 +81,7 @@ def export_store(appsdir, outdir):
     for e in apps:
         cat_lines.append("@" + e["id"])
         for k in ("name", "version", "author", "icon", "desc", "perms", "requires", "category",
-                  "color", "tagline", "about", "featured", "size"):
+                  "color", "tagline", "about", "featured", "size", "art"):
             if k in e:
                 cat_lines.append(f"{k}={e[k].replace(chr(10), ' ')}")
     cat_lines.append("@END")

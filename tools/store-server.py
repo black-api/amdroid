@@ -53,6 +53,10 @@ def catalog(appsdir, outdir):
         e = dict(man)
         e.update(meta)
         e["size"] = str(os.path.getsize(adp))
+        art = os.path.join(p, "ICON")
+        if os.path.exists(art):
+            with open(art, encoding="ascii") as f:
+                e["art"] = ";".join(l.strip() for l in f if l.strip())
         apps.append(e)
     # featured first, then by name
     apps.sort(key=lambda e: (e.get("featured") != "1", e.get("name", "").lower()))
@@ -60,7 +64,7 @@ def catalog(appsdir, outdir):
     for e in apps:
         lines.append("@" + e["id"])
         for k in ("name", "version", "author", "icon", "desc", "perms", "requires", "category",
-                  "color", "tagline", "about", "featured", "size"):
+                  "color", "tagline", "about", "featured", "size", "art"):
             if k in e:
                 lines.append("%s=%s" % (k, e[k].replace("\n", " ")))
     lines.append("@END")

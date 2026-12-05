@@ -15,13 +15,14 @@ bw = (w - gap) / n - gap
 none = 0 - 1
 t = 0
 running = true
+phone = env("PHONE") == "1"
 while running {
     k = poll_key()
     while k != none {
         if k == 27 or k == 113 or k == 81 { running = false }
         k = poll_key()
     }
-    if poll_click() == 1 { running = false }
+    if poll_click() == 1 and not phone { running = false }
 
     fb_clear(bg)
     i = 0
@@ -35,7 +36,8 @@ while running {
         fb_rect(bx, by, bw, bh, col)
         i = i + 1
     }
-    fb_text(80, 60, "Equalizer  -  click or press Esc to exit", white, bg)
+    if phone { fb_text(24, 24, "Equalizer", white, bg) }
+    else { fb_text(80, 60, "Equalizer  -  click or press Esc to exit", white, bg) }
     fb_present()
     t = t + 1
     sleep_ms(16)

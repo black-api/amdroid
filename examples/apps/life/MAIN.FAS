@@ -10,7 +10,10 @@ w = fb_width()
 h = fb_height()
 cell = 10
 cols = floor((w - 80) / cell)
+phone = env("PHONE") == "1"
 rows = floor((h - 140) / cell)
+if phone { rows = floor((h - 200) / cell) }
+by = h - 72
 ox = floor((w - cols * cell) / 2)
 oy = 100
 n = cols * rows
@@ -73,7 +76,25 @@ while running {
         }
         k = poll_key()
     }
-    if poll_click() == 1 { running = false }
+    if poll_click() == 1 {
+        if not phone { running = false }
+        else {
+            tx = env("CLICK_X")
+            ty = env("CLICK_Y")
+            if ty >= by and ty < by + 48 and tx >= ox and tx < ox + 504 {
+                which = floor((tx - ox) / 172)
+                if which == 0 { paused = not paused }
+                if which == 1 {
+                    seed(a, age, n)
+                    gen = 0
+                }
+                if which == 2 {
+                    gun(a, age, n, cols)
+                    gen = 0
+                }
+            }
+        }
+    }
 
     if not paused {
         # count neighbours (the board wraps at the edges)
@@ -124,7 +145,17 @@ while running {
     }
     fb_text(ox, 40, "LIFE", alive, bg)
     fb_text(ox, 64, "Generation " + str(gen), white, bg)
-    fb_text(ox + cols * cell - 360, 40, "Space pause  R reseed  G glider gun  Esc quit", muted, bg)
+    if phone {
+        first = "Pause"
+        if paused { first = "Run" }
+        names = [first, "Reseed", "Glider gun"]
+        i = 0
+        while i < 3 {
+            fb_rect(ox + i * 172, by, 160, 48, rgb(34, 43, 49))
+            fb_text(ox + i * 172 + 80 - len(names[i]) * 4, by + 16, names[i], white, rgb(34, 43, 49))
+            i = i + 1
+        }
+    } else { fb_text(ox + cols * cell - 360, 40, "Space pause  R reseed  G glider gun  Esc quit", muted, bg) }
     fb_present()
     sleep_ms(30)
 }
