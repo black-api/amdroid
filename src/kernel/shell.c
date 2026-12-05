@@ -1,5 +1,6 @@
 #include "amdroid/version.h"
 #include "amdroid/console.h"
+#include "amdroid/amd.h"
 #include "amdroid/scribe.h"
 #include "amdroid/heap.h"
 #include "amdroid/vga.h"
@@ -56,7 +57,7 @@ static int hist_idx = 0;       /* while browsing: index into hist, hist_n = the 
 
 static const char *cmd_names[] = {
     "help", "ls", "cat", "echo", "pwd", "free", "uptime", "clear", "uname", "reboot", "shutdown",
-    "diskls", "diskcat", "fuss", "gui", "userdemo", "run", "ps", "kill", "date", "hussertest", "pkg", "tpm", "ident", "amtel", "lockreset", 0
+    "diskls", "diskcat", "fuss", "gui", "userdemo", "run", "ps", "kill", "date", "hussertest", "pkg", "tpm", "ident", "amtel", "amd", "lockreset", 0
 };
 
 /* Redraws the input line after the cursor's old place. Backspace moves the
@@ -187,6 +188,7 @@ static void readline(void){
             fbcon_flush(0);
             net_poll();
             tel_tick();                       /* a call goes on while the text shell waits for a key */
+            amd_tick(0);                      /* the debug bridge (no popup here, so only computers already allowed) */
             proc_yield();
             continue;
         }
@@ -550,16 +552,11 @@ static void cmd_dictate(const char *arg){
 }
 
 /* Runs the text shell until a VT switch is requested. Returns that VT (1..9). */
-int shell_run(void){
-    for(;;){
-        console_puts("am-droid$ ");
-        readline();
-        int rv = keyboard_get_requested_vt();
-        if(rv != -1) return rv;
-        /* parse */
-        char *cmd = linebuf;
-        while(*cmd==' ') cmd++;
-        if(*cmd==0) continue;
+/* Runs one command line (the shell's own loop, and the debug bridge, use it). The line is edited in place. */
+void shell_exec(char *line){
+    char *cmd = line;
+    while(*cmd==' ') cmd++;
+    if(*cmd==0) return;
         char *arg = cmd;
         while(*arg && *arg!=' ') arg++;
         if(*arg){ *arg=0; arg++; while(*arg==' ') arg++; }
@@ -1007,6 +1004,13 @@ int shell_run(void){
             console_puts("lockreset: only the touch build has a lock screen\n");
 #endif
         }
+        else if(strcmp(cmd,"amd")==0){
+            /* amd on | off | status | revoke : the debug bridge (see amdroid/amd.h) */
+            if(!strcmp(arg, "on")){ amd_set_enabled(1); console_puts("amd: on (TCP 5555)\n"); }
+            else if(!strcmp(arg, "off")){ amd_set_enabled(0); console_puts("amd: off\n"); }
+            else if(!strcmp(arg, "revoke")){ amd_revoke_all(); console_puts("amd: every computer has to ask again\n"); }
+            else console_printf("amd: %s, %s, %d computer(s) allowed for good\n", amd_enabled() ? "on" : "off", amd_state(), amd_keys());
+        }
         else if(strcmp(cmd,"amtel")==0){
             if(strcmp(arg,"selftest")==0){
                 char why[64]; why[0] = 0;
@@ -1136,7 +1140,7 @@ int shell_run(void){
             /* spawn the Husser renderer, hand it a trivial page, and report */
             static const char test_html[] = "<h1>Husser smoke test</h1><p>The renderer is alive.</p>";
             int pid = husser_open(640, 400);
-            if(pid < 0){ console_puts("hussertest: could not spawn husser\n"); continue; }
+            if(pid < 0){ console_puts("hussertest: could not spawn husser\n"); return; }
             console_printf("hussertest: husser pid %d\n", pid);
             husser_load(test_html, (u32)sizeof(test_html) - 1, 0);
             for(int i = 0; i < 100; i++){
@@ -1146,7 +1150,7 @@ int shell_run(void){
                 if(h && h->frame_seq > 0) break;
             }
             const volatile husser_shm_t *h = husser_header();
-            if(!h){ console_puts("hussertest: header gone\n"); continue; }
+            if(!h){ console_puts("hussertest: header gone\n"); return; }
             console_printf("hussertest: state=%u frames=%u size=%ux%u page_h=%u alive=%d\n",
                            h->state, h->frame_seq, h->frame_w, h->frame_h, h->page_h, husser_alive());
             husser_close();
@@ -1177,5 +1181,14 @@ int shell_run(void){
             for(;;) __asm__ volatile("hlt");
         }
         else console_printf("unknown command: %s\n", cmd);
+}
+
+int shell_run(void){
+    for(;;){
+        console_puts("am-droid$ ");
+        readline();
+        int rv = keyboard_get_requested_vt();
+        if(rv != -1) return rv;
+        shell_exec(linebuf);
     }
 }
