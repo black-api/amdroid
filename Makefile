@@ -5,6 +5,12 @@ CFLAGS = -std=gnu11 -ffreestanding -O2 -Wall -Wextra -fno-stack-protector -fno-p
 ASFLAGS = --64
 LDFLAGS = -T linker.ld -nostdlib -z max-page-size=0x1000
 
+# Service addresses (calling, store, STUN): config/services.conf, which is not in git. Without it
+# the OS is built with no calling service and no store (see config/services.example.conf).
+-include config/services.conf
+SVC_GEN = include/amdroid/services_gen.h
+$(shell sh tools/svc-gen.sh "$(AMTEL_SERVER)" "$(STORE_URL)" "$(STUN_SERVER)" $(SVC_GEN))
+
 KERNEL = out/amdroid.elf
 ISO = out/amdroid.iso
 
@@ -103,6 +109,9 @@ C_SRCS = \
  src/kernel/fuss/run.c \
  src/kernel/fuss/gc.c \
  src/kernel/fuss/task.c \
+ src/kernel/fuss/r3d.c \
+ src/kernel/fuss/snd.c \
+ src/kernel/fuss/fnet.c \
  src/kernel/gdt.c \
  src/kernel/memory/vm.c \
  src/kernel/userdemo.c \
@@ -480,8 +489,7 @@ disk.img: $(ADP_FILES) $(PKG_OUT)/BROKEN.ADP
 	mkfs.fat -C -F 32 -S 512 -s 1 $@ 65536
 	mcopy -o -i $@ $(ADP_FILES) $(PKG_OUT)/BROKEN.ADP ::/
 	@mkdir -p out
-	@echo "https://black-api.github.io/amdroid-store" > out/STORE.CFG
-	mcopy -o -i $@ out/STORE.CFG ::/
+	@if [ -n "$(strip $(STORE_URL))" ]; then echo "$(strip $(STORE_URL))" > out/STORE.CFG; mcopy -o -i $@ out/STORE.CFG ::/; fi
 
 disk: disk.img
 

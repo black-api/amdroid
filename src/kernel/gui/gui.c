@@ -2,6 +2,8 @@
 #include "amdroid/screenshot.h"
 #include "amdroid/dictation.h"
 #include "amdroid/gui.h"
+#include "amdroid/clipboard.h"
+#include "amdroid/nlog.h"
 #include "amdroid/fb.h"
 #include "amdroid/mouse.h"
 #include "amdroid/keyboard.h"
@@ -15,6 +17,7 @@
 #include "amdroid/fuss.h"
 #include "amdroid/tel.h"
 #include "gui_internal.h"
+#include "amdroid/amd.h"
 #include "amdroid/acpi.h"
 
 static int start_open = 0;
@@ -776,6 +779,7 @@ static void compose(box_t box, u64 now, const item_t *it, int n, rect_t bar, int
     }
     cm_draw(mx, my, now);
     osk_draw();
+    amd_ui_draw();                                   /* "Allow debugging?" goes over everything */
     if(!shot_taking) ui_cursor(mx, my);
     (void)it; (void)n; (void)hover; (void)hov_amt; (void)mx; (void)my;
 #else
@@ -800,11 +804,38 @@ static void compose(box_t box, u64 now, const item_t *it, int n, rect_t bar, int
     pn_draw(bar, sw, now);
     cm_draw(mx, my, now);
     osk_draw();
+    amd_ui_draw();                                   /* "Allow debugging?" goes over everything */
     if(!shot_taking) ui_cursor(mx, my);
 #endif
 }
 
 /* A key press: the Start menu's search, then the focused app, then the desktop's own keys. */
+/* Copy, cut or paste in app 'top'; 1 when the app took it (else the key goes on to the app as usual) */
+static int clip_key(int top, int c){
+    static char buf[CLIP_MAX + 1];
+    int r = 0;
+    ui_app_enter(top);
+    if(c == 22){
+        int can = ui_apps[top]->clip(CLIP_CAN_PASTE, 0, 0);
+        const char *t = clip_get(0);
+        if(can && t[0]){
+            r = 1;
+            for(u32 i = 0; t[i]; i++){
+                int ch = (u8)t[i];
+                if(ch == '\n' && can < 2) ch = ' ';
+                ui_apps[top]->key(ch);
+            }
+        }
+    } else {
+        buf[0] = 0;
+        int n = ui_apps[top]->clip(c == 3 ? CLIP_COPY : CLIP_CUT, buf, sizeof buf);
+        if(n > 0){ buf[n < CLIP_MAX ? n : CLIP_MAX] = 0; clip_set(buf, (u32)n); r = 1; }
+    }
+    ui_app_leave();
+    if(r){ win_mark_dirty(top); ui_redraw(); }
+    return r;
+}
+
 static void on_key(int c, u64 now, int *next_vt){
     int top = win_top_app();
     if(c == 27 && osk_visible()){ osk_show(0); return; }   /* Esc closes the touch keyboard */
@@ -837,6 +868,8 @@ static void on_key(int c, u64 now, int *next_vt){
         if(r == TB_KEY_CLOSE){ start_open = 0; return; }
         if(r == TB_KEY_USED) return;
     }
+    /* Ctrl+C / Ctrl+X / Ctrl+V (and the on-screen keyboard's Copy, Cut, Paste) */
+    if((c == 3 || c == 24 || c == 22) && top >= 0 && ui_apps[top]->clip && clip_key(top, c)) return;
     /* the focused app gets the key first, so typing in Notes or Calculator
      * never triggers a shortcut */
     if(top >= 0 && ui_apps[top]->key){
@@ -932,6 +965,10 @@ int gui_run(void){
                 mx = mx + ev.dx < 0 ? 0 : (mx + ev.dx >= (int)sw ? (int)sw - 1 : mx + ev.dx);
                 my = my + ev.dy < 0 ? 0 : (my + ev.dy >= (int)sh ? (int)sh - 1 : my + ev.dy);
             }
+            if(amd_ui_active()){                    /* the debug bridge is asking: only it gets the touch */
+                if(ev.pressed & 1) amd_ui_click(mx, my);
+                ev.pressed = 0; ev.btns = 0; ev.wheel = 0;
+            }
             if(ev.pressed & 1) on_press(bar, n, (int)sw, mx, my, now, &next_vt);
             if(ev.pressed & 2) on_right_press(bar, n, (int)sw, (int)sh, mx, my, now);
             held = ev.btns;
@@ -989,7 +1026,12 @@ int gui_run(void){
                     ui_app_enter(top); used = ui_apps[top]->back(); ui_app_leave();
                 }
                 if(used) win_mark_dirty(top);
-                else if(top >= 0) win_minimize(top);  /* recents is what closes it */
+                else if(top >= 0){                    /* recents is what closes it */
+                    int anim = ui_anim_on, card = ph_close_card(top);
+                    if(card){ ui_anim_on = 0; gui_touch_cancel(); }
+                    win_minimize(top);
+                    ui_anim_on = anim;
+                }
             }
             else if(act == 5){ osk_show(!osk_visible()); }
             else if((act >= 100 && act < 100 + UI_MAX_APPS) || (act >= 100 + PH_PKG && act < 100 + PH_PKG + PKG_MAX_APPS))
@@ -999,6 +1041,7 @@ int gui_run(void){
 #endif
         osk_update(mx, my, touch_mode);
         osk_tick(now);
+        nlog_tick();
         if(!(held & 1)) osk_release();
         {
             int a = isl_drag(mx, my, held & 1);          /* a click on the island ends here */
@@ -1067,8 +1110,11 @@ int gui_run(void){
         int rv = keyboard_get_requested_vt();
         if(rv == 1) gui_damage_all();                 /* Ctrl+Alt+F1 while here: paint everything again */
         else if(rv != -1) next_vt = rv;
-        for(int k = 0; k < 32 && !next_vt && keyboard_has_input(); k++)
-            on_key(keyboard_getchar(), now, &next_vt);
+        for(int k = 0; k < 32 && !next_vt && keyboard_has_input(); k++){
+            int kc = keyboard_getchar();
+            if(amd_ui_active()){ amd_ui_key(kc); continue; }
+            on_key(kc, now, &next_vt);
+        }
         if(serial_has_input()){
             int c = serial_getc();
             if(c == 'q' || c == 'Q') next_vt = 2;
@@ -1079,6 +1125,7 @@ int gui_run(void){
         dict_tick(&next_vt);
         if(next_vt) break;
         tel_tick();                   /* audio and signalling for a call, and the saved phone data */
+        amd_tick(1);                  /* the debug bridge */
 #ifdef PHONE
         ph_tick();
         ph_damage();

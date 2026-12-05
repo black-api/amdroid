@@ -9,7 +9,7 @@
 #define PKG_MAX_APPS   32          /* most installed apps we enumerate */
 #define PKG_ID_MAX     12
 #define PKG_NAME_MAX   48
-#define PKG_ART_MAX    420          /* the icon drawing, see gui/appicon.c */
+#define PKG_ART_MAX    3072         /* the icon drawing (ICON file), see gui/appicon.c: room for ~190 shapes */
 
 /* This build's platform version. A package's "requires" field is checked
  * against it (e.g. "amdroid1+", "amdroid.any", "amdroid2.5"). */

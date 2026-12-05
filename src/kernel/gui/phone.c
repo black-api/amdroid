@@ -78,6 +78,9 @@ static int back_x = 0, back_y = 0;                   /* the back arrow pulled in
 static int rec_lift = 0, rec_lift_to = 0, rec_lift_app = -1;     /* an open-apps card dragged up */
 static int hg_app = -1, hg_end = 0;                  /* an app being swiped away; hg_end: 1 home, 2 back to full */
 static rect_t hg_now, hg_to;                         /* its card */
+static int bn_app = -1; static u64 bn_t0 = 0;        /* the icon an app just shrank into hops (bn_t0 = when it landed) */
+static int bounce_off(int a);
+#define BN_DUR 64                                    /* ticks (10 ms each) the hop lasts: a big hop, then a small one */
 static u32 *hg_px = 0, hg_cap = 0;                   /* its picture, screen sized */
 static int grab_y = 0;
 /* what ph_update tells gui.c to do (100 + n: open app n) */
@@ -814,6 +817,19 @@ static int card_take(int a){
 }
 
 static rect_t card_full(void){ return (rect_t){ 0, STATUS_H, sw, sh - STATUS_H }; }
+/* where app a's icon is on the home screen right now, so a closing app can shrink into it */
+static rect_t icon_target(int a){
+    int n = dock_count();
+    for(int i = 0; i < n; i++) if(dock_app(i) == a) return dock_icon(i, n);
+    layout();
+    for(int k = 0; k < nit; k++){
+        const item_p *p = &it[k];
+        if(p->kind != IT_PHAPP || p->id != a || !item_visible(p)) continue;
+        rect_t c = item_rect(p);
+        return (rect_t){ c.x + (c.w - HOME_ICO) / 2, c.y + 8, HOME_ICO, HOME_ICO };
+    }
+    return (rect_t){ sw / 2 - sw / 16, sh - DOCK_H - NAV_H, sw / 8, (sh - STATUS_H) / 8 };   /* not on this page */
+}
 static void card_follow(int x, int y){
     int up = py - y;
     if(up < 0) up = 0;
@@ -825,6 +841,14 @@ static void card_follow(int x, int y){
     int top = (int)sh - up * 3 / 4 - h;
     if(top < STATUS_H) top = STATUS_H;
     hg_now = (rect_t){ (u32)left, (u32)top, (u32)w, (u32)h };
+}
+
+/* The back button sent app a to the background: let its picture shrink into its icon, as a swipe home does. */
+int ph_close_card(int a){
+    if(!ui_anim_on || a < 0 || hg_app >= 0 || card_take(a) != 0) return 0;
+    hg_app = a; hg_end = 1; hg_now = card_full(); hg_to = icon_target(a);
+    home_dirty = 1;
+    return 1;
 }
 
 /* The finger has moved far enough to say what it is doing. */
@@ -935,7 +959,7 @@ static int gesture_end(int x, int y, u64 now){
         int home = vy < -FLICK ? 1 : vy > FLICK ? 0 : -dy > (int)sh / 5;
         if(home){
             hg_end = 1;
-            hg_to = (rect_t){ sw / 2 - sw / 16, sh - DOCK_H - NAV_H, sw / 8, (sh - STATUS_H) / 8 };
+            hg_to = icon_target(hg_app);
             if(!ui_anim_on) hg_app = -1;
             return PH_A_HOME_DONE;
         }
@@ -1154,9 +1178,13 @@ static void glide(void){
         hg_now.y = (u32)ease_to((int)hg_now.y, (int)hg_to.y, steps, 6);
         hg_now.w = (u32)ease_to((int)hg_now.w, (int)hg_to.w, steps, 6);
         hg_now.h = (u32)ease_to((int)hg_now.h, (int)hg_to.h, steps, 6);
-        if(hg_now.x == hg_to.x && hg_now.y == hg_to.y && hg_now.w == hg_to.w && hg_now.h == hg_to.h) hg_app = -1;
+        if(hg_now.x == hg_to.x && hg_now.y == hg_to.y && hg_now.w == hg_to.w && hg_now.h == hg_to.h){
+            if(hg_end == 1){ bn_app = hg_app; bn_t0 = timer_ticks(); }        /* landed: the icon hops */
+            hg_app = -1;
+        }
         home_dirty = 1; gui_damage_all();
     }
+    if(bn_app >= 0){ bounce_off(bn_app); home_dirty = 1; }
     if(recents && gest != G_REC_UP && rec_lift_app >= 0){
         if(rec_lift != rec_lift_to){ rec_lift = ease_to(rec_lift, rec_lift_to, steps, 24); home_dirty = 1; }
         else if(rec_lift_to){                       /* off the top: the app is closed */
@@ -1239,10 +1267,22 @@ static void label_under(rect_t c, u32 y, const char *text){
     label_line(c, y + 16, line);
 }
 
+/* how far up (pixels) the icon of app a is lifted right now: two hops, the second smaller */
+static int bounce_off(int a){
+    if(a != bn_app) return 0;
+    u64 now = timer_ticks();
+    int t = now >= bn_t0 ? (int)(now - bn_t0) : BN_DUR;
+    if(t >= BN_DUR){ bn_app = -1; return 0; }
+    int half = BN_DUR * 5 / 8, amp = 22;               /* 40 ticks up and down, then 24 ticks */
+    int u = t, len = half;
+    if(t >= half){ u = t - half; len = BN_DUR - half; amp = 8; }
+    return amp * 4 * u * (len - u) / (len * len);
+}
+
 static void app_tile(int a, rect_t c, int selected){
     if(selected) ui_rrect(c.x + 6, c.y, c.w - 12, c.h - 6, 18, 0x2C373F);
     u32 ix = c.x + (c.w - HOME_ICO) / 2, iy = c.y + 8;
-    app_icon(a, (int)ix, (int)iy, HOME_ICO);
+    app_icon(a, (int)ix, (int)iy - bounce_off(a), HOME_ICO);
     label_under(c, iy + HOME_ICO + 5, app_name(a));
 }
 
@@ -1293,7 +1333,7 @@ void ph_draw_dock(void){
         int a = dock_app(i);
         if(a < 0) continue;
         rect_t t = dock_icon(i, n);
-        app_icon(a, (int)t.x, (int)t.y, (int)t.w);
+        app_icon(a, (int)t.x, (int)t.y - bounce_off(a), (int)t.w);
         if(a < PH_PKG && win_is_open(a)) ui_disc((int)(t.x + t.w / 2), (int)(t.y + t.w + 8), 2, ui_accent());
     }
     ph_draw_nav();
