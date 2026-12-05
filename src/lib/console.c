@@ -9,7 +9,11 @@ static int strlen_k(const char *s){ int n = 0; while(s[n]) n++; return n; }
 
 void console_init(void){ serial_init(); vga_init(); }
 
+static void (*capture)(char);
+void console_capture(void (*sink)(char)){ capture = sink; }
+
 static void console_emit(char c){
+    if(capture){ capture(c); return; }
     serial_putc(c);
     vga_putc(c);
     fbcon_putc(c);
