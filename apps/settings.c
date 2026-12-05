@@ -19,13 +19,19 @@
 #include "amdroid/fb.h"
 #include "amdroid/keyboard.h"
 #include "amdroid/phwidgets.h"
+#include "amdroid/amd.h"
+#include "amdroid/ident.h"
+#include "amdroid/tel.h"
+#include "amdroid/clipboard.h"
+#include "amdroid/nlog.h"
+#include "amdroid/rtc.h"
 
 extern int browser_adblock, browser_sort_downloads;     /* apps/browser.c */
 
 /* P_DEVELOPER must stay last: it is shown only when Developer Mode is on. */
-enum { P_APPEARANCE, P_ISLAND, P_DOCK, P_WIDGETS, P_SOUND, P_BROWSER, P_NETWORK, P_ABOUT, P_LOCK, P_DEVELOPER, P_N };
+enum { P_APPEARANCE, P_ISLAND, P_DOCK, P_WIDGETS, P_SOUND, P_BROWSER, P_NETWORK, P_ABOUT, P_LOCK, P_CALLS, P_NOTIFLOG, P_CLIP, P_DEVELOPER, P_N };
 #ifndef PHONE
-static const char *PAGE_NAME[P_N] = { "Appearance", "Dynamic Island", "Dock", "Widgets", "Sound & screen", "Browser", "Network", "About", "Lock", "Developer" };
+static const char *PAGE_NAME[P_N] = { "Appearance", "Dynamic Island", "Dock", "Widgets", "Sound & screen", "Browser", "Network", "About", "Lock", "Calls", "Notification history", "Clipboard", "Developer" };
 static int npages(void){ return ui_prefs.dev_mode ? P_N : P_N - 1; }   /* hide Developer unless unlocked */
 #endif
 
@@ -43,6 +49,9 @@ static const struct { int page; const char *name, *sub; } PH_ROW[] = {
     { P_NETWORK,    "Network",        "Connection, address and DNS" },
     { P_BROWSER,    "Browser",        "Ad blocking and downloads" },
     { P_ABOUT,      "About phone",    "Version, device and ID" },
+    { P_CALLS,      "Calls",          "Your number and recovery code" },
+    { P_NOTIFLOG,   "Notification history", "Everything that was announced" },
+    { P_CLIP,       "Clipboard",      "What you copied" },
     { P_DEVELOPER,  "Developer",      "Root and OEM unlock" },      /* last: only in Developer Mode */
 };
 #define PH_NROW ((int)(sizeof PH_ROW / sizeof PH_ROW[0]))
@@ -254,13 +263,15 @@ static void wp_scan(void){
 
 static int dns_typing = 0;                   /* the DNS address field has the keyboard */
 static int city_typing = 0;                  /* the weather city field has the keyboard */
+static int rec_typing = 0;                   /* the recovery code field has the keyboard */
+static char rec_text[48];
 static char city_text[48];
 static char dns_text[16];
 static const char *dns_msg = "";
 
 static void wp_stop_typing(void){            /* whichever field has the keyboard */
-    if(!wp_typing && !dns_typing && !city_typing) return;
-    wp_typing = dns_typing = city_typing = 0;
+    if(!wp_typing && !dns_typing && !city_typing && !rec_typing) return;
+    wp_typing = dns_typing = city_typing = rec_typing = 0;
     ui_keyboard_show(0);
 }
 
@@ -706,8 +717,237 @@ static void page_developer(ctx_t *c){
     if(toggle(c, ui_prefs.dev_unlock ? "OEM unlocked: on" : "OEM unlocked: off", ui_prefs.dev_unlock)){ ui_prefs.dev_unlock = !ui_prefs.dev_unlock; changed(); }
     note(c, (ui_prefs.dev_root && ui_prefs.dev_unlock) ? "Terminal is now on the home screen."
                                                        : "Turn on Rooted + OEM unlocked to show the Terminal.");
+    gap(c, 10);
+    /* AMD, the debug bridge (like Android's USB debugging): a computer on the network may ask to control this device */
+    if(toggle(c, amd_enabled() ? "AMD debugging: on" : "AMD debugging: off", amd_enabled())) amd_set_enabled(!amd_enabled());
+    note(c, amd_enabled() ? "A computer can connect on port 5555. It has to prove its key, and this screen asks first."
+                          : "Lets a computer on the network use the amd tool (shell, screenshots, files). Off by default.");
+    if(amd_keys() > 0 && button(c, "Revoke debugging authorizations", 330)) amd_revoke_all();
     gap(c, 14);
     if(button(c, "Turn off Developer Mode", 230)){ ui_prefs.dev_mode = ui_prefs.dev_root = ui_prefs.dev_unlock = 0; page = P_ABOUT; scroll = 0; changed(); }
+}
+
+
+/* a one-line text box; 1 when it was tapped (the caller gives it the keyboard) */
+static int textbox(ctx_t *c, const char *text, const char *hint, int typing){
+    rect_t f = take(c, 44);
+    gap(c, 10);
+    u32 w = c->pane.w - 4;
+    rect_t box = { f.x, f.y, w, 44 };
+    if(c->mode == M_DRAW && seen(c, f)){
+        ui_rrect(box.x, box.y, box.w, box.h, 12, typing ? ui_accent() : C_CARD_HI);
+        ui_rrect(box.x + 2, box.y + 2, box.w - 4, box.h - 4, 10, C_CARD);
+        u32 room = (box.w - 28) / 8, n = ui_len(text);
+        const char *shown = text + (n > room ? n - room : 0);        /* the end, where the cursor is */
+        if(text[0]) ui_text(box.x + 14, box.y + 14, shown, C_TEXT, 1);
+        else if(!typing) ui_text(box.x + 14, box.y + 14, hint, C_DIM, 1);
+        if(typing) ui_fill((rect_t){ box.x + 14 + ui_text_w(shown, 1), box.y + 12, 2, 20 }, ui_accent());
+    }
+    if(pressed(c, box)){
+        scroll += (int)f.y - (int)c->pane.y - 60;        /* lift it clear of the keyboard that is about to open */
+        if(scroll < 0) scroll = 0;
+        return 1;
+    }
+    return 0;
+}
+
+/* ---- Calls: this device's number, the recovery code, blocked numbers ---- */
+static int rec_show = 0;                     /* the recovery code is on screen */
+static int forget_ask = 0;                   /* "make a new number" was tapped once */
+static char calls_msg[96];
+static void calls_say(const char *m){ ui_copy(calls_msg, m, sizeof calls_msg); }
+
+static void page_calls(ctx_t *c){
+    u32 bw = c->pane.w < 300 ? c->pane.w - 4 : 296;
+    char num[16];
+    ident_number_text(num);
+    heading(c, "YOUR NUMBER");
+    rect_t big = take(c, 48);
+    if(c->mode == M_DRAW && seen(c, big)){
+        int none = ident_number() == 0;
+        ui_text(big.x + 2, big.y + 8, none ? "No number yet" : num, none ? C_MUTED : C_TEXT, none ? 2 : 3);
+    }
+    note(c, tel_service_text());
+    if(!tel_service_configured()) note(c, "This build has no calling server. Put yours in config/services.conf and rebuild, or type: amtel server <host>");
+    if(!ident_persistent()) note(c, "This is a guest: there is no disk to keep your number on, so it is lost when you turn off.");
+    if(ident_number() && button(c, "Copy number", bw)){
+        char d[10];
+        u32 n = ident_number();
+        for(int i = 8; i >= 0; i--){ d[i] = (char)('0' + n % 10); n /= 10; }
+        d[9] = 0;
+        clip_set(d, 9);
+        calls_say("Number copied.");
+    }
+    note(c, "People call you on this number. The calls are private: only the two phones can hear them.");
+    {
+        const char *l[] = { "Device ID" };
+        const char *v[] = { ident_id() };
+        card(c, l, v, 1);
+    }
+
+    heading(c, "RECOVERY CODE");
+    note(c, "If this phone is lost or wiped, the code gives you the same number back on a new one. Keep it somewhere safe and private: anyone who has it can be you.");
+    if(!rec_show){
+        if(button(c, "Show recovery code", bw)) rec_show = 1;
+    } else {
+        char code[48];
+        ident_recovery_code(code);
+        rect_t r = take(c, 78);
+        if(c->mode == M_DRAW && seen(c, r)){
+            ui_rrect(r.x, r.y, r.w - 4, r.h, 12, C_CARD);
+            char l1[24], l2[24];
+            for(int i = 0; i < 19; i++){ l1[i] = code[i]; l2[i] = code[20 + i]; }
+            l1[19] = l2[19] = 0;
+            ui_text(r.x + 14, r.y + 14, l1, C_TEXT, 2);
+            ui_text(r.x + 14, r.y + 44, l2, C_TEXT, 2);
+        }
+        gap(c, 10);
+        if(button(c, "Copy code", bw)){ clip_set(code, ui_len(code)); calls_say("Recovery code copied. It stays on the clipboard until you copy something else or restart."); }
+        if(button(c, "Hide code", bw)) rec_show = 0;
+    }
+
+    heading(c, "USE ANOTHER NUMBER");
+    note(c, "Type or paste a recovery code to take over that number on this phone. This phone's own number is replaced.");
+    if(textbox(c, rec_text, "XXXX-XXXX-XXXX-...", rec_typing)){ rec_typing = 1; ui_keyboard_show(1); }
+    if(button(c, "Restore", 140)){
+        wp_stop_typing();
+        if(ident_recover(rec_text) == 0){
+            rec_text[0] = 0; rec_show = 0;
+            tel_identity_changed();
+            calls_say("Restored. Signing in again to get the number back...");
+        } else calls_say("That is not a recovery code. Check it and try again.");
+    }
+    if(rec_typing) gap(c, 300);
+
+    heading(c, "BLOCKED NUMBERS");
+    int nb = tel_blocked_count();
+    if(!nb) note(c, "No one is blocked. Block a number from its call in the Phone app.");
+    for(int i = 0; i < nb; i++){
+        rect_t r = take(c, 52);
+        const char *b = tel_blocked(i), *name = tel_name_for(b);
+        char f[16];
+        for(int k = 0, o = 0; k < 9; k++){ if(k == 3 || k == 6) f[o++] = '-'; f[o++] = b[k]; f[o] = 0; }
+        rect_t un = { r.x + r.w - 128, r.y + 6, 120, 40 };
+        if(c->mode == M_DRAW && seen(c, r)){
+            ui_rrect(r.x, r.y + 2, r.w - 4, 48, 12, C_CARD);
+            ui_text(r.x + 14, r.y + (name[0] ? 8 : 18), f, C_TEXT, 1);
+            if(name[0]) ui_text(r.x + 14, r.y + 28, name, C_MUTED, 1);
+            ui_rrect(un.x, un.y, un.w, un.h, 10, C_CARD_HI);
+            ui_text(un.x + (un.w - ui_text_w("Unblock", 1)) / 2, un.y + 12, "Unblock", C_TEXT, 1);
+        }
+        if(pressed(c, un)){ tel_unblock(b); calls_say("Unblocked. Their calls come through again."); return; }
+    }
+
+    heading(c, "START OVER");
+    note(c, "A new number: this phone gets a new identity and a new number. The old one is gone for good unless you wrote its recovery code down.");
+    if(button(c, forget_ask ? "Tap again to confirm" : "Make a new number", bw)){
+        if(!forget_ask) forget_ask = 1;
+        else {
+            forget_ask = 0; rec_show = 0;
+            ident_forget();
+            tel_identity_changed();
+            calls_say("Done. Signing in as a new number...");
+        }
+    }
+    if(calls_msg[0]) note(c, calls_msg);
+}
+
+/* ---- Notification history ---- */
+static int nh_filter = 0;                    /* 0 all, 1 calls, 2 everything else */
+static int nh_confirm = 0;
+static const char *MON[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+static int dig(const char *s, int n){ int v = 0; while(n--) v = v * 10 + (*s++ - '0'); return v; }
+/* "Today", "Yesterday" or "6 Dec 2026" for a YYYYMMDD... stamp */
+static void day_label(const char *w, char *out, u32 cap){
+    rtc_time_t t;
+    rtc_read(&t);
+    int y = dig(w, 4), m = dig(w + 4, 2), d = dig(w + 6, 2);
+    if(y == t.year && m == t.month && d == t.day){ ui_copy(out, "Today", cap); return; }
+    static const int dim[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    int py = t.year, pm = t.month, pd = t.day - 1;
+    if(pd < 1){ pm--; if(pm < 1){ pm = 12; py--; } pd = dim[pm - 1] + (pm == 2 && py % 4 == 0 ? 1 : 0); }
+    if(y == py && m == pm && d == pd){ ui_copy(out, "Yesterday", cap); return; }
+    char n[8];
+    ui_num((u32)d, n); ui_copy(out, n, cap); ui_cat(out, " ");
+    ui_cat(out, MON[(m >= 1 && m <= 12 ? m : 1) - 1]);
+    ui_cat(out, " "); ui_num((u32)y, n); ui_cat(out, n);
+}
+static int nh_match(const nlog_t *e){
+    int call = ui_streq(e->app, "Phone");
+    return nh_filter == 0 || (nh_filter == 1 && call) || (nh_filter == 2 && !call);
+}
+
+static void page_notiflog(ctx_t *c){
+    static const char *flt[] = { "All", "Calls", "Other" };
+    int r;
+    note(c, "Everything that was announced, kept after a restart. Clearing the notification panel does not remove it from here.");
+    if((r = segmented(c, 0, flt, 3, nh_filter)) >= 0) nh_filter = r;
+    int total = nlog_count(), shown = 0;
+    char last_day[9] = "";
+    for(int i = 0; i < total; i++){
+        const nlog_t *e = nlog_at(i);
+        if(!e || !nh_match(e)) continue;
+        shown++;
+        char day[9];
+        for(int k = 0; k < 8; k++) day[k] = e->when[k];
+        day[8] = 0;
+        if(!ui_streq(day, last_day)){
+            ui_copy(last_day, day, sizeof last_day);
+            char lab[24];
+            day_label(e->when, lab, sizeof lab);
+            rect_t h = take(c, 30);
+            if(c->mode == M_DRAW && seen(c, h)) ui_text(h.x + 2, h.y + 12, lab, ui_accent(), 1);
+        }
+        rect_t row = take(c, 66);
+        if(c->mode == M_DRAW && seen(c, row)){
+            ui_rrect(row.x, row.y + 2, row.w - 4, 62, 12, C_CARD);
+            u32 room = (row.w - 28) / 8;
+            char line[80], tm[8] = { e->when[8], e->when[9], ':', e->when[10], e->when[11], 0 };
+            ui_text(row.x + row.w - 4 - 14 - ui_text_w(tm, 1), row.y + 10, tm, C_DIM, 1);
+            ui_copy(line, e->app, sizeof line);
+            ui_text(row.x + 14, row.y + 10, line, C_MUTED, 1);
+            ui_copy(line, e->title, sizeof line);
+            if(ui_len(line) > room){ line[room - 2] = '.'; line[room - 1] = '.'; line[room] = 0; }
+            ui_text(row.x + 14, row.y + 28, line, C_TEXT, 1);
+            ui_copy(line, e->body, sizeof line);
+            if(ui_len(line) > room){ line[room - 2] = '.'; line[room - 1] = '.'; line[room] = 0; }
+            ui_text(row.x + 14, row.y + 46, line, C_MUTED, 1);
+        }
+    }
+    if(!shown){ gap(c, 6); note(c, total ? "Nothing of that kind." : "No notifications yet."); }
+    if(total){
+        gap(c, 10);
+        if(button(c, nh_confirm ? "Tap again to clear" : "Clear history", 220)){
+            if(!nh_confirm) nh_confirm = 1; else { nlog_clear(); ui_hist_clear(); nh_confirm = 0; }
+        }
+    }
+}
+
+/* ---- Clipboard ---- */
+static void page_clip(ctx_t *c){
+    note(c, "Copy with Ctrl+C or the keyboard's Copy key, paste with Ctrl+V or Paste. It is only on this phone and is emptied when it restarts.");
+    int n = clip_count();
+    if(!n) note(c, "Nothing copied yet.");
+    for(int i = 0; i < n; i++){
+        rect_t row = take(c, 56);
+        rect_t del = { row.x + row.w - 52, row.y + 8, 44, 40 };
+        if(c->mode == M_DRAW && seen(c, row)){
+            ui_rrect(row.x, row.y + 2, row.w - 4, 52, 12, i == 0 ? C_CARD_HI : C_CARD);
+            const char *t = clip_get(i);
+            u32 room = (row.w - 80) / 8;
+            char line[80];
+            u32 k = 0;
+            for(; t[k] && k < room && k + 1 < sizeof line; k++) line[k] = t[k] == '\n' ? ' ' : t[k];
+            line[k] = 0;
+            if(t[k] && k >= 2){ line[k - 1] = '.'; line[k - 2] = '.'; }
+            ui_text(row.x + 14, row.y + 12, line, C_TEXT, 1);
+            ui_text(row.x + 14, row.y + 32, i == 0 ? "Pasted next" : "Tap to put on top", C_DIM, 1);
+            ui_text(del.x + 14, del.y + 12, "x", C_MUTED, 1);
+        }
+        if(pressed(c, del)){ clip_remove(i); return; }
+        if(pressed(c, row)){ clip_use(i); return; }
+    }
+    if(n){ gap(c, 10); if(button(c, "Clear clipboard", 220)) clip_clear(); }
 }
 
 static void page_body(ctx_t *c){
@@ -723,6 +963,9 @@ static void page_body(ctx_t *c){
         case P_NETWORK: page_network(c); break;
         case P_ABOUT: page_about(c); break;
         case P_LOCK: page_lock(c); break;
+        case P_CALLS: page_calls(c); break;
+        case P_NOTIFLOG: page_notiflog(c); break;
+        case P_CLIP: page_clip(c); break;
         case P_DEVELOPER: page_developer(c); break;
     }
 }
@@ -848,16 +1091,24 @@ static void s_scroll_px(rect_t b, int x, int y, int dy){
 #ifdef PHONE
 static int s_back(void){
     if(in_list) return 0;
-    in_list = 1; drag_id = -1;
+    in_list = 1; drag_id = -1; rec_show = forget_ask = nh_confirm = 0; calls_msg[0] = 0;
     wp_stop_typing();
     ui_redraw();
     return 1;
 }
 /* closed from the open-apps screen: the next visit starts at the list */
-static void s_close(void){ in_list = 1; drag_id = -1; scroll = 0; wp_stop_typing(); wp_list = 0; }
+static void s_close(void){ in_list = 1; drag_id = -1; scroll = 0; rec_show = forget_ask = nh_confirm = 0; wp_stop_typing(); wp_list = 0; }
 #endif
 
 static int s_key(int c){
+    if(rec_typing && page == P_CALLS){
+        u32 n = ui_len(rec_text);
+        if(c == 27) wp_stop_typing();
+        else if(c == '\n' || c == '\r'){ wp_stop_typing(); }
+        else if(c == '\b' || c == 0x7F){ if(n) rec_text[n - 1] = 0; }
+        else if(((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-') && n + 1 < sizeof rec_text){ rec_text[n] = (char)c; rec_text[n + 1] = 0; }
+        return 1;
+    }
 #ifdef PHONE
     if(city_typing && page == P_WIDGETS){
         u32 n = ui_len(city_text);
@@ -908,7 +1159,28 @@ static void s_tick(void){
     if(now != second){ second = now; if(page == P_ABOUT || page == P_WIDGETS) ui_redraw(); }
 }
 
+/* Copy and paste in whichever field has the keyboard */
+static int s_clip(int op, char *buf, u32 cap){
+    char *f = 0;
+    if(rec_typing && page == P_CALLS) f = rec_text;
+    else if(dns_typing && page == P_NETWORK) f = dns_text;
+    else if(wp_typing && page == P_APPEARANCE) f = wp_url;
+#ifdef PHONE
+    else if(city_typing && page == P_WIDGETS) f = city_text;
+#endif
+    if(!f) return 0;
+    if(op == CLIP_CAN_PASTE) return 1;
+    u32 n = ui_len(f);
+    if(!n) return 0;
+    if(n > cap - 1) n = cap - 1;
+    for(u32 i = 0; i < n; i++) buf[i] = f[i];
+    buf[n] = 0;
+    if(op == CLIP_CUT) f[0] = 0;
+    return (int)n;
+}
+
 const app_t app_settings = {
+    .clip = s_clip,
     .name = "Settings",
     .icon = UI_ICO_SETTINGS,
     .open = NULL,

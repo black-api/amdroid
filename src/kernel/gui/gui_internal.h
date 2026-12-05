@@ -82,6 +82,7 @@ int  ph_drawer_active(void);
 u32  ph_home_sig(void);                       /* changes when the home screen's look changes */
 void ph_draw_drawer(void);
 int  ph_drawer_full(void);                  /* the app list covers the whole screen */
+int  ph_close_card(int a);                  /* start the shrink-into-icon for an app the back button closes */
 int  ph_card_active(void);                  /* an app is shrinking under the finger */
 void ph_draw_card(void);
 void ph_draw_back_hint(void);
@@ -105,6 +106,12 @@ void prefs_flush(void);                       /* write the settings now (before 
 /* ---- wallpaper.c ---- */
 void wall_init(u32 w, u32 h);
 void wall_draw(void);
+
+/* ---- amd.c: the debug bridge's "Allow debugging?" popup (see amdroid/amd.h) ---- */
+int  amd_ui_active(void);
+void amd_ui_draw(void);
+void amd_ui_click(int x, int y);
+void amd_ui_key(int c);
 
 /* ---- glass.c: the blurred picture of the desktop that glass panels show ---- */
 const u32 *glass_backdrop(void);              /* screen-sized, or NULL when Glass is off or cannot be built */

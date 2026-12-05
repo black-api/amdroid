@@ -13,6 +13,7 @@
  * always match what is on screen. Motion is time-based and eased; the window is redrawn
  * every tick only while something is moving. */
 #include "amdroid/ui.h"
+#include "amdroid/services.h"
 #include "amdroid/tls.h"
 #include "string.h"
 #include "amdroid/font.h"
@@ -252,7 +253,8 @@ static void parse_catalog(const char *d, u32 n){
     if(n < 6 || d[0] != 'S' || d[1] != 'T') return;
     capp_t *a = 0;
     u32 i = 0;
-    char key[16], val[PKG_ART_MAX];
+    char key[16];
+    static char val[PKG_ART_MAX];                 /* static: too big for the stack */
     while(i < n){
         u32 j = i;
         while(j < n && d[j] != '\n') j++;
@@ -328,10 +330,10 @@ static int updates_count(void){
 }
 
 /* ------------------------------------------------------------------ the store server */
-static char srv_host[48] = "black-api.github.io";
+static char srv_host[48] = "";                /* from SVC_STORE_URL (config/services.conf) or STORE.CFG; empty = no store set up */
 static u16 srv_port = 443;
 static int srv_https = 1;
-static char srv_base[64] = "/amdroid-store";
+static char srv_base[64] = "";
 static u32 srv_ip;
 
 static int parse_ip(const char *s, u32 *ip){
@@ -349,11 +351,9 @@ static int parse_ip(const char *s, u32 *ip){
     return 0;
 }
 
-static void load_config(void){
-    char buf[96];
-    u32 got = 0;
-    if(fat32_read_path("STORE.CFG", buf, sizeof buf - 1, &got) != 0 || !got) return;
-    buf[got] = 0;
+/* an address: "https://host/base", "http://host:port/base" or a bare host */
+static void parse_store_url(char *buf, u32 got){
+    srv_host[0] = 0; srv_base[0] = 0;
     while(got && (buf[got-1] == '\n' || buf[got-1] == '\r' || buf[got-1] == ' ')) buf[--got] = 0;
     if(!got) return;
 
@@ -388,6 +388,16 @@ static void load_config(void){
         while(n < got && bn < sizeof srv_base - 1) srv_base[bn++] = buf[n++];
         srv_base[bn] = 0;
     }
+}
+
+static void load_config(void){
+    char buf[96];
+    u32 got = 0;
+    if(SVC_STORE_URL[0] && strlen(SVC_STORE_URL) < sizeof buf){ strcpy(buf, SVC_STORE_URL); parse_store_url(buf, (u32)strlen(buf)); }
+    got = 0;
+    if(fat32_read_path("STORE.CFG", buf, sizeof buf - 1, &got) != 0 || !got) return;     /* a file on the disk wins */
+    buf[got] = 0;
+    parse_store_url(buf, got);
 }
 
 /* one HTTP GET at a time */
@@ -864,8 +874,10 @@ static int draw_discover(rect_t c, int y){
         ui_cat(where, pn);
         ui_cat(where, srv_base);
         ui_cat(where, "/catalog");
-        const char *l1 = net_up() ? where : "This phone has no network connection.";
-        const char *l2 = !net_up() ? "Connect it, then try again."
+        int nostore = !srv_host[0];
+        const char *l1 = nostore ? "No store is set up in this build." : net_up() ? where : "This phone has no network connection.";
+        const char *l2 = nostore ? "Put its address in STORE.CFG on the disk (or in config/services.conf)."
+                       : !net_up() ? "Connect it, then try again."
                        : local ? "That is a server on your own network: start it (tools/store-server.py) and try again."
                                : "Check the connection, or set another address in STORE.CFG on the disk.";
         const char *l3 = "Apps already installed are in the Library.";

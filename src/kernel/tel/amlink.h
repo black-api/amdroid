@@ -30,4 +30,5 @@ void amlink_on_ack(void (*fn)(const char *id, int ok, const char *why));
 /* a number's public key: amlink_key() has it from the cache (1) or asks the service (0: call again) */
 int  amlink_key(const char *number, u8 pub[65]);
 void amlink_block(const char *number, int on);
+void amlink_reconnect(void);             /* drop the connection and sign in again (the identity changed) */
 #endif
