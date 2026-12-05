@@ -6,6 +6,7 @@
 #include "amdroid/pmm.h"
 #include "amdroid/net.h"
 #include "amdroid/sha256.h"
+#include "amdroid/ident.h"
 #include "string.h"
 
 static void cpuid(u32 leaf, u32 r[4]){
@@ -65,26 +66,4 @@ const char *dev_screen(void){
     return s;
 }
 
-const char *dev_id(void){
-    static char id[16];
-    if(id[0]) return id;
-    u8 mac[6] = { 0 }, h[32];
-    u32 ip, gw;
-    net_info(&ip, &gw, mac);
-    int has = 0;
-    for(int i = 0; i < 6; i++) has |= mac[i];
-    char seed[80] = "am-droid device ";
-    u32 n = (u32)strlen(seed);
-    if(has){ memcpy(seed + n, mac, 6); n += 6; }
-    else { const char *c = dev_cpu(); u32 l = (u32)strlen(c); if(l > 48) l = 48; memcpy(seed + n, c, l); n += l; }
-    sha256(seed, n, h);
-    static const char hx[] = "0123456789ABCDEF";
-    u32 k = 0;
-    for(int i = 0; i < 6; i++){
-        id[k++] = hx[h[i] >> 4];
-        id[k++] = hx[h[i] & 15];
-        if(i == 1 || i == 3) id[k++] = '-';
-    }
-    id[k] = 0;
-    return id;
-}
+const char *dev_id(void){ return ident_id(); }

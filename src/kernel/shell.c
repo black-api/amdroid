@@ -33,6 +33,10 @@ int userdemo_run(void);
 #include "amdroid/fat32.h"
 #include "amdroid/pkg.h"
 #include "amdroid/tpm.h"
+#include "amdroid/ident.h"
+#include "tel/amcrypto.h"
+#include "tel/amlink.h"
+#include "amdroid/tel.h"
 #ifdef PHONE
 void lk_reset(void);        /* lockscreen.c */
 #endif
@@ -52,7 +56,7 @@ static int hist_idx = 0;       /* while browsing: index into hist, hist_n = the 
 
 static const char *cmd_names[] = {
     "help", "ls", "cat", "echo", "pwd", "free", "uptime", "clear", "uname", "reboot", "shutdown",
-    "diskls", "diskcat", "fuss", "gui", "userdemo", "run", "ps", "kill", "date", "hussertest", "pkg", "tpm", "lockreset", 0
+    "diskls", "diskcat", "fuss", "gui", "userdemo", "run", "ps", "kill", "date", "hussertest", "pkg", "tpm", "ident", "amtel", "lockreset", 0
 };
 
 /* Redraws the input line after the cursor's old place. Backspace moves the
@@ -182,6 +186,7 @@ static void readline(void){
             /* idle: let other processes run (kernel code is not preempted) */
             fbcon_flush(0);
             net_poll();
+            tel_tick();                       /* a call goes on while the text shell waits for a key */
             proc_yield();
             continue;
         }
@@ -379,6 +384,8 @@ static void cmd_help(void){
     console_puts("  kill [-N] <pid> - send a signal (default: terminate)\n");
     console_puts("  date        - show the real-time clock\n");
     console_puts("  tpm         - show the TPM (1.2 or 2.0) and its vendor ID\n");
+    console_puts("  ident [sign <text>|recovery|recover <code>|forget] - this device's identity\n");
+    console_puts("  amtel selftest - check the AMTEL/2 cryptography against fixed vectors\n");
     console_puts("  lockreset   - forget the phone lock and run the first-boot setup again\n");
     console_puts("  whoami      - show the current user\n");
     console_puts("  record <s> <FILE.WAV> - record from the sound card input (root)\n");
@@ -783,7 +790,7 @@ int shell_run(void){
                 console_puts("  pkg remove <ID>        - remove an installed package\n");
             }
             else if(strcmp(sub, "list") == 0){
-                pkg_meta_t list[PKG_MAX_APPS];
+                static pkg_meta_t list[PKG_MAX_APPS];
                 int n = pkg_list(list, PKG_MAX_APPS);
                 if(n == 0) console_puts("no packages installed\n");
                 else {
@@ -805,7 +812,7 @@ int shell_run(void){
                 if(!p1[0]) console_puts("usage: pkg info <ID>\n");
                 else {
                     for(int i = 0; p1[i]; i++) if(p1[i] >= 'a' && p1[i] <= 'z') p1[i] = (char)(p1[i] - 32);
-                    pkg_meta_t list[PKG_MAX_APPS];
+                    static pkg_meta_t list[PKG_MAX_APPS];
                     int n = pkg_list(list, PKG_MAX_APPS);
                     int found = -1;
                     for(int i = 0; i < n; i++) if(strcmp(list[i].id, p1) == 0){ found = i; break; }
@@ -999,6 +1006,76 @@ int shell_run(void){
 #else
             console_puts("lockreset: only the touch build has a lock screen\n");
 #endif
+        }
+        else if(strcmp(cmd,"amtel")==0){
+            if(strcmp(arg,"selftest")==0){
+                char why[64]; why[0] = 0;
+                console_puts(am_selftest(why, sizeof why)==0 ? "amtel selftest: all checks passed\n" : "amtel selftest FAILED: ");
+                if(why[0]) console_printf("%s\n", why);
+            }
+            else if(strncmp(arg,"server",6)==0){
+                /* amtel server <host[:port]> [plain] [cand=a.b.c.d:port]   ("amtel server" alone clears it) */
+                char host[64] = "", cand[24] = ""; int secure = 1; u16 port = 0;
+                const char *p = arg + 6;
+                while(*p == ' ') p++;
+                u32 n = 0;
+                while(*p && *p != ' ' && n < 63) host[n++] = *p++;
+                host[n] = 0;
+                for(char *c = host; *c; c++) if(*c == ':'){ *c = 0; for(char *d = c + 1; *d >= '0' && *d <= '9'; d++) port = (u16)(port * 10 + (*d - '0')); break; }
+                while(*p){
+                    while(*p == ' ') p++;
+                    if(strncmp(p,"plain",5)==0){ secure = 0; p += 5; }
+                    else if(strncmp(p,"cand=",5)==0){ p += 5; u32 k = 0; while(*p && *p != ' ' && k < 23) cand[k++] = *p++; cand[k] = 0; }
+                    else break;
+                }
+                console_puts(amlink_configure(host, port, secure, cand) == 0 ? "saved\n" : "could not save (no disk?)\n");
+            }
+            else if(strcmp(arg,"status")==0){
+                char num[16]; ident_number_text(num);
+                console_printf("service  %s\nnumber   %s\nidentity %s\n", amlink_text(), num, ident_id());
+            }
+            else if(strncmp(arg,"call ",5)==0){ int r = tel_dial(arg+5); console_printf("dial: %d\n", r); }
+            else if(strcmp(arg,"answer")==0) console_printf("answer: %d\n", tel_answer());
+            else if(strcmp(arg,"reject")==0) console_printf("reject: %d\n", tel_reject());
+            else if(strcmp(arg,"hangup")==0) console_printf("hangup: %d\n", tel_hangup());
+            else if(strncmp(arg,"block ",6)==0) console_printf("block: %d\n", tel_block(arg+6));
+            else if(strncmp(arg,"dtmf ",5)==0) console_printf("dtmf: %d\n", tel_dtmf(arg[5]));
+            else if(strcmp(arg,"hold")==0){ tel_set_hold(1); console_puts("hold on\n"); }
+            else if(strcmp(arg,"call-status")==0){
+                const tel_call_t *c = tel_call();
+                console_printf("state=%d out=%d number=%s unknown=%d keychg=%d media=%d tx=%u rx=%u hold=%d end=%d\nsafety=%s\n",
+                    c->state, c->outgoing, c->number, c->unknown, c->key_changed, c->media, c->tx_packets, c->rx_packets, c->hold, c->end_reason, c->safety);
+            }
+            else console_puts("amtel selftest | server <host[:port]> [plain] [cand=ip:port] | status\n");
+        }
+        else if(strcmp(cmd,"ident")==0){
+            static const char hx[] = "0123456789abcdef";
+            char num[16], hexb[140];
+            if(strncmp(arg,"sign ",5)==0){
+                u8 pub[65], sig[64];
+                ident_pub(pub);
+                if(ident_sign("shell-test", arg+5, (u32)strlen(arg+5), sig) != 0){ console_puts("sign failed\n"); }
+                else {
+                    for(int i=0;i<65;i++){ hexb[i*2]=hx[pub[i]>>4]; hexb[i*2+1]=hx[pub[i]&15]; } hexb[130]=0;
+                    console_printf("pub=%s\n", hexb);
+                    for(int i=0;i<64;i++){ hexb[i*2]=hx[sig[i]>>4]; hexb[i*2+1]=hx[sig[i]&15]; } hexb[128]=0;
+                    console_printf("sig=%s\n", hexb);
+                    console_printf("verify=%s\n", ident_verify(pub,"shell-test",arg+5,(u32)strlen(arg+5),sig)==0?"ok":"BAD");
+                }
+            }
+            else if(strcmp(arg,"recovery")==0){ char c[48]; ident_recovery_code(c); console_printf("%s\n", c); }
+            else if(strncmp(arg,"recover ",8)==0){
+                console_puts(ident_recover(arg+8)==0 ? "identity restored\n" : "not a valid recovery code\n");
+                console_printf("id %s\n", ident_id());
+            }
+            else if(strcmp(arg,"forget")==0){ ident_forget(); console_printf("new identity %s\n", ident_id()); }
+            else {
+                ident_number_text(num);
+                u8 fp[32]; ident_fingerprint(fp);
+                for(int i=0;i<32;i++){ hexb[i*2]=hx[fp[i]>>4]; hexb[i*2+1]=hx[fp[i]&15]; } hexb[64]=0;
+                console_printf("id      %s\nnumber  %s\nstored  %s\nprint   %s\n", ident_id(), num,
+                               ident_persistent() ? "on disk" : "no (guest, RAM only)", hexb);
+            }
         }
         else if(strcmp(cmd,"tpm")==0){
             if(tpm_present()) console_printf("TPM %u.%u TIS present, vendor 0x%x\n",tpm_version()/10,tpm_version()%10,tpm_vendor_id());

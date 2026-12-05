@@ -36,6 +36,7 @@ enum {
     TEL_CAP_SPK   = 1 << 1,     /* a sound card to play the other side through */
     TEL_CAP_MIC   = 1 << 2,     /* a capture path to send */
     TEL_CAP_CELL  = 1 << 3,     /* a cellular modem (never set: there is no driver) */
+    TEL_CAP_ONLINE= 1 << 4,     /* the calling service is reachable: this device has its number */
 };
 int tel_caps(void);
 /* One line for the UI: "LAN calling - 010000002015", "No network", "No sound card". */
@@ -63,12 +64,18 @@ typedef struct {
     int  end_reason;                 /* TEL_END_* once state is TEL_ENDED */
     u32  tx_packets, rx_packets;     /* audio packets actually sent / received */
     int  contact;                    /* contact index, or -1 */
+    u16  peer_port;                  /* where the other side's audio comes from */
+    int  media;                      /* 1 once an authentic audio packet has come through */
+    int  unknown;                    /* an incoming call from a number that is not in the contacts: a request */
+    int  key_changed;                /* this number's key is not the one we saw before: warn */
+    char safety[24];                 /* "1234 5678 9012 3456": both people read it out; it must match */
 } tel_call_t;
 
 const tel_call_t *tel_call(void);
 int  tel_dial(const char *number);        /* TEL_OK, or a TEL_E* reason */
 int  tel_answer(void);
 int  tel_reject(void);
+int  tel_block(const char *number);       /* the service stops delivering that number's calls to us */
 int  tel_hangup(void);
 void tel_set_mute(int on);
 void tel_set_speaker(int on);

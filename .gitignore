@@ -37,3 +37,6 @@ out/quickjs/
 /common-user-iq.md
 /scratchpad/
 /session-log.md
+
+# AMTEL/2 Cloudflare Worker: private, never pushed
+worker/

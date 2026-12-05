@@ -135,9 +135,12 @@ C_SRCS = \
  src/kernel/net/ccmp.c \
  src/kernel/net/net.c \
  src/kernel/net/tls.c \
+ src/kernel/net/ident.c \
  src/kernel/net/fetch.c \
  src/kernel/tel/tel.c \
  src/kernel/tel/telstore.c \
+ src/kernel/tel/amcrypto.c \
+ src/kernel/tel/amlink.c \
  src/kernel/crypto/sha256.c \
  src/kernel/crypto/sha1.c \
  src/kernel/crypto/aes.c \
@@ -324,6 +327,10 @@ $(BEAR_LIB): $(BEAR_DONE)
 	@rm -f $@ && ar rcs $@ out/bearssl/obj/*.o
 
 src/kernel/net/tls.o: CFLAGS += -I$(BEAR_DIR)/inc
+src/kernel/net/ident.o: CFLAGS += -I$(BEAR_DIR)/inc
+src/kernel/tel/amcrypto.o: CFLAGS += -I$(BEAR_DIR)/inc
+src/kernel/tel/amcrypto.o: $(BEAR_DONE)
+src/kernel/net/ident.o: $(BEAR_DONE)
 src/kernel/net/tls.o: $(BEAR_DONE) src/kernel/net/tls_roots.inc
 
 $(KERNEL): $(OBJS) out/user/husser.bin out/user/husser_defs.inc out/user/reel.bin out/user/reel_defs.inc $(BEAR_LIB)
