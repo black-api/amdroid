@@ -6,6 +6,8 @@
  * for the name that was asked for, and in date by the machine's clock. There is no way to
  * switch the checking off. */
 #include "amdroid/tls.h"
+#include "amdroid/rand.h"
+#include "amdroid/tpm.h"
 #include "amdroid/net.h"
 #include "amdroid/heap.h"
 #include "amdroid/rtc.h"
@@ -26,6 +28,7 @@ typedef struct {
     u8 iobuf[BR_SSL_BUFSIZE_BIDI];
     char host[128];
     int dead;                               /* the engine closed or the socket failed */
+    u64 t0;                                 /* when the handshake began */
 } tls_t;
 
 static tls_t *tls_of[SOCKS];
@@ -101,6 +104,21 @@ static void random_bytes(u8 out[32]){
     br_sha256_out(&h, pool);
 }
 
+void rand_fill(void *buf, u32 n){
+    u8 *o = buf;
+    while(n){
+        u8 b[32];
+        random_bytes(b);
+        u16 got = 0;
+        u8 t[32];
+        if(tpm_present() && tpm_get_random(t, 32, &got) == 0)
+            for(u16 i = 0; i < got && i < 32; i++) b[i] ^= t[i];
+        u32 k = n < 32 ? n : 32;
+        memcpy(o, b, k);
+        o += k; n -= k;
+    }
+}
+
 /* ---- the clock, as BearSSL counts it: days since 1 January of year 0, and seconds ---- */
 static void set_time(br_x509_minimal_context *xc){
     rtc_time_t t;
@@ -160,7 +178,10 @@ static void drop(int sock){
     if(tls_of[sock]){ memset(tls_of[sock], 0, sizeof *tls_of[sock]); kfree(tls_of[sock]); tls_of[sock] = 0; }
 }
 
-int tls_start(int sock, const char *host){
+/* The handshake in two halves, so a caller that must not block (the call service, while the
+ * GUI runs) can take a step each turn. tls_begin sets the engine up; tls_step moves it along:
+ * 1 done, 0 not yet, -1 failed (the socket is closed, tls_error() says why). */
+int tls_begin(int sock, const char *host){
     static const u16 suites[] = {
         BR_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, BR_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
         BR_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,       BR_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
@@ -197,32 +218,46 @@ int tls_start(int sock, const char *host){
         kfree(t); tcp_close(sock);
         return -1;
     }
+    t->t0 = timer_ticks();
     tls_of[sock] = t;
-
-    u64 start = timer_ticks();
-    for(;;){
-        int moved = pump(sock, t);
-        unsigned state = br_ssl_engine_current_state(&t->sc.eng);
-        if(state & BR_SSL_SENDAPP) break;                      /* the handshake is done */
-        if(t->dead || (state & BR_SSL_CLOSED) || timer_ticks() - start > HANDSHAKE_TICKS){
-            int err = br_ssl_engine_last_error(&t->sc.eng);
-            last_error = err ? why(err) : "the server did not finish the secure connection";
-            say("tls: "); say(host); say(": "); say(last_error); say("\n");
-            drop(sock);
-            tcp_close(sock);
-            return -1;
-        }
-        if(!moved) proc_yield();
-    }
-
-    int slot = -1;
-    for(int i = 0; i < SESSIONS; i++)
-        if(sessions[i].used && !strcmp(sessions[i].host, host)) slot = i;
-    if(slot < 0){ slot = next_session; next_session = (next_session + 1) % SESSIONS; }
-    memcpy(sessions[slot].host, t->host, sizeof t->host);
-    br_ssl_engine_get_session_parameters(&t->sc.eng, &sessions[slot].p);
-    sessions[slot].used = 1;
     return 0;
+}
+
+static int step_moved;
+int tls_step(int sock){
+    if(sock < 0 || sock >= SOCKS || !tls_of[sock]) return -1;
+    tls_t *t = tls_of[sock];
+    step_moved = pump(sock, t);
+    unsigned state = br_ssl_engine_current_state(&t->sc.eng);
+    if(state & BR_SSL_SENDAPP){                                /* the handshake is done */
+        const char *host = t->host;
+        int slot = -1;
+        for(int i = 0; i < SESSIONS; i++)
+            if(sessions[i].used && !strcmp(sessions[i].host, host)) slot = i;
+        if(slot < 0){ slot = next_session; next_session = (next_session + 1) % SESSIONS; }
+        memcpy(sessions[slot].host, t->host, sizeof t->host);
+        br_ssl_engine_get_session_parameters(&t->sc.eng, &sessions[slot].p);
+        sessions[slot].used = 1;
+        return 1;
+    }
+    if(t->dead || (state & BR_SSL_CLOSED) || timer_ticks() - t->t0 > HANDSHAKE_TICKS){
+        int err = br_ssl_engine_last_error(&t->sc.eng);
+        last_error = err ? why(err) : "the server did not finish the secure connection";
+        say("tls: "); say(t->host); say(": "); say(last_error); say("\n");
+        drop(sock);
+        tcp_close(sock);
+        return -1;
+    }
+    return 0;
+}
+
+int tls_start(int sock, const char *host){
+    if(tls_begin(sock, host) != 0) return -1;
+    for(;;){
+        int r = tls_step(sock);
+        if(r) return r > 0 ? 0 : -1;
+        if(!step_moved) proc_yield();
+    }
 }
 
 int stream_connect(u32 ip, u16 port, const char *host, int secure){
