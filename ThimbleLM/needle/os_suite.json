@@ -21,7 +21,9 @@
         "network",
         "video player",
         "about",
-        "terminal"
+        "terminal",
+        "phone",
+        "bunker"
        ],
        "description": "The app to open."
       }
@@ -51,7 +53,9 @@
         "network",
         "video player",
         "about",
-        "terminal"
+        "terminal",
+        "phone",
+        "bunker"
        ],
        "description": "The app to close; include only when the user names one."
       }
@@ -517,6 +521,42 @@
      {
       "name": "show_date_and_time",
       "arguments": {}
+     }
+    ],
+    "category": "positive"
+   },
+   {
+    "query": "open the phone",
+    "calls": [
+     {
+      "name": "open_app",
+      "arguments": {
+       "app": "phone"
+      }
+     }
+    ],
+    "category": "positive"
+   },
+   {
+    "query": "open bunker",
+    "calls": [
+     {
+      "name": "open_app",
+      "arguments": {
+       "app": "bunker"
+      }
+     }
+    ],
+    "category": "positive"
+   },
+   {
+    "query": "close the phone app",
+    "calls": [
+     {
+      "name": "close_app",
+      "arguments": {
+       "app": "phone"
+      }
      }
     ],
     "category": "positive"

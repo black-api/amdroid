@@ -8,6 +8,7 @@
 #ifdef PHONE
 #include "gui_internal.h"
 #include "amdroid/screenshot.h"
+#include "amdroid/recorder.h"
 #include "amdroid/appicon.h"
 #include "amdroid/timer.h"
 #include "amdroid/fb.h"
@@ -30,7 +31,7 @@
 #define C_SH_HI   0x313D46
 #define C_SH_INK  0x0B0F12          /* on the accent colour */
 
-enum { T_NET, T_DND, T_SHOT, T_BRIGHT, NTILE };
+enum { T_NET, T_DND, T_SHOT, T_REC, T_BRIGHT, NTILE };
 enum { B_NONE, B_TILE, B_ARROW, B_MANAGE, B_CLEAR };
 enum { F_NONE, F_DOWN, F_LIST, F_SIDE, F_BRIGHT, F_PANEL };   /* what the finger is doing */
 #define FLICK 25                    /* pixels per tenth of a second */
@@ -54,11 +55,12 @@ static int sw_(void){ return (int)fb_width(); }
 static int sh_(void){ return (int)fb_height(); }
 static int wide(void){ return sw_() > sh_(); }       /* sideways: the tiles fit in one row */
 static int cols(void){ return wide() ? 4 : 2; }
-static int list_top(void){ return HEAD_H + (NTILE / cols()) * (TILE_H + GAP) + 4; }
+static int list_top(void){ return HEAD_H + ((T_BRIGHT + cols() - 1) / cols() + 1) * (TILE_H + GAP) + 4; }   /* the brightness slider has a row of its own */
 static int list_bot(void){ return sh_() - FOOT_H; }
 
 static rect_t tile_rect(int i){
     int n = cols(), w = (sw_() - 2 * SIDE - (n - 1) * GAP) / n;
+    if(i == T_BRIGHT) return (rect_t){ SIDE, (u32)(HEAD_H + ((T_BRIGHT + n - 1) / n) * (TILE_H + GAP)), (u32)(sw_() - 2 * SIDE), TILE_H };
     return (rect_t){ (u32)(SIDE + (i % n) * (w + GAP)), (u32)(HEAD_H + (i / n) * (TILE_H + GAP)), (u32)w, TILE_H };
 }
 static rect_t manage_btn(void){ return (rect_t){ SIDE, (u32)(sh_() - 76), 140, 44 }; }
@@ -232,6 +234,7 @@ int pn_update(rect_t bar, u32 sw, int mx, int my, int held){
         }
         else if(fbtn == B_TILE && ftile == T_DND){ ui_prefs.dnd = !ui_prefs.dnd; ui_prefs_changed(); }
         else if(fbtn == B_TILE && ftile == T_SHOT){ pn_close(); shot_request(100); }     /* once the panel has gone */
+        else if(fbtn == B_TILE && ftile == T_REC){ gui_rec_toggle(); pn_close(); }
         else if(fbtn == B_MANAGE){
             app = settings_app();
             if(app >= 0){ ui_settings_page(SETTINGS_NOTIFICATIONS); pn_close(); return app; }
@@ -340,6 +343,9 @@ static void tile_icon(int which, int x, int y, u32 c){      /* centred on (x, y)
     if(which == T_NET) ui_icon_scaled(UI_ICO_NET, (u32)(x - 10), (u32)(y - 10), 20, c);
     else if(which == T_DND){
         ui_line(x - 8, y, x + 8, y, 3, c);
+    } else if(which == T_REC){                              /* a record button: a ring and a dot */
+        ui_ring(x, y, 10, 2, c);
+        ui_disc(x, y, 5, c);
     } else if(which == T_SHOT){                             /* the corners of a frame */
         for(int sx = -1; sx <= 1; sx += 2) for(int sy = -1; sy <= 1; sy += 2){
             ui_line(x + 9 * sx, y + 8 * sy, x + 4 * sx, y + 8 * sy, 2, c);
@@ -355,9 +361,9 @@ static void tile_icon(int which, int x, int y, u32 c){      /* centred on (x, y)
 }
 
 static void tile(int i){
-    static const char *name[NTILE] = { "Internet", "Do Not Disturb", "Screenshot", "Brightness" };
+    static const char *name[NTILE] = { "Internet", "Do Not Disturb", "Screenshot", "Record", "Brightness" };
     rect_t r = tile_rect(i);
-    int on = (i == T_NET && net_up()) || (i == T_DND && ui_prefs.dnd);
+    int on = (i == T_NET && net_up()) || (i == T_DND && ui_prefs.dnd) || (i == T_REC && rec_active());
     int down = (finger == F_DOWN || finger == F_BRIGHT) && ftile == i;
     u32 fill = on ? ui_accent() : down && i != T_BRIGHT ? C_SH_HI : C_SH_TILE;
     u32 ink = on ? C_SH_INK : C_TEXT, soft = on ? C_SH_INK : C_MUTED;
@@ -372,6 +378,12 @@ static void tile(int i){
     if(i == T_NET) ui_copy(sub, net_up() ? "Connected" : "Off", sizeof sub);
     else if(i == T_DND) ui_copy(sub, ui_prefs.dnd ? "On" : "Off", sizeof sub);
     else if(i == T_BRIGHT){ ui_num((u32)ui_prefs.brightness, sub); ui_cat(sub, "%"); }
+    else if(i == T_REC && rec_active()){
+        char n[12]; u32 s = rec_seconds();
+        ui_num(s / 60, n); ui_copy(sub, n, sizeof sub); ui_cat(sub, ":");
+        if(s % 60 < 10) ui_cat(sub, "0");
+        ui_num(s % 60, n); ui_cat(sub, n);
+    }
     if(sub[0]){
         ui_text(r.x + 50, r.y + 14, name[i], ink, 1);
         ui_text(r.x + 50, r.y + 36, sub, soft, 1);

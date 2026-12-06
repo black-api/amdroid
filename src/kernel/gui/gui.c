@@ -3,6 +3,7 @@
 #include "amdroid/dictation.h"
 #include "amdroid/gui.h"
 #include "amdroid/clipboard.h"
+#include "amdroid/recorder.h"
 #include "amdroid/nlog.h"
 #include "amdroid/fb.h"
 #include "amdroid/mouse.h"
@@ -203,7 +204,7 @@ static __attribute__((unused)) void run_item(item_t it, u64 now, int *next_vt){
 enum { A_OPEN = 1, A_CLOSE, A_MIN, A_MAX, A_RESTORE, A_SNAP_L, A_SNAP_R,
        A_TERM, A_APP, A_WALL, A_SORT, A_ABOUT_APP,
        A_DND, A_ISL_RESET, A_ISL_SET, A_WID_REMOVE, A_WID_RESET, A_WID_TOGGLE, A_WID_SET, A_DOCK_TOGGLE, A_DOCK_SET,
-       A_PIN, A_UNPIN, A_SHOT, A_PKG_ASK, A_PKG_REMOVE, A_KEEP };
+       A_PIN, A_UNPIN, A_SHOT, A_REC, A_PKG_ASK, A_PKG_REMOVE, A_KEEP };
 
 /* Settings, on the page for one of the new features. */
 static void open_settings_page(int page, u64 now, int *next_vt){
@@ -216,6 +217,19 @@ static void open_settings_page(int page, u64 now, int *next_vt){
 static int find_app(int icon){
     for(int a = 0; a < ui_app_count(); a++) if(ui_apps[a]->icon == icon) return a;
     return -1;
+}
+
+/* Start or stop the screen recorder; both answer with a notification. */
+void gui_rec_toggle(void){
+    char msg[48];
+    if(rec_active()){
+        ui_notify(-1, "Saving the recording...", "This takes a moment");
+        gui_damage_all();
+        int ok = rec_stop(msg, sizeof msg) == 0;
+        ui_notify(find_app(UI_ICO_FILES), ok ? "Recording saved" : "Recording not saved", msg);
+    } else if(rec_start(msg, sizeof msg) == 0){
+        ui_notify(-1, "Recording the screen", "Stop it from the quick panel or Alt+R");
+    } else ui_notify(-1, "Cannot record", msg);
 }
 
 static void add(cm_item_t *m, int *n, const char *label, int action, int sep){
@@ -313,6 +327,7 @@ static void on_right_press(rect_t bar, int n, int sw, int sh, int x, int y, u64 
     if(bro >= 0){ add(m, &k, "Open Browser", A_APP, 0); m[k - 1].action = A_APP + 100 * (bro + 1); }
     add(m, &k, "Next wallpaper", A_WALL, 1);
     add(m, &k, "Take a screenshot", A_SHOT, 0);
+    add(m, &k, rec_active() ? "Stop recording" : "Record the screen", A_REC, 0);
     add(m, &k, ui_prefs.wid_on ? "Hide widgets" : "Show widgets", A_WID_TOGGLE, 0);
     if(set >= 0){ add(m, &k, "Settings", A_APP, 0); m[k - 1].action = A_APP + 100 * (set + 1); }
     add(m, &k, "Sort icons", A_SORT, 1);
@@ -342,6 +357,7 @@ static void do_action(int action, int a, u64 now, int *next_vt){
         }
         case A_SORT:    desk_sort(); break;
         case A_SHOT:    shot_request(30); break;      /* once the menu has gone */
+        case A_REC:     gui_rec_toggle(); break;
         case A_ABOUT_APP:{ int ab = find_app(UI_ICO_ABOUT); if(ab >= 0) launch(ab, now, next_vt); break; }
         case A_DND:       ui_prefs.dnd = !ui_prefs.dnd; ui_prefs_changed(); break;
         case A_ISL_RESET: isl_reset_position(); ui_prefs_changed(); break;
@@ -841,7 +857,7 @@ static void on_key(int c, u64 now, int *next_vt){
     if(c == 27 && osk_visible()){ osk_show(0); return; }   /* Esc closes the touch keyboard */
 #ifdef PHONE
     /* the search field comes first: its letters have no app to go to */
-    if(!ph_locked() && !pn_which()){
+    if(!ph_locked() && !pn_which() && !(c >= KEY_DICTATE && c <= KEY_RECORD)){      /* the system keys (dictate, voice, screenshot, record) are not for the search field */
         int r = ph_drawer_key(c);
         if(r >= 100){ launch(r - 100, now, next_vt); return; }
         if(r == 0) return;
@@ -856,6 +872,7 @@ static void on_key(int c, u64 now, int *next_vt){
         return;
     }
     if(c == KEY_SCREENSHOT){ shot_request(0); return; }
+    if(c == KEY_RECORD){ gui_rec_toggle(); return; }
     if(c == KEY_DICTATE){ dict_toggle(); return; }
     if(c == KEY_VOICE){ dict_command(); return; }
     if(dict_state() == DICT_CONFIRM && (c == '\n' || c == 27)){ dict_confirm(c == '\n', next_vt); return; }
@@ -1158,6 +1175,7 @@ int gui_run(void){
 #endif
         if(shot_due(now)){ shot_taking = 1; gui_damage_all(); }
 
+        int drew = ndmg;
         if(ndmg){
             box_t todo[DMG_MAX];
             int ntodo = ndmg;
@@ -1187,6 +1205,8 @@ int gui_run(void){
             gui_damage_all();
             ui_notify(find_app(UI_ICO_FILES), ok ? "Screenshot saved" : "Screenshot not saved", msg);
         }
+        rec_frame(now, drew || present_all);
+        if(rec_full()) gui_rec_toggle();           /* out of room: save what there is */
         perf_loop(now);
         proc_sleep_ticks(1);              /* to the next timer tick; programs started from the GUI run meanwhile */
     }

@@ -497,6 +497,7 @@ int isl_drag(int mx, int my, int held){
     if(held) return -1;                               /* decided when the finger lifts */
     pressing = 0;
     int dx = mx - press_x, dy = my - press_y;
+    if(dict_state() == DICT_CONFIRM || (dict_state() == DICT_LISTEN && dict_is_command())){ dict_tap(); return -1; }   /* answers the Island's question */
     if(!showing) return -1;
     if(dy > 40){ showing = 0; pn_toggle(PN_NC, timer_ticks()); return -1; }   /* pulled down: the whole list */
     if(dy < -24 || dx > 80 || dx < -80){ showing = 0; return -1; }            /* flicked away */
@@ -549,6 +550,7 @@ void isl_reset_position(void){
 
 /* A click on the island. Returns the app to open (a clicked notification), or -1. */
 int isl_click(void){
+    if(dict_state() == DICT_CONFIRM || (dict_state() == DICT_LISTEN && dict_is_command())){ dict_tap(); return -1; }
     if(showing && !isl_open){
         showing = 0;                                  /* dismissed */
         return cur.app;

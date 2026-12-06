@@ -11,6 +11,7 @@ void dict_toggle(void);        /* start listening, or stop and write it down */
  * runs (or the Island asks first when unsure: dict_confirm(1) on Enter, 0 on Esc). */
 void dict_command(void);
 void dict_confirm(int yes, int *next_vt);
+void dict_tap(void);           /* the Island was tapped: yes to a question, or finish listening */
 int  dict_is_command(void);
 void dict_face(char *title, u32 tcap, char *body, u32 bcap);   /* what the Island says */
 void dict_cancel(void);        /* stop without writing anything */

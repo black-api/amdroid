@@ -48,6 +48,8 @@ void osk_release(void);
 #define PHONE_STATUS_H 40
 #define PHONE_BAR_H    56
 #define PHONE_NAV_H    18        /* the gesture strip the nav pill sits in */
+void gui_rec_toggle(void);                  /* the screen recorder: start, or stop and save */
+
 #ifdef PHONE
 void ph_init(u32 w, u32 h);
 void ph_damage(void);

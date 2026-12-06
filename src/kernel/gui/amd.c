@@ -301,7 +301,7 @@ static int key_code(const char *n){
         { "enter", '\n' }, { "esc", 27 }, { "escape", 27 }, { "backspace", 8 }, { "tab", 9 }, { "space", ' ' },
         { "up", KEY_UP }, { "down", KEY_DOWN }, { "left", KEY_LEFT }, { "right", KEY_RIGHT },
         { "home", KEY_HOME }, { "end", KEY_END }, { "del", KEY_DEL }, { "delete", KEY_DEL },
-        { "pgup", KEY_PGUP }, { "pgdn", KEY_PGDN }, { "screenshot", KEY_SCREENSHOT },
+        { "pgup", KEY_PGUP }, { "pgdn", KEY_PGDN }, { "screenshot", KEY_SCREENSHOT }, { "record", KEY_RECORD },
     };
     for(u32 i = 0; i < sizeof names / sizeof names[0]; i++) if(!strcmp(names[i].n, n)) return names[i].c;
     if(n[0] && !n[1]) return (unsigned char)n[0];
