@@ -34,10 +34,13 @@ emulators (QEMU) and real hardware (BIOS and UEFI via GRUB).
 - **Hardware:** RTC (`date`), PCI (`lspci`), Intel HD Audio output (`beep`),
   e1000 and virtio-net with ARP, IPv4, ICMP (`ping`), UDP, and a TCP client
   (`wget`), and an xHCI USB controller with HID boot keyboards.
+- **Screen and voice:** Alt+S takes a screenshot and Alt+R starts or stops a screen
+  recording (saved as `VIDEOS/RECnnn.AVI`). Alt+Space, or the mic button on the
+  phone, takes a spoken command (open an app, call, hang up, record, ...).
 
 Still missing: a file system on USB disks (the USB disk is reachable at block
 level only), USB hubs deeper than one level and the rest of the USB device
-classes, audio input, dynamic linking for ELF programs, signals, journaling for
+classes, dynamic linking for ELF programs, signals, journaling for
 FAT32 writes (a crash in the middle of a directory update can still lose data),
 and TCP congestion control (sends are stop-and-wait).
 
