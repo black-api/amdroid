@@ -105,6 +105,7 @@ void keyboard_irq(void){
     if(ctrl && !alt && sc == 0x39){ keyboard_inject(0x9A); return; }   /* Ctrl+Space: KEY_DICTATE */
     if(alt && !ctrl && sc == 0x39){ keyboard_inject(0x9B); return; }   /* Alt+Space: KEY_VOICE */
     if(alt && !ctrl && sc == 0x1F){ keyboard_inject(KEY_SCREENSHOT); return; }   /* Alt+S */
+    if(alt && !ctrl && sc == 0x13){ keyboard_inject(KEY_RECORD); return; }       /* Alt+R */
     char c = (sc < 128) ? (shift ? scancode_shift_map[sc] : scancode_map[sc]) : 0;
     if(ctrl && c >= 'a' && c <= 'z') c = (char)(c - 'a' + 1);   /* Ctrl+letter: 1..26 */
     if(c){

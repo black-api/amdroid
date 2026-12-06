@@ -120,10 +120,30 @@ static void command_result(int *next_vt){
         ui_cat(l, " needle ms "); ui_num(r.needle_ms, n); ui_cat(l, n);
         slog(l, 0);
     }
-    if(r.withheld < 0){ fail("Voice commands are not available (the model did not load)"); return; }
-    if(!r.heard[0]){ fail("Didn't catch that"); return; }
     char title[160];
     quoted(title, sizeof title, r.heard);
+    if(r.heard[0]){                                   /* fixed phrases are read as they were said, whatever Needle made of them */
+        char pc[256], pm[96], pw[200];
+        int pr = vc_phrase(r.heard, pc, sizeof pc, pm, sizeof pm);
+        if(pr < 0){ notify(title, pm); return; }
+        if(pr > 0){
+            if(!vc_describe(pc, pw, sizeof pw, 0)){ notify(title, "Not sure what you meant - try again?"); return; }
+            if(vc_needs_confirm(pc)){
+                ui_copy(pend_calls, pc, sizeof pend_calls);
+                ui_copy(pend_heard, title, sizeof pend_heard);
+                ui_copy(pend_what, pw, sizeof pend_what);
+                pend_until = timer_ticks() + 1000;
+                state = DICT_CONFIRM;
+                return;
+            }
+            char pd[200];
+            vc_describe(pc, pd, sizeof pd, 1);
+            if(vc_execute(pc, next_vt)) notify(title, pd);
+            return;
+        }
+    }
+    if(r.withheld < 0){ fail("Voice commands are not available (the model did not load)"); return; }
+    if(!r.heard[0]){ fail("Didn't catch that"); return; }
     char what[200];
     int valid = r.n_calls > 0 && vc_describe(r.calls, what, sizeof what, 0);
     if(!valid || r.withheld == 1 || r.withheld == 3 || r.withheld == 4){
@@ -144,7 +164,15 @@ static void command_result(int *next_vt){
     if(vc_execute(r.calls, next_vt)) notify(title, done);
 }
 
+static int tapped;
+void dict_tap(void){ tapped = 1; }
+
 void dict_tick(int *next_vt){
+    if(tapped){                                       /* the Island was tapped: yes to a question, or finish listening */
+        tapped = 0;
+        if(state == DICT_CONFIRM) dict_confirm(1, next_vt);
+        else if(state == DICT_LISTEN && command_mode) stop();
+    }
     /* 15 s after the desktop comes up, Scribe loads Needle in the background (preempted user
      * code: the desktop does not wait), so even the first command answers at once */
     static int warmed;
@@ -203,7 +231,11 @@ void dict_face(char *title, u32 tcap, char *body, u32 bcap){
     if(state == DICT_LISTEN){
         if(command_mode){
             ui_copy(title, heard_speech ? "Listening..." : "Say a command", tcap);
+            #ifdef PHONE
+            ui_copy(body, "It stops when you do. Tap to finish", bcap);
+#else
             ui_copy(body, "It stops when you do. Esc to cancel", bcap);
+#endif
         } else {
             u32 s10 = dict_tenths() / 10; char n[12];
             ui_copy(title, "Listening  ", tcap); ui_num(s10 / 60, n); ui_cat(title, n); ui_cat(title, ":");
@@ -218,7 +250,11 @@ void dict_face(char *title, u32 tcap, char *body, u32 bcap){
         ui_copy(title, pend_what, tcap); ui_cat(title, "?");
         ui_copy(body, pend_heard, bcap);
         u32 l = ui_len(body);
+        #ifdef PHONE
+        const char *k = "  Tap = yes";
+#else
         const char *k = "  Enter = yes, Esc = no";
+#endif
         for(; *k && l + 1 < bcap; k++) body[l++] = *k;
         body[l] = 0;
     }

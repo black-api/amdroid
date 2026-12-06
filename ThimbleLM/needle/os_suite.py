@@ -7,7 +7,7 @@ import json
 import sys
 
 APPS = ["files", "notes", "browser", "calculator", "clock", "settings", "tasks", "app store", "network",
-        "video player", "about", "terminal"]
+        "video player", "about", "terminal", "phone", "bunker"]
 
 TOOLS = [
     {"name": "open_app", "description": "Open an app on the desktop.",
@@ -82,6 +82,9 @@ CASES = [
     ("write down call the dentist tomorrow", [c("add_note", text="call the dentist tomorrow")], "positive"),
     ("what time is it", [c("show_date_and_time")], "positive"),
     ("what's the date today", [c("show_date_and_time")], "positive"),
+    ("open the phone", [c("open_app", app="phone")], "positive"),
+    ("open bunker", [c("open_app", app="bunker")], "positive"),
+    ("close the phone app", [c("close_app", app="phone")], "positive"),
     # parallel
     ("open notes and set the volume to 25", [c("open_app", app="notes"), c("set_volume", level=25)], "parallel"),
     ("close the browser and open the calculator", [c("close_app", app="browser"), c("open_app", app="calculator")], "parallel"),

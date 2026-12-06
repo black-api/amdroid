@@ -31,6 +31,7 @@
 #include "amdroid/heap.h"
 #include "amdroid/timer.h"
 #include "amdroid/tel.h"
+#include "amdroid/dictation.h"
 #include "amdroid/mui.h"
 #include "amdroid/font.h"
 #include "gui_internal.h"
@@ -47,7 +48,7 @@
 #define DOCK_H    80
 #define HOME_ICO  68
 
-enum { PH_NONE = -1, PH_BACK = -2, PH_NOTIF = -3, PH_KBD = -4, PH_SEARCH = -5, PH_FOLDER = -6, PH_WIDGET = -20 };
+enum { PH_NONE = -1, PH_BACK = -2, PH_NOTIF = -3, PH_KBD = -4, PH_SEARCH = -5, PH_FOLDER = -6, PH_MIC = -7, PH_WIDGET = -20 };
 static int recents = 0;                              /* the swipe-up app overview */
 static u32 sw = 0, sh = 0;
 static int scroll = 0, scroll_max = 0;
@@ -445,6 +446,8 @@ static rect_t widget_rect(const item_p *p){        /* with a margin inside its c
     return (rect_t){ r.x + 8, r.y + 4, r.w - 16, r.h - 14 };
 }
 static rect_t search_rect(void){ return (rect_t){ 16, STATUS_H + 10, sw - 32, SEARCH_H }; }
+/* the microphone at the right end of a search field: tap it and say a command */
+static rect_t mic_rect(rect_t f){ return (rect_t){ f.x + f.w - 64, f.y, 64, f.h }; }
 static rect_t dock_rect(void){ return (rect_t){ 16, sh - DOCK_H - NAV_H - 8, sw - 32, DOCK_H }; }
 static rect_t dock_icon(int i, int n){
     rect_t d = dock_rect();
@@ -627,6 +630,7 @@ int ph_hit(int x, int y){
         if(a >= 0) return a;
     }
     if(win_top_app() >= 0) return PH_NONE;
+    if(ui_contains(mic_rect(search_rect()), x, y)) return PH_MIC;
     if(ui_contains(search_rect(), x, y)) return PH_SEARCH;
     layout();
     for(int k = 0; k < nit; k++){
@@ -1103,7 +1107,8 @@ int ph_update(int x, int y, int down, u64 now, int top_app){
     }
     else if(drawer){
         int a = dr_at(x, y);
-        if(ui_contains(dr_field(), x, y)){ osk_show(1); action = PH_A_SCROLL; }
+        if(ui_contains(mic_rect(dr_field()), x, y)){ dict_command(); action = PH_A_SCROLL; }
+        else if(ui_contains(dr_field(), x, y)){ osk_show(1); action = PH_A_SCROLL; }
         else if(a >= 0){ drawer_gone(); action = a + 100; }
         else if(query[0] && ui_contains(web_row(), x, y) && browser_app() >= 0){
             web_search();
@@ -1120,6 +1125,7 @@ int ph_update(int x, int y, int down, u64 now, int top_app){
     else if(pending >= 0 && py >= STATUS_H && top_app < 0){
         action = pending + 100;             /* 100 + the app index */
     }
+    else if(top_app < 0 && pending == PH_MIC){ dict_command(); action = PH_A_SCROLL; }
     else if(top_app < 0 && pending == PH_SEARCH){ drawer_open(1); action = PH_A_SCROLL; }
     else if(top_app < 0 && pending == PH_FOLDER){
         folder = 1; if(!ui_anim_on) folder_t = 256;
@@ -1301,6 +1307,14 @@ static void search_bar(rect_t r, const char *text, const char *hint, int cursor)
     if(text[0]) ui_text(tx, r.y + (r.h - 16) / 2, text, 0x1B252D, 1);
     else ui_text(tx, r.y + (r.h - 16) / 2, hint, 0x6B7A86, 1);
     if(cursor) ui_fill((rect_t){ tx + ui_text_w(text, 1), r.y + (r.h - 20) / 2, 2, 20 }, 0x1257DC);
+    /* the microphone: red while it is listening */
+    int cx = (int)(r.x + r.w) - 32, cy = (int)(r.y + r.h / 2) - 4;
+    u32 mc = dict_state() == DICT_LISTEN ? 0xE5484D : dict_state() == DICT_IDLE ? 0x6B7A86 : 0x1257DC;
+    ui_rrect((u32)(cx - 5), (u32)(cy - 10), 10, 16, 5, mc);
+    ui_line(cx - 9, cy - 1, cx - 9, cy + 2, 2, mc); ui_line(cx - 9, cy + 2, cx - 5, cy + 8, 2, mc);
+    ui_line(cx - 5, cy + 8, cx + 5, cy + 8, 2, mc); ui_line(cx + 5, cy + 8, cx + 9, cy + 2, 2, mc);
+    ui_line(cx + 9, cy + 2, cx + 9, cy - 1, 2, mc);
+    ui_line(cx, cy + 8, cx, cy + 12, 2, mc); ui_line(cx - 5, cy + 12, cx + 5, cy + 12, 2, mc);
 }
 
 void ph_draw_home(int sel){

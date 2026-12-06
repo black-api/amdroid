@@ -15,6 +15,7 @@
 #define KEY_DICTATE 0x9A        /* Ctrl+Space: system dictation */
 #define KEY_VOICE   0x9B        /* Alt+Space: a voice command */
 #define KEY_SCREENSHOT 0x9C     /* Print Screen, or Alt+S */
+#define KEY_RECORD  0x9D        /* Alt+R: start / stop the screen recorder */
 void keyboard_init(void);
 void keyboard_irq(void);
 int  keyboard_getchar(void); /* -1 if none, else ASCII */
