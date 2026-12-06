@@ -13,6 +13,7 @@
 #include "amdroid/console.h"
 #include "amdroid/auth.h"
 #include "amdroid/net.h"
+#include "amdroid/wifi.h"
 #include "amdroid/sched.h"
 #include "amdroid/pkg.h"
 #include "amdroid/fuss.h"
@@ -20,6 +21,7 @@
 #include "gui_internal.h"
 #include "amdroid/amd.h"
 #include "amdroid/acpi.h"
+#include "amdroid/bootguard.h"
 
 static int start_open = 0;
 static int rs_app = -1, rs_gx = 0, rs_gy = 0;      /* a window being resized, and the grab offset */
@@ -718,7 +720,9 @@ static void on_press(rect_t bar, int n, int sw, int x, int y, u64 now, int *next
 #ifdef PHONE
         int finger = 1;                              /* on the phone a mouse drag is a finger drag */
 #else
-        int finger = touch_mode;
+        /* A laptop touchpad has no wheel and no second finger to scroll with, so holding the button and dragging up or down
+         * scrolls a window that can scroll, the way a finger does (a mostly sideways drag stays the app's: sliders). */
+        int finger = 1;
 #endif
         int caught = fl_app == a;                    /* touching a gliding list stops it, nothing is clicked */
         fl_app = -1;
@@ -943,6 +947,8 @@ int gui_run(void){
             ui_cat(b2, a);
             ui_notify(find_app(UI_ICO_NET), "Network connected", b2);
         }
+        /* something the boot guard left out (a driver that crashed or hung): say so, once */
+        if(bg_notice()[0]) ui_notify(find_app(UI_ICO_SETTINGS), "Some hardware was left out", bg_notice());
     }
 
     int mx = (int)sw / 2, my = (int)sh / 2;
@@ -1142,6 +1148,8 @@ int gui_run(void){
         dict_tick(&next_vt);
         if(next_vt) break;
         tel_tick();                   /* audio and signalling for a call, and the saved phone data */
+        wifi_tick(); wifi_autostart();   /* Wi-Fi: frames in, the join, a saved network after boot */
+        { static u64 nw = 0; u64 t = timer_ticks(); if(t - nw >= 100){ nw = t; net_watch(); } }   /* a cable plugged in later */
         amd_tick(1);                  /* the debug bridge */
 #ifdef PHONE
         ph_tick();

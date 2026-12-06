@@ -76,6 +76,7 @@ static void ap_main(void){
     int me = booting_index;
     gdt_load_ap();
     idt_load();
+    vmm_pat_init();                        /* the same memory types as the first core */
     lw(LAPIC_SVR, 0x100 | SPUR_VEC);       /* this core's APIC on */
     started = 1;
     u32 seen = job_gen;

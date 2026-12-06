@@ -27,6 +27,8 @@ blkdev_t *blk_get(int i);
  * partition, a vendor's recovery partition) are never chosen, so Am-Droid writes nothing to
  * them. A volume labelled AMDROID wins. Returns 0 and the disk and first sector. */
 int       blk_find_fat32(blkdev_t **dev, u64 *start, char label[12]);
+/* The same search on one disk, accepting only a volume with this label. Returns 0 and its first sector. */
+int       blk_find_volume_on(blkdev_t *d, const char *label, u64 *start);
 
 int ahci_init(void);
 int nvme_init(void);

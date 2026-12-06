@@ -21,6 +21,9 @@ ISO = out/amdroid.iso
 GFXMODE ?= $(shell sh tools/screen-fit.sh)
 
 # The kernel forces this exact mode on QEMU's VGA; keep it in sync with GFXMODE.
+# More modes for GRUB to try, in order, when GFXMODE is not on offer (the BIOS decides), and the mode of the safe-mode entry.
+GFXEXTRA ?=
+GFXSAFE ?= $(GFXMODE)
 GFX_W := $(word 1,$(subst x, ,$(GFXMODE)))
 GFX_H := $(word 2,$(subst x, ,$(GFXMODE)))
 CFLAGS += -DFB_W=$(GFX_W) -DFB_H=$(GFX_H)
@@ -79,6 +82,8 @@ HUSSER_CFLAGS = -std=gnu11 -ffreestanding -O2 -fno-stack-protector -fno-pie -mno
 C_SRCS = \
  src/kernel/main.c \
  src/kernel/idt.c \
+ src/kernel/bootguard.c \
+ src/kernel/cpuboost.c \
  src/kernel/memory/pmm.c \
  src/kernel/memory/heap.c \
  src/kernel/memory/vmm.c \
@@ -142,6 +147,7 @@ C_SRCS = \
  src/kernel/net/ieee80211.c \
  src/kernel/net/wpa_sm.c \
  src/kernel/net/ccmp.c \
+ src/kernel/net/wifi.c \
  src/kernel/net/net.c \
  src/kernel/net/tls.c \
  src/kernel/net/ident.c \
@@ -170,6 +176,15 @@ ASM_SRCS = \
  src/user/scribe/scribe_blob.asm
 
 OBJS = $(C_SRCS:.c=.o) $(ASM_SRCS:.asm=.o)
+
+# The Intel Wi-Fi firmware (the 6000 series: Ultimate-N 6300 and Advanced-N 6200) is Intel's file, kept out of the repository:
+# drop iwlwifi-6000-4.ucode (from linux-firmware) into firmware/ and it is built into the kernel; without it the OS still builds
+# and the Wi-Fi driver says "no firmware was built into this OS".
+IWL_FW = firmware/iwlwifi-6000-4.ucode
+ifneq ($(wildcard $(IWL_FW)),)
+OBJS += src/kernel/drivers/iwl_fw_blob.o
+src/kernel/drivers/iwl_fw_blob.o: $(IWL_FW)
+endif
 
 # RAM for the VM. 1G is enough for ultra mode (the browser's big caches and script heap).
 MEM ?= 1G
@@ -389,7 +404,7 @@ FORCE:
 $(ISO): $(KERNEL) grub.cfg
 	mkdir -p out/iso/boot/grub
 	cp $(KERNEL) out/iso/boot/amdroid.elf
-	sed 's/^set gfxpayload=.*/set gfxpayload=$(GFXMODE)/' grub.cfg > out/iso/boot/grub/grub.cfg
+	sed -e 's/^set gfxpayload=.*/set gfxpayload=$(GFXMODE)$(GFXEXTRA)/' -e 's/@SAFE@/$(GFXSAFE)/' grub.cfg > out/iso/boot/grub/grub.cfg
 	grub-mkrescue -o $(ISO) out/iso 2>/dev/null
 
 # The two shipped boots.
@@ -403,6 +418,12 @@ amdroid-desktop.iso:
 amdroid-touch.iso:
 	$(MAKE) out/amdroid.iso GFXMODE=600x800x32 PHONE=1
 	cp out/amdroid.iso out/amdroid-touch.iso
+
+# The Dell Latitude E6430 (1366x768 panel): the desktop build with fallback screen modes, and a safe mode at 1024x768.
+# See docs/dell-e6430.md.
+amdroid-e6430.iso:
+	$(MAKE) out/amdroid.iso GFXMODE=1366x768x32 GFXEXTRA=,1280x800x32,1024x768x32,auto GFXSAFE=1024x768x32,auto
+	cp out/amdroid.iso out/amdroid-e6430.iso
 
 # The touch build with no first-boot setup and no lock (for testing). Build it on its own, never in the
 # same make -j as amdroid-touch.iso or amdroid-desktop.iso: they share out/amdroid.iso.

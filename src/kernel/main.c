@@ -26,9 +26,12 @@
 #include "amdroid/smp.h"
 #include "amdroid/wireless.h"
 #include "amdroid/iwlwifi.h"
+#include "amdroid/wifi.h"
 #include "amdroid/nic.h"
 #include "amdroid/net.h"
 #include "amdroid/vmm.h"
+#include "amdroid/bootguard.h"
+#include "amdroid/cpuboost.h"
 
 int shell_run(void); /* returns the VT the user switched to */
 void shell_login(void);
@@ -49,6 +52,7 @@ static void parse_mb2(u32 magic, u32 mbi){
         u32 size = *(u32*)(p+4);
         if(size==0) break;
         if((type == 14 || type == 15) && (!mb_rsdp || type == 15)) mb_rsdp = p + 8;   /* ACPI 1.0 / 2.0+ RSDP */
+        if(type == 1) bg_cmdline((const char *)(p + 8));          /* the kernel command line (boot menu options) */
         if(type==8){ /* framebuffer tag */
             fb_addr = (void*)(u64)*(u64*)(p+8);
             fb_pitch = *(u32*)(p+16);
@@ -58,6 +62,32 @@ static void parse_mb2(u32 magic, u32 mbi){
         }
         p += (size+7)&~7;
     }
+}
+
+/* the guarded boot steps */
+static int step_acpi(void){ acpi_init(mb_rsdp); return 0; }
+static int step_smp(void){ smp_init(); return 0; }
+static int step_cpu(void){ return cpuboost(); }
+static int step_tpm(void){ return tpm_init(); }
+static int step_wifi(void){ return iwlwifi_probe(); }
+static int step_wifi_on(void){ return wifi_start(); }       /* a network is saved: the radio comes on with the machine */
+static int step_xhci(void){
+    extern int xhci_init(void);
+    int r = xhci_init();
+    if(!fat32_ready()) fat32_mount_usb_volume();       /* booted from a card in a USB reader, with no SD slot card: keep files on it */
+    return r;
+}
+static int step_net(void){
+    if(nic_init() == 0){
+        int how = net_init();
+        if(how >= 0){
+            u32 ip, gw; u8 m[6];
+            net_info(&ip, &gw, m);
+            console_printf("[net] up at %u.%u.%u.%u (%s)\n", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255,
+                           how == 0 ? "DHCP" : "static");
+        } else console_puts("[net] no address: no cable, or nothing answered DHCP (it keeps trying)\n");
+    }
+    return 0;
 }
 
 void kernel_main(u32 magic, u32 mbi){
@@ -80,24 +110,17 @@ void kernel_main(u32 magic, u32 mbi){
     keyboard_init();
     boot_log("[idt/pic/timer/kbd] ready\n");
 
+    bg_init();                         /* what the last boot left behind: steps to leave out this time */
+
     /* enable interrupts */
     __asm__ volatile("sti");
 
     /* vfs */
     vfs_init();
     boot_log("[vfs] ready\n");
-    acpi_init(mb_rsdp);               /* power off / reset / power button, and the CPU list */
-    smp_init();                       /* the other CPU cores, waiting for parallel jobs */
-    pci_init();                       /* before the disks: SATA and NVMe controllers are PCI devices */
-    blk_init();
-    tpm_init();                       /* TPM 1.2 / 2.0 on the TIS bus; no-op if there is none */
-    wireless_scan_pci();
-    iwlwifi_probe();                  /* Intel Wi-Fi (6000-series) foundation; no-op if not present */
-    if(fat32_init()==0) boot_log("[fat32] mounted\n");
-    else boot_log("[fat32] no disk\n");
-    fat32_autoformat_sd();        /* first boot: clear an unusable/full SD card */
 
-    /* framebuffer: on QEMU's VGA, set the screen size (FB_W x FB_H, from the
+    /* The screen comes up first, so everything after it can say what it is doing (a hung driver
+     * leaves its name on the screen, not a black one). On QEMU's VGA: set the screen size (FB_W x FB_H, from the
      * build's GFXMODE; defaults to 1920x1080). */
 #ifndef FB_W
 #define FB_W 1920
@@ -115,10 +138,12 @@ void kernel_main(u32 magic, u32 mbi){
     console_printf("[fb] addr=%p pitch=%u w=%u h=%u bpp=%u\n", fb_addr, fb_pitch, fb_w, fb_h, fb_bpp);
     if(fb_addr){
         /* don't draw into a framebuffer whose pages couldn't all be mapped */
-        if(vmm_map_region((u64)fb_addr, (u64)fb_addr, fb_w*fb_h*4 + 0x1000) != 0){
+        vmm_pat_init();             /* write-combining for the video memory: much faster redraws */
+        if(vmm_map_wc((u64)fb_addr, (u64)fb_addr, (u64)fb_pitch * fb_h + 0x1000) != 0){
             boot_log("[fb] framebuffer map failed (out of page tables)\n");
         } else {
             fb_init(fb_addr, fb_pitch, fb_w, fb_h, fb_bpp);
+            console_printf("[fb] video memory is %s\n", vmm_pat_ok() ? "write-combining" : "plain (no PAT)");
             if(fb_ready()){
                 fbcon_init();
                 console_printf("[fb] %ux%u %ubpp OK\n", fb_width(), fb_height(), fb_bpp);
@@ -130,6 +155,21 @@ void kernel_main(u32 magic, u32 mbi){
         boot_log("[fb] no framebuffer (text mode)\n");
     }
 
+    /* Each risky hardware step runs under the boot guard (bootguard.h): a fault or a hang in
+     * one gives that device up and the boot goes on without it. */
+    bg_run(BG_ACPI, step_acpi);       /* power off / reset / power button, and the CPU list */
+    bg_run(BG_CPU, step_cpu);         /* ask the CPU for its top speed (a BIOS may leave it slow) */
+    bg_run(BG_SMP, step_smp);         /* the other CPU cores, waiting for parallel jobs */
+    pci_init();                       /* before the disks: SATA and NVMe controllers are PCI devices */
+    blk_init();                       /* its drivers are guarded one by one */
+    bg_run(BG_TPM, step_tpm);         /* TPM 1.2 / 2.0 on the TIS bus; no-op if there is none */
+    wireless_scan_pci();
+    bg_run(BG_WIFI, step_wifi);       /* Intel Wi-Fi (6000-series) foundation; no-op if not present */
+    if(fat32_init()==0) boot_log("[fat32] mounted\n");
+    else boot_log("[fat32] no disk\n");
+    if(iwlwifi_state() >= 2 && wifi_boot_wanted()) bg_run(BG_WIFI, step_wifi_on);   /* joined later, by the desktop */
+    fat32_autoformat_sd();        /* first boot: clear an unusable/full SD card */
+
     /* scheduler */
     sched_init();
     boot_log("[sched] ready\n");
@@ -137,17 +177,8 @@ void kernel_main(u32 magic, u32 mbi){
     boot_log("\nType 'help' for commands.\n");
 
     if(ext2_mount() == 0) boot_log("[ext2] mounted on the secondary disk\n");
-    extern int xhci_init(void);
-    xhci_init();
-    if(nic_init() == 0){
-        int how = net_init();
-        if(how >= 0){
-            u32 ip, gw; u8 m[6];
-            net_info(&ip, &gw, m);
-            console_printf("[net] up at %u.%u.%u.%u (%s)\n", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255,
-                           how == 0 ? "DHCP" : "static");
-        }
-    }
+    bg_run(BG_XHCI, step_xhci);
+    bg_run(BG_NIC, step_net);
 
     /* telephony: binds its UDP ports now, so a call can come in before the Phone app has
      * ever been opened (it says "no service" by itself when there is no network) */
@@ -156,6 +187,8 @@ void kernel_main(u32 magic, u32 mbi){
     /* accounts: first boot creates root; then someone must log in. With a screen the boot
      * splash stays up (nothing here asks a question); the text console is for no-screen boots. */
     if(!fb_ready()) fbcon_set_active(1);
+    boot_status(0, -1);
+    boot_splash_end();
     boot_log("[boot] auth...\n");
     auth_init();
     boot_log("[boot] auth done\n");
@@ -166,6 +199,8 @@ void kernel_main(u32 magic, u32 mbi){
         boot_log("[boot] gui_login returned\n");
     }
     else shell_login();
+
+    bg_selftest_late();
 
     /* VT manager: each UI returns the VT the user asked for (1..9) */
     int current_vt = fb_ready() ? 1 : 2;

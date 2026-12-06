@@ -88,7 +88,7 @@ typedef struct {
     u8  aa[6], spa[6];           /* authenticator (AP/BSSID) and supplicant (own) MACs */
     u8  anonce[32], snonce[32];
     u8  ptk[48];                 /* KCK = ptk[0:16], KEK = ptk[16:32], TK = ptk[32:48] */
-    u8  gtk[32]; u32 gtk_len; int gtk_keyid;
+    u8  gtk[32]; u32 gtk_len; int gtk_keyid; u32 gtk_gen;   /* gtk_gen counts group-key installs */
     u8  replay[8];
     int state;
 } wpa_sm_t;
@@ -113,5 +113,10 @@ int ccmp_decrypt(const u8 tk[16], const u8 *hdr, u32 hlen, const u8 *in, u32 inl
 u32 ieee80211_build_auth(u8 *buf, u32 cap, const u8 bssid[6], const u8 sa[6]);
 u32 ieee80211_build_assoc_req(u8 *buf, u32 cap, const u8 bssid[6], const u8 sa[6],
                               const char *ssid, const u8 *rsn_ie, u32 rsn_len);
+/* The same for a real network: g5 = a 5 GHz AP (no 1-11 Mbit/s rates there), secure = the Privacy bit. */
+u32 ieee80211_build_assoc_req2(u8 *buf, u32 cap, const u8 bssid[6], const u8 sa[6],
+                               const char *ssid, const u8 *rsn_ie, u32 rsn_len, int g5, int secure);
+/* The RSN element this supplicant puts in its association request and in message 2 (CCMP, PSK). */
+const u8 *wpa_sta_rsn_ie(u32 *len);
 
 #endif

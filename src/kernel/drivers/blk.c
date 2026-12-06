@@ -1,5 +1,6 @@
 /* blk.c — the list of disks, partition tables (MBR, GPT) and choosing the FAT32 volume. */
 #include "amdroid/blk.h"
+#include "amdroid/bootguard.h"
 #include "amdroid/ata.h"
 #include "amdroid/console.h"
 #include "amdroid/heap.h"
@@ -41,16 +42,22 @@ static int ata_wr(void *c, u64 lba, u32 n, const void *buf){
 }
 static int ata_fl(void *c){ (void)c; return ata_flush(); }
 
-void blk_init(void){
+static int step_ide(void){
     if(ata_init() == 0){
         u64 size = ata_capacity();                     /* (the most LBA28 reaches, if it will not say) */
         blkdev_t d = { .name = "ata0", .model = "IDE disk", .sectors = size ? size : 0x0FFFFFFF,
                        .read = ata_rd, .write = ata_wr, .flush = ata_fl };
         blk_register(&d);
     }
-    ahci_init();
-    nvme_init();
-    sdhci_init();                 /* an SD card in a laptop's card reader is a disk too */
+    return 0;
+}
+
+void blk_init(void){
+    /* each driver is guarded on its own: a bad one is given up and the others still start */
+    bg_run(BG_IDE, step_ide);
+    bg_run(BG_AHCI, ahci_init);
+    bg_run(BG_NVME, nvme_init);
+    bg_run(BG_SDHCI, sdhci_init);  /* an SD card in a laptop's card reader is a disk too */
 }
 
 /* ---- finding a FAT32 volume ---- */
@@ -120,6 +127,14 @@ static void scan_disk(blkdev_t *d, cand_t *c, int *nc){
             c[*nc].d = d; c[*nc].lba = first; memcpy(c[*nc].label, label, 12); (*nc)++;
         }
     }
+}
+
+int blk_find_volume_on(blkdev_t *d, const char *label, u64 *start){
+    cand_t c[CAND_MAX];
+    int nc = 0;
+    scan_disk(d, c, &nc);
+    for(int i = 0; i < nc; i++) if(!strcmp(c[i].label, label)){ *start = c[i].lba; return 0; }
+    return -1;
 }
 
 int blk_find_fat32(blkdev_t **dev, u64 *start, char label[12]){

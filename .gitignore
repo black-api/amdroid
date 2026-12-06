@@ -1,6 +1,9 @@
 # private notes
 PROGRESS.md
 
+# Intel's Wi-Fi firmware: not ours to publish (see the Makefile, IWL_FW)
+firmware/
+
 # the OS's virtual disk (may hold account data)
 disk.img
 disk-*-backup.img

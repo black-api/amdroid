@@ -1,12 +1,17 @@
 #ifndef AMDROID_NET_H
 #define AMDROID_NET_H
 #include "amdroid/types.h"
+#include "amdroid/nic.h"
 
 /* IPv4 addresses are u32 in network order as bytes: 10.0.2.2 == 0x0A000202 (big-endian value). */
 #define IP(a,b,c,d) (((u32)(a) << 24) | ((u32)(b) << 16) | ((u32)(c) << 8) | (u32)(d))
 
 int  net_init(void);                              /* finds a NIC; DHCP for the address (0 = DHCP, 1 = static fallback) */
 int  net_up(void);
+void net_attach(nic_t *n);                        /* use this interface from now on (0 = the wired one); the address is asked for again */
+nic_t *net_nic(void);                             /* the interface the stack is using now */
+int  net_renew(void);                             /* ask for an address now: 0 up, -1 no answer, -2 no cable, -3 no card */
+void net_watch(void);                             /* about once a second: gets an address by itself when a cable shows up */
 void net_poll(void);                              /* handle frames that have arrived */
 int  net_ping(u32 ip, u32 timeout_ms, u32 *rtt_ms);
 void net_info(u32 *ip, u32 *gw, u8 mac[6]);

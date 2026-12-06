@@ -208,7 +208,7 @@ const char *tel_my_number(void){
 }
 const char *tel_service_text(void){
     int c = tel_caps();
-    if(!(c & TEL_CAP_NET)) return "No service - no network";
+    if(!(c & TEL_CAP_NET)) return "No service - no network (use the cable)";
     ui_copy(service, "AMTEL - ", sizeof service);
     if(!(c & TEL_CAP_ONLINE)){ ui_cat(service, amlink_text()); return service; }
     const char *m = tel_my_number();

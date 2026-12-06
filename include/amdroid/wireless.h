@@ -1,6 +1,6 @@
 #ifndef AMDROID_WIRELESS_H
 #define AMDROID_WIRELESS_H
-/* Wi-Fi and Bluetooth hardware that was found (there are no drivers for them yet). */
+/* Wi-Fi and Bluetooth hardware that was found (a Wi-Fi driver exists for the Intel 6000 series only; no Bluetooth driver yet). */
 #include "amdroid/types.h"
 void        wireless_scan_pci(void);               /* after pci_init */
 void        wireless_note_usb(u16 vid, u16 pid);   /* xhci: a USB Bluetooth adapter */

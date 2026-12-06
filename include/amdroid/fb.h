@@ -49,6 +49,7 @@ void fb_blit(const u32 *src);        /* the clipped part of a screen-sized pictu
 void fb_blit_fade(const u32 *a, const u32 *b, u32 y, u32 h, u32 t);
 void fb_scroll_up(u32 dy, u32 bg);   /* scroll the back buffer up by dy rows */
 
+u32  fb_bench(void);                              /* full-screen presents a second (about half a second of them) */
 void fb_swap(void);                              /* show the rows drawn since the last swap */
 void fb_present(u32 x, u32 y, u32 w, u32 h);     /* show one rectangle */
 const u32 *fb_backbuffer(void);                  /* what is drawn: width x height pixels, 0xRRGGBB */

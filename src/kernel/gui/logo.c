@@ -7,6 +7,8 @@
 #include "amdroid/font.h"
 #include "amdroid/heap.h"
 #include "amdroid/version.h"
+#include "amdroid/keyboard.h"
+#include "amdroid/timer.h"
 #include "string.h"
 
 #define SEG   32                 /* straight pieces per curve */
@@ -160,8 +162,11 @@ void logo_paint(u32 *dst, int dw, int dh, int x, int y, int size, int strength){
     if(dst) render(size, -1, to_buffer, &p);
 }
 
+static int splash_up;
+
 void boot_splash(void){
     if(!fb_ready()) return;
+    splash_up = 1;
     int w = (int)fb_width(), h = (int)fb_height();
     int s = (w < h ? w : h) / 4;
     if(s > 256) s = 256;
@@ -171,4 +176,69 @@ void boot_splash(void){
     ui_text((u32)(w - (int)ui_text_w(name, 3)) / 2, (u32)(h / 2 + 24), name, C_TEXT, 3);
     ui_text((u32)(w - (int)ui_text_w(ver, 1)) / 2, (u32)(h / 2 + 84), ver, C_DIM, 1);
     fb_swap();
+}
+
+void boot_splash_end(void){ splash_up = 0; }
+
+static void splash_lines(const char *a, const char *b, const char *c, int pct, u32 col){
+    int w = (int)fb_width(), h = (int)fb_height();
+    int y = h / 2 + 118;
+    fb_fill_rect(0, (u32)y, (u32)w, 110, 0x0E1215);
+    const char *l[3] = { a, b, c };
+    int yy = y;
+    for(int i = 0; i < 3; i++){
+        if(!l[i] || !l[i][0]) continue;
+        ui_text((u32)(w - (int)ui_text_w(l[i], 1)) / 2, (u32)yy, l[i], i == 0 ? col : C_DIM, 1);
+        yy += 20;
+    }
+    if(pct >= 0){
+        int bw = 260, bx = (w - bw) / 2, by = yy + 6;
+        fb_fill_rect((u32)bx, (u32)by, (u32)bw, 6, 0x232C32);
+        fb_fill_rect((u32)bx, (u32)by, (u32)(bw * (pct > 100 ? 100 : pct) / 100), 6, C_GOOD);
+    }
+    fb_swap();
+}
+
+void boot_status(const char *msg, int pct){
+    if(!splash_up || !fb_ready()) return;
+    splash_lines(msg, 0, 0, pct, C_MUTED);
+}
+
+int boot_ask(const char *l1, const char *l2, const char *l3, int secs, int def){
+    if(!fb_ready()) return def;
+    u64 t0 = timer_ticks();
+    int last = -1;
+    while(keyboard_getchar() >= 0) {}                       /* drop what was typed before the question */
+    for(;;){
+        int left = secs - (int)((timer_ticks() - t0) / 100);
+        if(left <= 0) return def;
+        if(left != last){
+            last = left;
+            char t[64], d = def ? 'Y' : 'N';
+            int n = 0;
+            const char *p = "Enter or Y = yes, Esc or N = no. Nothing in ";
+            while(*p) t[n++] = *p++;
+            if(left >= 10) t[n++] = (char)('0' + left / 10);
+            t[n++] = (char)('0' + left % 10);
+            p = " s = ";
+            while(*p) t[n++] = *p++;
+            t[n++] = d; t[n] = 0;
+            const char *lines[3] = { l1, l2, l3 };
+            int w = (int)fb_width(), h = (int)fb_height();
+            int y = h / 2 + 118;
+            fb_fill_rect(0, (u32)y, (u32)w, 130, 0x0E1215);
+            int yy = y;
+            for(int i = 0; i < 3; i++){
+                if(!lines[i]) continue;
+                ui_text((u32)(w - (int)ui_text_w(lines[i], 1)) / 2, (u32)yy, lines[i], i == 0 ? C_WARN : C_MUTED, 1);
+                yy += 20;
+            }
+            ui_text((u32)(w - (int)ui_text_w(t, 1)) / 2, (u32)(yy + 8), t, C_TEXT, 1);
+            fb_swap();
+        }
+        int c = keyboard_getchar();
+        if(c == '\n' || c == '\r' || c == 'y' || c == 'Y') return 1;
+        if(c == 27 || c == 'n' || c == 'N') return 0;
+        __asm__ volatile("hlt");
+    }
 }

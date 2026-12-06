@@ -71,10 +71,10 @@ int vm_map_user(u64 cr3, u64 virt, u64 phys, u64 flags){
 }
 
 u64 vm_alloc_user_page(u64 cr3, u64 virt){
-    u64 p = (u64)(unsigned long)pmm_alloc_page();
+    u64 p = pmm_alloc_user_page();           /* may be in 1..2 GB: reach it with pmm_phys_ptr() */
     if(!p) return 0;
-    memset((void*)(unsigned long)p, 0, 4096);
-    if(vm_map_user(cr3, virt, p, PTE_W | PTE_U) != 0) return 0;
+    memset(pmm_phys_ptr(p), 0, 4096);
+    if(vm_map_user(cr3, virt, p, PTE_W | PTE_U) != 0){ pmm_free_page((void*)(unsigned long)p); return 0; }
     return p;
 }
 
@@ -166,7 +166,7 @@ int vm_copy_to_user(u64 cr3, u64 va, const void *src, u64 len){
         u64 off = va & 0xFFF;
         u64 n = 4096 - off;
         if(n > len) n = len;
-        memcpy((void*)(unsigned long)(page + off), s, (size_t)n);
+        memcpy(pmm_phys_ptr(page + off), s, (size_t)n);
         s += n; va += n; len -= n;
     }
     return 0;
@@ -181,7 +181,7 @@ int vm_copy_from_user(u64 cr3, u64 va, void *dst, u64 len){
         u64 off = va & 0xFFF;
         u64 n = 4096 - off;
         if(n > len) n = len;
-        memcpy(d, (void*)(unsigned long)(page + off), (size_t)n);
+        memcpy(d, pmm_phys_ptr(page + off), (size_t)n);
         d += n; va += n; len -= n;
     }
     return 0;
@@ -196,5 +196,5 @@ void vm_map_trampoline(u64 cr3){
         0xEB, 0xFE                                  /* jmp . */
     };
     u64 p = vm_alloc_user_page(cr3, VM_SIG_TRAMPOLINE);
-    if(p) memcpy((void*)(unsigned long)p, code, sizeof code);
+    if(p) memcpy(pmm_phys_ptr(p), code, sizeof code);
 }

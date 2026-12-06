@@ -105,6 +105,26 @@ u32 ieee80211_build_assoc_req(u8 *b, u32 cap, const u8 bssid[6], const u8 sa[6],
     return p;
 }
 
+u32 ieee80211_build_assoc_req2(u8 *b, u32 cap, const u8 bssid[6], const u8 sa[6],
+                               const char *ssid, const u8 *rsn_ie, u32 rsn_len, int g5, int secure){
+    static const u8 r24[] = { 0x82,0x84,0x8b,0x96,0x0c,0x12,0x18,0x24 }, x24[] = { 0x30,0x48,0x60,0x6c };   /* 1 2 5.5 11 6 9 12 18 + 24 36 48 54 */
+    static const u8 r5[]  = { 0x8c,0x12,0x98,0x24,0xb0,0x48,0x60,0x6c };                                      /* 6 9 12 18 24 36 48 54 */
+    u32 sl = slen(ssid); if(sl > 32) sl = 32;
+    u32 need = 24 + 4 + (2 + sl) + (2 + 8) + (g5 ? 0 : 2 + 4) + rsn_len;
+    if(need > cap) return 0;
+    mset(b, 0, 24);
+    b[0] = 0x00;
+    mcpy(b + 4, bssid, 6); mcpy(b + 10, sa, 6); mcpy(b + 16, bssid, 6);
+    u32 p = 24;
+    b[p++] = (u8)(0x01 | (secure ? 0x10 : 0)); b[p++] = 0x00;       /* capability: ESS, and Privacy for a protected network */
+    b[p++] = 0x0a; b[p++] = 0x00;                                    /* listen interval 10 */
+    b[p++] = IE_SSID; b[p++] = (u8)sl; mcpy(b + p, ssid, sl); p += sl;
+    b[p++] = IE_RATES; b[p++] = 8; mcpy(b + p, g5 ? r5 : r24, 8); p += 8;
+    if(!g5){ b[p++] = 50; b[p++] = 4; mcpy(b + p, x24, 4); p += 4; }
+    if(rsn_ie && rsn_len){ mcpy(b + p, rsn_ie, rsn_len); p += rsn_len; }
+    return p;
+}
+
 u32 eapol_key_build(u8 *out, u32 cap, u16 key_info, u16 key_len, const u8 replay[8],
                     const u8 nonce[32], const u8 *key_data, u16 data_len){
     u32 need = 99u + data_len;

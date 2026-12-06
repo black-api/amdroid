@@ -1,21 +1,28 @@
 /* Network: the address details of the network card, and a ping test to the gateway. */
 #include "amdroid/ui.h"
 #include "amdroid/net.h"
+#include "amdroid/nic.h"
 #include "amdroid/wireless.h"
+#include "amdroid/iwlwifi.h"
+#include "amdroid/wifi.h"
 
 static char ping_result[48] = "";
 static int ping_ok = 0;
 
 static rect_t ping_btn(rect_t b){ return (rect_t){ b.x, b.y + 5 * 40 + 20, 260, 44 }; }
 
-/* Wi-Fi and Bluetooth: what was found, and that it has no driver yet */
+/* Wi-Fi and Bluetooth: what was found, and whether there is a driver for it */
 static void wireless_rows(rect_t b, u32 y){
     const char *w = wireless_wifi(), *t = wireless_bt();
     char line[96];
     ui_text(b.x, y, "Wi-Fi", C_MUTED, UI_SCALE);
-    if(w[0]){ ui_copy(line, w, sizeof line); ui_cat(line, " - no driver yet"); }
+    int ws = iwlwifi_state();
+    if(w[0]){
+        ui_copy(line, w, sizeof line);
+        ui_cat(line, ws >= 3 ? " - on (see Settings > Network)" : ws == 2 ? " - off (Settings > Network)" : " - no driver for this card");
+    }
     else ui_copy(line, "No Wi-Fi card found", sizeof line);
-    ui_text(b.x + 200, y, line, w[0] ? C_WARN : C_DIM, 1);
+    ui_text(b.x + 200, y, line, w[0] ? (ws >= 2 ? C_DIM : C_WARN) : C_DIM, 1);
     y += 40;
     ui_text(b.x, y, "Bluetooth", C_MUTED, UI_SCALE);
     if(t[0]){ ui_copy(line, t, sizeof line); ui_cat(line, " - no driver yet"); }
@@ -53,7 +60,14 @@ static void row(rect_t b, int i, const char *label, const char *value, u32 col){
 static void n_draw(rect_t b, int focused){
     (void)focused;
     if(!net_up()){
-        ui_text(b.x, b.y, "No wired network connection.", C_WARN, UI_SCALE);
+        nic_t *card = nic_get();
+        int wst = wifi_state();
+        ui_text(b.x, b.y, "Not connected to a network.", C_WARN, UI_SCALE);
+        if(wst == WS_UP || wst == WS_JOINING) ui_text(b.x, b.y + 30, "Wi-Fi is connected, waiting for an address from the router...", C_DIM, 1);
+        else if(!card && wst < WS_READY) ui_text(b.x, b.y + 30, wst == WS_OFF ? "Switch Wi-Fi on in Settings > Network." : "No network card found.", C_DIM, 1);
+        else if(!card) ui_text(b.x, b.y + 30, "Join a Wi-Fi network in Settings > Network.", C_DIM, 1);
+        else if(card->link && !card->link()) ui_text(b.x, b.y + 30, wst >= WS_READY ? "Plug in the cable, or join a Wi-Fi network in Settings > Network." : "Plug in the network cable: the address comes by itself.", C_DIM, 1);
+        else ui_text(b.x, b.y + 30, "Connected, waiting for an address from the network...", C_DIM, 1);
         wireless_rows(b, b.y + 60);
         return;
     }

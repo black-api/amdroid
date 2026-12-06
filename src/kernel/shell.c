@@ -1,6 +1,14 @@
 #include "amdroid/version.h"
 #include "amdroid/console.h"
 #include "amdroid/amd.h"
+#include "amdroid/bootguard.h"
+#include "amdroid/cpuboost.h"
+#include "amdroid/mouse.h"
+#include "amdroid/fb.h"
+#include "amdroid/ui.h"
+#include "amdroid/iwlwifi.h"
+#include "amdroid/wifi.h"
+#include "amdroid/vmm.h"
 #include "amdroid/scribe.h"
 #include "amdroid/heap.h"
 #include "amdroid/vga.h"
@@ -57,7 +65,7 @@ static int hist_idx = 0;       /* while browsing: index into hist, hist_n = the 
 
 static const char *cmd_names[] = {
     "help", "ls", "cat", "echo", "pwd", "free", "uptime", "clear", "uname", "reboot", "shutdown",
-    "diskls", "diskcat", "fuss", "gui", "userdemo", "run", "ps", "kill", "date", "hussertest", "pkg", "tpm", "ident", "amtel", "amd", "lockreset", 0
+    "diskls", "diskcat", "fuss", "gui", "userdemo", "run", "ps", "kill", "date", "hussertest", "pkg", "tpm", "ident", "amtel", "amd", "lockreset", "hw", "dmesg", "dhcp", "ifconfig", "wifi", 0
 };
 
 /* Redraws the input line after the cursor's old place. Backspace moves the
@@ -367,6 +375,7 @@ static void cmd_help(void){
     console_puts("  cat <file>  - print file\n");
     console_puts("  echo <text> - print text\n");
     console_puts("  pwd         - print working dir\n");
+    console_puts("  hw          - hardware that started, what the boot guard left out (hw retry), speed numbers (hw perf)\n");
     console_puts("  free        - memory info\n");
     console_puts("  memtest     - write and check every free page of RAM\n");
     console_puts("  cpus        - CPU cores, and a quick parallel speed test\n");
@@ -404,6 +413,9 @@ static void cmd_help(void){
     console_puts("  ifconfig    - show the network interface\n");
     console_puts("  ping <ip>   - ICMP echo\n");
     console_puts("  wget <host> <port> [/path] - HTTP GET over TCP\n");
+    console_puts("  dhcp - ask the network for an address now\n");
+    console_puts("  wifi [up|off|scan|list|connect|disconnect|forget|saved|log] - Wi-Fi: type wifi for the state and the commands (wifi log: what the last join did)\n");
+    console_puts("  dmesg [text] - the boot messages (last 40 lines, or those with the text)\n");
     console_puts("  dig <name> [server [port]] - DNS lookup\n");
     console_puts("  listen <port> - accept one TCP connection and echo it\n");
     console_puts("  lspci       - list PCI devices\n");
@@ -551,6 +563,128 @@ static void cmd_dictate(const char *arg){
     console_printf("> %s\n", r ? text : "(no speech)");
 }
 
+
+/* ---- wifi: the Wi-Fi card from the shell ---- */
+/* splits "word", "two words" and word into up to max pieces, in place */
+static int wifi_words(char *s, char **v, int max){
+    int n = 0;
+    while(*s && n < max){
+        while(*s == ' ') s++;
+        if(!*s) break;
+        if(*s == '"'){ v[n++] = ++s; while(*s && *s != '"') s++; if(*s) *s++ = 0; }
+        else { v[n++] = s; while(*s && *s != ' ') s++; if(*s) *s++ = 0; }
+    }
+    return n;
+}
+static const char *wifi_sec_name(int sec){ return sec == WIFI_SEC_OPEN ? "open" : sec == WIFI_SEC_WPA2 ? "WPA2" : "other"; }
+static void wifi_print_nets(void){
+    static wifi_net_t l[WIFI_MAX_NETS];
+    int n = wifi_nets(l, WIFI_MAX_NETS);
+    if(!n){ console_puts("no networks heard (wifi scan)\n"); return; }
+    for(int i = 0; i < n; i++)
+        console_printf("%2d  %4d dBm  %s ch %-3u %-5s %s%s\n", i + 1, l[i].rssi, l[i].g5 ? "5G  " : "2.4G", l[i].chan, wifi_sec_name(l[i].sec),
+                       l[i].ssid, l[i].saved ? "  [saved]" : l[i].sec == WIFI_SEC_OTHER ? "  [cannot join]" : "");
+}
+static void wifi_wait_scan(void){
+    for(u64 end = timer_ticks() + 1500; wifi_scanning() && timer_ticks() < end; ){ wifi_tick(); timer_sleep(20); }
+}
+/* wifi log: what happened in the last join, for a photo: only the [wifi] and [iwl] lines since the last "Joining <name>..." (at most 36) */
+static int has_text(const char *s, u32 n, const char *t){
+    u32 tl = (u32)strlen(t);
+    for(u32 k = 0; k + tl <= n; k++) if(!strncmp(s + k, t, tl)) return 1;
+    return 0;
+}
+static void wifi_print_log(void){
+    static char h[24577];
+    u32 n = console_history(h, 24576);
+    h[n] = 0;
+    u32 start = n; int found = 0;
+    for(u32 i = 0, s = 0; i <= n; i++){
+        if(i == n || h[i] == '\n'){
+            if(i > s && has_text(h + s, i - s, "[wifi] Joining ") && !has_text(h + s, i - s, "checking the password") && !has_text(h + s, i - s, "once more")){ start = s; found = 1; }
+            s = i + 1;
+        }
+    }
+    if(!found){ console_puts("no join yet: type  wifi connect NUMBER password  first\n"); return; }
+    int total = 0;
+    for(int pass = 0; pass < 2; pass++){
+        int skip = total > 36 ? total - 36 : 0, idx = 0;
+        for(u32 i = start, s = start; i <= n; i++){
+            if(i == n || h[i] == '\n'){
+                if(i > s && (!strncmp(h + s, "[wifi]", 6) || !strncmp(h + s, "[iwl]", 5))){
+                    if(pass == 0) total++;
+                    else if(idx++ >= skip){ h[i] = 0; console_puts(h + s); console_puts("\n"); }
+                }
+                s = i + 1;
+            }
+        }
+    }
+}
+static void cmd_wifi(char *arg){
+    char *v[3]; int n = wifi_words(arg, v, 3);
+    const char *sub = n ? v[0] : "";
+    if(strcmp(sub, "up") == 0 || strcmp(sub, "on") == 0){
+        console_puts("starting the Wi-Fi radio (loads the firmware; a few seconds)...\n");
+        int force = n > 1 && strcmp(v[1], "force") == 0;
+        if(force) iwlwifi_force(1);                                  /* the switch reads off - try anyway */
+        wifi_start(); console_printf("%s\n", wifi_text());
+        if(force) iwlwifi_force(0);
+    } else if(strcmp(sub, "off") == 0){
+        wifi_stop(); console_printf("%s\n", wifi_text());
+    } else if(strcmp(sub, "scan") == 0 || strcmp(sub, "list") == 0){
+        if(wifi_state() == WS_OFF){ console_puts("starting the Wi-Fi radio...\n"); wifi_start(); }
+        if(wifi_state() == WS_NONE || wifi_state() == WS_OFF){ console_printf("%s\n", wifi_text()); return; }
+        if(sub[0] == 's'){ console_puts("looking for networks...\n"); wifi_scan(); wifi_wait_scan(); }
+        wifi_print_nets();
+    } else if(strcmp(sub, "connect") == 0){
+        if(n < 2){ console_puts("usage: wifi connect NUMBER [password]   (the number from wifi scan)\n   or: wifi connect \"network name\" [password]\n"); return; }
+        if(wifi_state() == WS_OFF) wifi_start();
+        static char nm[33];
+        wifi_resolve(v[1], nm);                                      /* a list number or the start of the name is enough */
+        v[1] = nm;
+        if(wifi_state() == WS_READY){
+            static wifi_net_t l[WIFI_MAX_NETS];
+            int c = wifi_nets(l, WIFI_MAX_NETS), seen = 0;
+            for(int i = 0; i < c; i++) if(strcmp(l[i].ssid, v[1]) == 0) seen = 1;
+            if(!seen){ console_puts("looking for the network...\n"); wifi_scan(); wifi_wait_scan(); }
+        }
+        int r = wifi_connect(v[1], n > 2 ? v[2] : 0);
+        if(r == -2){ console_printf("%s needs a password: wifi connect \"%s\" <password>\n", v[1], v[1]); return; }
+        if(r != 0){ console_printf("%s\n", wifi_text()); return; }
+        for(u64 end = timer_ticks() + 1800; wifi_state() == WS_JOINING && timer_ticks() < end; ){ wifi_tick(); timer_sleep(20); }
+        console_printf("%s\n", wifi_text());
+        if(wifi_state() == WS_UP && !net_up()){
+            console_puts("asking for an address...\n");
+            int d = net_renew();
+            console_puts(d == 0 ? "got an address (ifconfig)\n" : "no address from the router (dhcp to try again)\n");
+        }
+    } else if(strcmp(sub, "log") == 0){
+        wifi_print_log();
+    } else if(strcmp(sub, "disconnect") == 0){
+        wifi_disconnect(); console_printf("%s\n", wifi_text());
+    } else if(strcmp(sub, "forget") == 0){
+        if(n < 2){ console_puts("usage: wifi forget \"network name\"\n"); return; }
+        wifi_forget(v[1]); console_printf("%s is no longer saved\n", v[1]);
+    } else if(strcmp(sub, "saved") == 0){
+        int c = wifi_saved_count();
+        if(!c) console_puts("no saved networks\n");
+        for(int i = 0; i < c; i++) console_printf("  %s\n", wifi_saved_name(i));
+    } else {
+        iwlwifi_status();
+        int st = wifi_state();
+        if(st == WS_OFF) console_puts("  wifi up   - switch the radio on (loads the firmware, a few seconds)\n");
+        if(st >= WS_READY){
+            console_printf("  %s\n", wifi_text());
+            if(st == WS_UP){
+                u32 ip, gw; u8 mac[6]; net_info(&ip, &gw, mac);
+                console_printf("  joined %s  signal %d dBm  link %d Mbit/s  address %u.%u.%u.%u\n", wifi_ssid(), wifi_rssi(), wifi_rate(),
+                               ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
+            }
+            console_puts("  wifi scan | list | connect NUMBER [password] | disconnect | forget \"name\" | saved | off | log\n");
+        }
+    }
+}
+
 /* Runs the text shell until a VT switch is requested. Returns that VT (1..9). */
 /* Runs one command line (the shell's own loop, and the debug bridge, use it). The line is edited in place. */
 void shell_exec(char *line){
@@ -619,6 +753,32 @@ void shell_exec(char *line){
         }
         else if(strcmp(cmd,"free")==0) console_printf("total pages: %llu free: %llu\n",
             (unsigned long long)pmm_total_pages(), (unsigned long long)pmm_free_pages());
+        else if(strcmp(cmd,"hw")==0){
+            /* the boot guard: which hardware started, which was left out, and why */
+            if(strcmp(arg,"retry")==0){
+                bg_retry_all();
+                console_puts("Forgot what was left out. Restart (reboot) to try everything again.\n");
+            } else if(strcmp(arg,"perf")==0){
+                u32 irq, pkt, drop;
+                mouse_stats(&irq, &pkt, &drop);
+                long raw, acc; mouse_sums(&raw, &acc);
+                console_printf("mouse: %u interrupts, %u packets, %u bytes dropped; sideways %ld counts moved %ld pixels\n", irq, pkt, drop, raw, acc);
+                { ui_perf_t pf; ui_perf(&pf);
+                  console_printf("desktop, in the last second it ran: %u turns, %u redraws of %u us on average (slowest %u us), %u.%u screens repainted\n",
+                                 pf.loops, pf.redraws, pf.avg_us, pf.max_us, pf.screen_tenths / 10, pf.screen_tenths % 10); }
+                console_printf("screen: %u full-screen redraws a second (%s video memory)\n", fb_bench(), vmm_pat_ok() ? "write-combining" : "plain");
+                console_printf("memory: %llu MB free of %llu MB; %llu MB of that only for programs\n",
+                    (unsigned long long)(pmm_free_pages() * 4096 / 1048576), (unsigned long long)(pmm_total_pages() * 4096 / 1048576),
+                    (unsigned long long)(pmm_user_pool_free() * 4096 / 1048576));
+            } else {
+                static char rep[512];
+                bg_report(rep, sizeof rep);
+                console_puts(rep);
+                cpuboost_report(rep, sizeof rep);
+                console_puts(rep);
+                console_puts("hw retry   try all hardware again at the next start\nhw perf    mouse, screen speed and memory numbers\n");
+            }
+        }
         else if(strcmp(cmd,"uptime")==0) console_printf("ticks: %llu\n", (unsigned long long)timer_ticks());
         else if(strcmp(cmd,"clear")==0) vga_clear();
         else if(strcmp(cmd,"uname")==0) console_puts("am-droid " AMDROID_VERSION " x86_64\n");
@@ -665,13 +825,18 @@ void shell_exec(char *line){
         }
         else if(strcmp(cmd,"ifconfig")==0){
             extern const char *wireless_wifi(void); extern const char *wireless_bt(void);
-            if(wireless_wifi()[0]) console_printf("wifi: %s (no driver yet)\n", wireless_wifi());
+            if(wireless_wifi()[0]) console_printf("wifi: %s (%s)\n", wireless_wifi(), iwlwifi_state() >= 3 ? wifi_text() : iwlwifi_state() == 2 ? "driver ready: type wifi" : "no driver for this card");
             if(wireless_bt()[0]) console_printf("bluetooth: %s (no driver yet)\n", wireless_bt());
-            if(!net_up()) console_puts("no network card\n");
+            if(!net_up()){
+                nic_t *n = nic_get();
+                if(!n) console_puts("no network card\n");
+                else console_printf("%s  link %s  - no address yet%s\n", n->name, !n->link ? "?" : n->link() ? "up" : "down",
+                                    n->link && !n->link() ? " (plug in the network cable)" : " (try: dhcp)");
+            }
             else {
                 u32 ip, gw; u8 mac[6];
                 net_info(&ip, &gw, mac);
-                nic_t *n = nic_get();
+                nic_t *n = net_nic() ? net_nic() : nic_get();
                 console_printf("%s  mac %02x:%02x:%02x:%02x:%02x:%02x  link %s\n", n->name,
                                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
                                !n->link ? "?" : n->link() ? "up" : "down");
@@ -681,6 +846,43 @@ void shell_exec(char *line){
                                gw >> 24, (gw >> 16) & 255, (gw >> 8) & 255, gw & 255,
                                dns >> 24, (dns >> 16) & 255, (dns >> 8) & 255, dns & 255);
             }
+        }
+        else if(strcmp(cmd,"dmesg")==0){
+            /* dmesg [text] : the boot messages (the last 40 lines, or the last 40 lines that contain the text) */
+            static char hist[24577];
+            u32 n = console_history(hist, 24576);
+            hist[n] = 0;
+            const char *want = (arg && *arg) ? arg : 0;
+            u32 wl = want ? (u32)strlen(want) : 0;
+            int total = 0;
+            for(u32 i = 0, s = 0; i <= n; i++){
+                if(i == n || hist[i] == '\n'){
+                    int hit = !want;
+                    if(want) for(u32 k = s; k + wl <= i; k++) if(!strncmp(hist + k, want, wl)){ hit = 1; break; }
+                    if(hit && i > s) total++;
+                    s = i + 1;
+                }
+            }
+            int skip = total > 40 ? total - 40 : 0, idx = 0;
+            for(u32 i = 0, s = 0; i <= n; i++){
+                if(i == n || hist[i] == '\n'){
+                    int hit = !want;
+                    if(want) for(u32 k = s; k + wl <= i; k++) if(!strncmp(hist + k, want, wl)){ hit = 1; break; }
+                    if(hit && i > s){
+                        if(idx++ >= skip){ hist[i] = 0; console_puts(hist + s); console_puts("\n"); }
+                    }
+                    s = i + 1;
+                }
+            }
+            if(!total) console_puts("(nothing)\n");
+        }
+        else if(strcmp(cmd,"wifi")==0) cmd_wifi(arg);
+        else if(strcmp(cmd,"dhcp")==0){
+            int r = net_renew();
+            if(r == 0) console_puts("dhcp: got an address (see ifconfig)\n");
+            else if(r == -2) console_puts("dhcp: no cable (the network port shows no link)\n");
+            else if(r == -3) console_puts("dhcp: no network card\n");
+            else console_puts("dhcp: connected, but nothing handed out an address\n");
         }
         else if(strcmp(cmd,"ping")==0){
             u32 ip = 0;

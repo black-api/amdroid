@@ -10,11 +10,30 @@ static int strlen_k(const char *s){ int n = 0; while(s[n]) n++; return n; }
 void console_init(void){ serial_init(); vga_init(); }
 
 static void (*capture)(char);
-void console_capture(void (*sink)(char)){ capture = sink; }
+static int capture_log;                 /* the capture also keeps the log ring and the serial port (the desktop Terminal) */
+void console_capture(void (*sink)(char)){ capture = sink; capture_log = 0; }
+void console_capture_logged(void (*sink)(char)){ capture = sink; capture_log = sink != 0; }
+
+/* Everything printed since boot (the last 24 KB), for `dmesg`: on a machine without a serial port this is the only way to see
+ * what the drivers said while the splash screen was up. */
+#define LOG_SIZE 24576
+static char logring[LOG_SIZE];
+static u32  loghead;                    /* next write; total written, mod nothing (wraps the buffer by modulo) */
+static u32  logfull;
+u32 console_history(char *dst, u32 cap){
+    u32 have = logfull ? LOG_SIZE : loghead;
+    if(cap > have) cap = have;
+    u32 start = (loghead + LOG_SIZE - cap) % LOG_SIZE;
+    for(u32 i = 0; i < cap; i++) dst[i] = logring[(start + i) % LOG_SIZE];
+    return cap;
+}
 
 static void console_emit(char c){
-    if(capture){ capture(c); return; }
+    if(capture && !capture_log){ capture(c); return; }
+    logring[loghead++] = c;
+    if(loghead == LOG_SIZE){ loghead = 0; logfull = 1; }
     serial_putc(c);
+    if(capture){ capture(c); return; }
     vga_putc(c);
     fbcon_putc(c);
 }

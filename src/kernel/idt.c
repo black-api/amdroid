@@ -3,11 +3,13 @@
 #include "amdroid/types.h"
 #include "amdroid/timer.h"
 #include "amdroid/keyboard.h"
+#include "amdroid/mouse.h"
 #include "amdroid/gdt.h"
 #include "amdroid/sched.h"
 #include "amdroid/syscall.h"
 #include "amdroid/vm.h"
 #include "amdroid/serial.h"
+#include "amdroid/bootguard.h"
 
 struct idt_entry {
     u16 offset_low;
@@ -119,10 +121,14 @@ u64 *isr_handler(u64 *frame){
     switch(vec){
         case 32:
             timer_tick();
+            if(bg_watchdog(frame)) break;           /* a guarded start-up step ran too long: leave it */
             next = sched_preempt(frame);
             break;
         case 33:
             keyboard_irq();
+            break;
+        case 44:
+            mouse_irq();                            /* the PS/2 mouse or touchpad: read at once, not once a frame */
             break;
         case 128:
             next = syscall_dispatch(frame);
@@ -162,10 +168,23 @@ u64 *isr_handler(u64 *frame){
                 break;
             }
             if(vec == 14 && vm_demand(vm_read_cr3(), cr2)) break;     /* the kernel touched a user heap page first (a system call) */
+            if(bg_recover(frame, vec)) break;                          /* inside a guarded step: give the step up */
             kfault_report(vec, frame[17], cr2);                        /* serial-only, re-entrant-safe */
-            for(;;) __asm__ volatile("cli; hlt");
+            bg_crash(vec, frame[16], frame[17], cr2);                  /* the crash screen, then a restart */
         }
         default:
+            /* the other CPU exceptions (divide error, invalid opcode, double fault, ...) used to fall through and
+             * re-run the same instruction for ever: a frozen screen. Now they end the process or stop with a screen. */
+            if(vec < 32 && vec != 1 && vec != 2 && vec != 3){
+                if(from_user){
+                    console_printf("[proc %d] killed: exception %d at rip=%p\n", proc_current(), (int)vec, (void *)frame[17]);
+                    next = proc_exit(frame, -1);
+                    break;
+                }
+                if(bg_recover(frame, vec)) break;
+                kfault_report(vec, frame[17], 0);
+                bg_crash(vec, frame[16], frame[17], 0);
+            }
             break;
     }
     return next;

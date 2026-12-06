@@ -17,6 +17,9 @@ int fat32_delete_path(const char *path);
 int fat32_mkdir(const char *path);
 int fat32_list_path(const char *path, void (*cb)(const char *name, int is_dir, u32 size));
 int fat32_mount_usb(void);     /* use the FAT32 file system on the USB disk */
+/* When nothing else holds the volume: use a FAT32 volume labelled AMDROID on the USB disk (a card in a USB reader that
+ * the machine booted from can keep its settings there). 0 when mounted. */
+int fat32_mount_usb_volume(void);
 int fat32_mount_boot(void);    /* back to the boot disk */
 int fat32_on_usb(void);
 int fat32_recover(void);     /* frees clusters that no file uses (after a crash); count or -1 */

@@ -124,6 +124,7 @@ void keyboard_inject(int c){
 
 int keyboard_has_input(void){
     if(keyboard_poll_hook) keyboard_poll_hook();
+    mouse_drain();                       /* a waiting mouse byte would hold the keyboard's next one back */
     return kb_head != kb_tail;
 }
 int keyboard_getchar(void){

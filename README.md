@@ -111,6 +111,10 @@ view before pushing.
 
 ## Run on real hardware
 
+For the Dell Latitude E6430 (1366x768, 2 GB, SD card) there is a ready-made build and set-up
+script: see [docs/dell-e6430.md](docs/dell-e6430.md) (`make amdroid-e6430.iso`, `tools/dell/`).
+A part of the hardware that fails to start is left out instead of stopping the boot.
+
 1. Build the ISO: `make`
 2. Write to USB stick (replace /dev/sdX with your USB device):
    ```sh

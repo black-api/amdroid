@@ -42,7 +42,7 @@ void wireless_scan_pci(void){
                       (d->class_code == 0x0D && (d->subclass == 0x20 || d->subclass == 0x21 || d->subclass == 0x80));
         if(is_wifi && !wifi[0]){
             describe(wifi, sizeof wifi, d->vendor, d->device);
-            console_printf("[wifi] found %s: no driver yet (use Ethernet)\n", wifi);
+            console_printf("[wifi] found %s\n", wifi);
         }
     }
 }

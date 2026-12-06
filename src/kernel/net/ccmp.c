@@ -1,15 +1,18 @@
 /* ccmp.c — CCMP (AES-CCM) data encapsulation for 802.11i (Milestone 5). Builds the CCMP nonce and
  * AAD from the MAC header per the standard (the field masking follows Linux mac80211) and uses the
- * RFC-3610 AES-CCM from M1 (verified). Handles the common 3-address, non-QoS data frame; QoS/4-addr
- * is a later addition. The TK is ptk[32:48] from the 4-way handshake. */
+ * RFC-3610 AES-CCM from M1 (verified). Handles the 3-address data frame, QoS or not; 4-address frames
+ * are not used by a station. The TK is ptk[32:48] from the 4-way handshake. */
 #include "amdroid/ieee80211.h"
 #include "amdroid/wpacrypto.h"
 
 static void mcpy(void *d, const void *s, u32 n){ u8 *a = d; const u8 *b = s; while(n--) *a++ = *b++; }
 
-/* Nonce (13) = flags || A2 || PN(MSB-first); flags = 0 for a non-QoS, non-mgmt frame. */
+/* a QoS data frame has a 2-byte QoS control field after the 24-byte header */
+static int is_qos(const u8 *hdr){ return (hdr[0] & 0x0C) == 0x08 && (hdr[0] & 0x80); }
+
+/* Nonce (13) = flags || A2 || PN(MSB-first); flags = the TID for a QoS data frame, else 0. */
 static void build_nonce(const u8 *hdr, const u8 pn[6], u8 nonce[13]){
-    nonce[0] = 0;
+    nonce[0] = is_qos(hdr) ? (u8)(hdr[24] & 0x0F) : 0;
     mcpy(nonce + 1, hdr + 10, 6);        /* A2 = addr2 (transmitter) */
     mcpy(nonce + 7, pn, 6);              /* PN, most-significant byte first */
 }
@@ -25,6 +28,7 @@ static u32 build_aad(const u8 *hdr, u8 aad[32]){
     aad[0] = (u8)mfc; aad[1] = (u8)(mfc >> 8);
     mcpy(aad + 2, hdr + 4, 18);          /* A1, A2, A3 */
     aad[20] = (u8)msc; aad[21] = (u8)(msc >> 8);
+    if(is_qos(hdr)){ aad[22] = (u8)(hdr[24] & 0x0F); aad[23] = 0; return 24; }   /* the TID is part of what is authenticated */
     return 22;
 }
 

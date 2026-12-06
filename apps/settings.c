@@ -25,6 +25,7 @@
 #include "amdroid/clipboard.h"
 #include "amdroid/nlog.h"
 #include "amdroid/rtc.h"
+#include "amdroid/wifi.h"
 
 extern int browser_adblock, browser_sort_downloads;     /* apps/browser.c */
 
@@ -264,14 +265,15 @@ static void wp_scan(void){
 static int dns_typing = 0;                   /* the DNS address field has the keyboard */
 static int city_typing = 0;                  /* the weather city field has the keyboard */
 static int rec_typing = 0;                   /* the recovery code field has the keyboard */
+static int wf_typing = 0;                    /* the Wi-Fi password field has the keyboard */
 static char rec_text[48];
 static char city_text[48];
 static char dns_text[16];
 static const char *dns_msg = "";
 
 static void wp_stop_typing(void){            /* whichever field has the keyboard */
-    if(!wp_typing && !dns_typing && !city_typing && !rec_typing) return;
-    wp_typing = dns_typing = city_typing = rec_typing = 0;
+    if(!wp_typing && !dns_typing && !city_typing && !rec_typing && !wf_typing) return;
+    wp_typing = dns_typing = city_typing = rec_typing = wf_typing = 0;
     ui_keyboard_show(0);
 }
 
@@ -532,6 +534,11 @@ static void network_status(ctx_t *c){
         char s[40], l[64];
         ui_disc((int)r.x + 8, (int)r.y + 14, 6, C_GOOD);
         ui_text(r.x + 26, r.y + 4, "Connected", C_TEXT, UI_SCALE);
+        if(net_nic() && net_nic() == wifi_nic()){
+            char wl[56] = "over Wi-Fi: ";
+            ui_cat(wl, wifi_ssid());
+            ui_text(r.x + 26 + ui_text_w("Connected", UI_SCALE) + 16, r.y + 12, wl, C_MUTED, 1);
+        }
         ui_ip(s, ip); ui_copy(l, "Address  ", sizeof l); ui_cat(l, s);
         ui_text(r.x, r.y + 44, l, C_MUTED, 1);
         ui_ip(s, gw); ui_copy(l, "Gateway  ", sizeof l); ui_cat(l, s);
@@ -548,6 +555,123 @@ static void network_status(ctx_t *c){
     }
 }
 
+
+/* ---- Wi-Fi: switch the radio on, see the networks around, join one ---- */
+static int textbox(ctx_t *c, const char *text, const char *hint, int typing);
+static char wf_sel[33];                      /* the network that was tapped */
+static char wf_pass[64];
+static int  wf_show;                         /* show the password */
+static int  wf_pending;                      /* 1: switch the radio on at the next tick (it takes seconds), 2: off */
+static u64  wf_scan_at;
+static const char *wf_msg = "";
+
+static int wf_bars(int rssi){ return rssi >= -55 ? 4 : rssi >= -65 ? 3 : rssi >= -75 ? 2 : 1; }
+
+static void wf_join(const char *ssid, const char *pass){
+    wp_stop_typing();
+    int r = wifi_connect(ssid, pass && pass[0] ? pass : 0);
+    wf_msg = r == -2 ? "Type the password first." : "";
+    if(r == 0) wf_pass[0] = 0;
+    ui_redraw();
+}
+
+static void page_wifi(ctx_t *c){
+    int st = wifi_state();
+    if(st == WS_NONE) return;
+    heading(c, "WI-FI");
+    int on = st != WS_OFF;
+    if(toggle(c, wf_pending == 1 ? "Wi-Fi: starting..." : on ? "Wi-Fi: on" : "Wi-Fi: off", on || wf_pending == 1) && !wf_pending){
+        wf_pending = on ? 2 : 1;
+        ui_redraw();
+    }
+    if(wf_pending == 1){ note(c, "Starting the Wi-Fi card: loading its firmware, a few seconds."); return; }
+    if(!on){ note(c, "Switch it on to see the networks around you."); return; }
+    note(c, wifi_text());
+
+    u32 w = c->pane.w - 4;
+    if(st == WS_UP){
+        char l[64] = "Signal ", n[12];
+        int dbm = -wifi_rssi();
+        ui_cat(l, "-"); ui_num((u32)dbm, n); ui_cat(l, n); ui_cat(l, " dBm   Speed "); ui_num((u32)wifi_rate(), n); ui_cat(l, n); ui_cat(l, " Mbit/s");
+        note(c, l);
+    }
+    if(st == WS_SCANNING) note(c, "Looking for networks...");
+    else if(st != WS_JOINING && button(c, "Look for networks", w < 260 ? w : 260)){ wifi_scan(); wf_scan_at = timer_ticks(); ui_redraw(); }
+
+    static wifi_net_t nets[WIFI_MAX_NETS];
+    int n = wifi_nets(nets, WIFI_MAX_NETS);
+    if(n > 12) n = 12;
+    if(!n && st != WS_SCANNING) note(c, "No networks heard yet.");
+    const wifi_net_t *sel = 0;
+    for(int i = 0; i < n; i++){
+        const wifi_net_t *a = &nets[i];
+        int mine = (st == WS_UP || st == WS_JOINING) && ui_streq(wifi_ssid(), a->ssid);
+        int chosen = ui_streq(wf_sel, a->ssid);
+        if(chosen) sel = a;
+        rect_t r = take(c, 52);
+        if(c->mode == M_DRAW && seen(c, r)){
+            ui_rrect(r.x, r.y, w, 46, 12, chosen ? C_CARD_HI : C_CARD);
+            int b = wf_bars(a->rssi);
+            for(int k = 0; k < 4; k++){ u32 bh = 5 + (u32)k * 5; ui_fill((rect_t){ r.x + 14 + (u32)k * 7, r.y + 34 - bh, 5, bh }, k < b ? (mine ? C_GOOD : C_TEXT) : C_SEP); }
+            const char *tag = mine ? (st == WS_UP ? "Connected" : "Connecting...") : a->sec == WIFI_SEC_OTHER ? "Not supported" : a->saved ? "Saved" : a->sec == WIFI_SEC_OPEN ? "Open" : "Password";
+            u32 tc = mine ? C_GOOD : a->sec == WIFI_SEC_OTHER ? C_DIM : C_MUTED;
+            u32 tw = ui_text_w(tag, 1);
+            char nm[40]; u32 room = (w - 50 - tw - 28) / 8;
+            if(room > sizeof nm - 1) room = sizeof nm - 1;
+            ui_copy(nm, a->ssid, room + 1);
+            if(ui_len(a->ssid) > room && room > 2){ nm[room - 1] = '.'; nm[room - 2] = '.'; }
+            ui_text(r.x + 50, r.y + 15, nm, a->sec == WIFI_SEC_OTHER ? C_DIM : C_TEXT, 1);
+            ui_text(r.x + w - 14 - tw, r.y + 15, tag, tc, 1);
+        }
+        if(pressed(c, (rect_t){ r.x, r.y, w, 46 })){
+            wp_stop_typing();
+            ui_copy(wf_sel, a->ssid, sizeof wf_sel);
+            wf_pass[0] = 0; wf_msg = "";
+        }
+    }
+    if(!sel) return;
+
+    gap(c, 6);
+    int mine = (st == WS_UP || st == WS_JOINING) && ui_streq(wifi_ssid(), sel->ssid);
+    char head[48]; ui_copy(head, sel->ssid, 40);
+    heading(c, head);
+    if(mine){
+        if(button(c, "Disconnect", w < 220 ? w : 220)){ wifi_disconnect(); ui_redraw(); }
+    } else if(sel->sec == WIFI_SEC_OTHER){
+        note(c, "This OS cannot join WEP, WPA1, WPA3 or company (enterprise) networks.");
+    } else if(sel->sec == WIFI_SEC_WPA2 && !sel->saved){
+        char shown[64]; u32 pl = ui_len(wf_pass);
+        if(wf_show) ui_copy(shown, wf_pass, sizeof shown);
+        else { for(u32 i = 0; i < pl; i++) shown[i] = '*'; shown[pl] = 0; }
+        if(textbox(c, shown, "Password", wf_typing)){ wp_stop_typing(); wf_typing = 1; ui_keyboard_show(1); }
+        if(toggle(c, wf_show ? "Show password: on" : "Show password: off", wf_show)) wf_show = !wf_show;
+        if(button(c, "Connect", w < 220 ? w : 220)) wf_join(sel->ssid, wf_pass);
+        if(wf_typing) gap(c, 300);
+    } else {
+        if(button(c, "Connect", w < 220 ? w : 220)) wf_join(sel->ssid, 0);
+    }
+    if(sel->saved && !mine && button(c, "Forget this network", w < 260 ? w : 260)){ wifi_forget(sel->ssid); ui_redraw(); }
+    if(wf_msg[0]) note(c, wf_msg);
+}
+
+/* the radio is switched on or off from here, a tick after the tap, so the screen can say what is happening first;
+ * while the Network page is open, the list refreshes by itself */
+static void wf_tick(void){
+    if(wf_pending){
+        int p = wf_pending; wf_pending = 0;
+        if(p == 1) wifi_start(); else wifi_stop();
+        wf_scan_at = 0;
+        ui_redraw();
+    }
+    if(page != P_NETWORK){ wf_scan_at = 0; return; }
+    int st = wifi_state();
+    if(st < WS_READY) return;
+    u64 now = timer_ticks();
+    if(st == WS_READY && now - wf_scan_at >= 1500){ wifi_scan(); wf_scan_at = now; }
+    static u64 sec;
+    if(now / 50 != sec){ sec = now / 50; ui_redraw(); }            /* progress and signal move on their own */
+}
+
 /* Which server turns site names into addresses. Some networks' servers refuse some sites. */
 static void dns_apply(void){
     u32 ip = 0;
@@ -558,6 +682,7 @@ static void dns_apply(void){
 
 static void page_network(ctx_t *c){
     network_status(c);
+    page_wifi(c);
     heading(c, "DNS SERVER");
     static const char *name[] = { "Automatic", "Cloudflare", "Google", "AdGuard unfiltered" };
     u32 addr[4] = { 0, IP(1,1,1,1), IP(8,8,8,8), IP(94,140,14,140) };
@@ -1119,6 +1244,14 @@ static int s_key(int c){
         return 1;
     }
 #endif
+    if(wf_typing && page == P_NETWORK){
+        u32 n = ui_len(wf_pass);
+        if(c == 27) wp_stop_typing();
+        else if(c == '\n' || c == '\r'){ wp_stop_typing(); if(wf_sel[0]) wf_join(wf_sel, wf_pass); }
+        else if(c == '\b' || c == 0x7F){ if(n) wf_pass[n - 1] = 0; }
+        else if(c >= 32 && c < 127 && n + 1 < sizeof wf_pass){ wf_pass[n] = (char)c; wf_pass[n + 1] = 0; }
+        return 1;
+    }
     if(dns_typing && page == P_NETWORK){
         u32 n = ui_len(dns_text);
         if(c == 27) wp_stop_typing();
@@ -1154,6 +1287,7 @@ static int s_key(int c){
 /* the download that was asked for, and the up time ticking on the About page */
 static void s_tick(void){
     static u64 second = 0;
+    wf_tick();
     if(wp_pending && --wp_pending == 0){ wp_download(); ui_redraw(); }
     u64 now = timer_ticks() / 100;
     if(now != second){ second = now; if(page == P_ABOUT || page == P_WIDGETS) ui_redraw(); }
@@ -1163,6 +1297,7 @@ static void s_tick(void){
 static int s_clip(int op, char *buf, u32 cap){
     char *f = 0;
     if(rec_typing && page == P_CALLS) f = rec_text;
+    else if(wf_typing && page == P_NETWORK) f = wf_pass;
     else if(dns_typing && page == P_NETWORK) f = dns_text;
     else if(wp_typing && page == P_APPEARANCE) f = wp_url;
 #ifdef PHONE

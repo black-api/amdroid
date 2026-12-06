@@ -15,8 +15,12 @@ typedef struct {
 
 void mouse_init(void);
 int  mouse_poll(mouse_event_t *ev);            /* returns 1 if there is new data */
+void mouse_stats(u32 *irq, u32 *pkt, u32 *drop);  /* counters for `hw perf` */
+void mouse_sums(long *raw, long *acc);          /* horizontal counts as the touchpad sent them / as moved on screen */
+void mouse_irq(void);                          /* IRQ 12: drain the PS/2 mouse */
 void mouse_feed(u8 raw);                       /* one aux-port byte (used by the keyboard IRQ) */
 void mouse_inject(int dx, int dy, int btns);   /* USB mouse reports */
 void mouse_abs_inject(int x, int y, int btns); /* USB tablet: absolute, 0..32767 */
-void mouse_disable(void);                      /* stop packet streaming when the GUI exits */
+void mouse_disable(void);                      /* the GUI exits: ask the mouse to stop, keep draining its bytes */
+void mouse_drain(void);                        /* read any mouse bytes out of the controller so the keyboard is not blocked */
 #endif

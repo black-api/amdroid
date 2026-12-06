@@ -160,7 +160,7 @@ int husser_open(u32 vw, u32 vh){
         u64 pa = vm_alloc_user_page(cr3, va);
         if(!pa){ vm_free_space(cr3); return -1; }
         u32 n = left > 4096 ? 4096 : (u32)left;
-        memcpy((void*)(unsigned long)pa, src, n);
+        memcpy(pmm_phys_ptr(pa), src, n);
         src += n; left -= n; va += 4096;
     }
     /* zero pages to the end of the bss (the arena and static pools) */

@@ -6,6 +6,7 @@
 #include "amdroid/console.h"
 #include "amdroid/sched.h"
 #include "amdroid/vm.h"
+#include "amdroid/pmm.h"
 #include "amdroid/auth.h"
 #include "amdroid/types.h"
 #include <string.h>
@@ -100,7 +101,7 @@ int elf_load(const char *in_path, u64 *entry_out, u64 *cr3_out){
         for(u64 k = 0; k < ph->filesz; k++){
             u64 va = ph->vaddr + k;
             u64 pa = vm_lookup(cr3, va & ~0xFFFULL) + (va & 0xFFF);
-            ((u8*)(unsigned long)pa)[0] = (u8)img[ph->offset + k];
+            ((u8*)pmm_phys_ptr(pa))[0] = (u8)img[ph->offset + k];
         }
         (void)PF_W;   /* segments are mapped writable for now */
     }

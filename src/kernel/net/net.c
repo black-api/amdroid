@@ -631,26 +631,100 @@ void net_poll(void){
 }
 
 /* ---------- public API ---------- */
+/* QEMU's own cards (52:54:00:...): the only place the made-up 10.0.2.x address is right. */
+static int virtual_mac(void){ return my_mac[0] == 0x52 && my_mac[1] == 0x54 && my_mac[2] == 0x00; }
+
+static void settle(void){
+    u8 gwm[6];
+    resolve(gw_ip, gwm);                      /* warm the cache for the gateway */
+}
+
 int net_init(void){
     nic = nic_get();
     if(!nic) return -1;
     memcpy(my_mac, nic->mac, 6);
-    if(dhcp_acquire() == 0){
-        u8 gwm[6];
-        resolve(gw_ip, gwm);                  /* warm the cache for the gateway */
-        return 0;
+    /* a real card needs a few seconds after its reset before the cable shows as connected */
+    if(nic->link)
+        for(int t = 0; t < 60 && !nic->link(); t++) timer_sleep(50);
+    if(!nic->link || nic->link()){
+        if(dhcp_acquire() == 0){ settle(); return 0; }
+    }
+    if(!virtual_mac()){
+        /* A real network that gave no address (no cable, or no DHCP server): say so, instead of
+         * pretending with QEMU's made-up one. net_watch() tries again when a cable shows up. */
+        my_ip = 0;
+        return -1;
     }
     /* no DHCP server answered: use QEMU's user-network defaults */
     my_ip = IP(10,0,2,15); gw_ip = IP(10,0,2,2); dns_ip = IP(10,0,2,3);
     /* two machines on one bare network (no DHCP) must not both be .15: QEMU's own MAC keeps it, others pick by MAC */
     if(my_mac[5] != 0x56) my_ip = IP(10,0,2,(u8)(20 + my_mac[5] % 200));
     netmask = IP(255,255,255,0);
-    u8 gwm[6];
-    resolve(gw_ip, gwm);
+    settle();
     return 1;                                 /* up, with the static address */
 }
 
+/* The shell's `dhcp`: ask for an address now. 0 = up, -1 = no answer, -2 = no cable. */
+int net_renew(void){
+    if(!nic) return -3;
+    if(nic->link && !nic->link()) return -2;
+    if(dhcp_acquire() != 0) return -1;
+    settle();
+    return 0;
+}
+
+/* Called about once a second by the desktop: when the network is down and a cable is in, asks for an address
+ * without stopping anything (one stage per call, frames read as they arrive). After a failure it waits 20 s. */
+void net_watch(void){
+    static int stage = 0;                     /* 0 idle, 1 discover sent, 2 request sent */
+    static u64 until = 0, quiet_until = 0;
+    if(!nic || my_ip != 0) { stage = 0; return; }
+    u64 now = timer_ticks();
+    if(stage == 0){
+        if(now < quiet_until) return;
+        if(nic->link && !nic->link()) return;
+        udp_bind(68, dhcp_udp);
+        dhcp_xid = 0x5A5A0000u + (u32)now;
+        dhcp_stage = 0;
+        dhcp_send(1, 0, 0);
+        stage = 1; until = now + 200;
+        return;
+    }
+    net_poll();
+    if(stage == 1 && dhcp_stage >= 1){
+        dhcp_send(3, offer_ip, offer_server);
+        stage = 2; until = now + 200;
+        return;
+    }
+    if(stage == 2 && dhcp_stage == 2){
+        my_ip = offer_ip;
+        netmask = offer_mask ? offer_mask : IP(255,255,255,0);
+        gw_ip = offer_router;
+        dns_ip = offer_dns;
+        udp_unbind(68);
+        stage = 0;
+        settle();
+        return;
+    }
+    if(now > until){
+        udp_unbind(68);
+        stage = 0;
+        quiet_until = now + 2000;
+    }
+}
+
 int net_up(void){ return nic != 0 && my_ip != 0; }
+
+/* A different interface takes over (Wi-Fi joined, or back to the cable): the old address means nothing on it, so forget it;
+ * net_watch() asks for a new one. */
+void net_attach(nic_t *n){
+    if(!n) n = nic_get();
+    nic = n;
+    if(n) memcpy(my_mac, n->mac, 6);
+    my_ip = 0; gw_ip = 0; dns_ip = 0; netmask = IP(255,255,255,0);
+    for(int i = 0; i < 8; i++) arp[i].valid = 0;
+}
+nic_t *net_nic(void){ return nic; }
 void net_info(u32 *ip, u32 *gw, u8 mac[6]){
     if(ip) *ip = my_ip;
     if(gw) *gw = gw_ip;

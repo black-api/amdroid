@@ -18,7 +18,7 @@ static int spawn_blob(const char *name, u8 *start, u8 *end, u64 arg){
     u64 size = (u64)(end - start);
     u64 code = vm_alloc_user_page(cr3, VM_USER_BASE);
     if(!code || size > 4096) return -1;
-    memcpy((void*)(unsigned long)code, start, size);
+    memcpy(pmm_phys_ptr(code), start, size);
     /* the stack page sits above the code; the stack grows down from its top */
     u64 stack_page = VM_USER_BASE + 0x10000;
     if(!vm_alloc_user_page(cr3, stack_page)) return -1;

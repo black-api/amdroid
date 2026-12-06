@@ -407,6 +407,17 @@ void fb_set_brightness(int percent){
     bright = (u32)percent * 256 / 100;
 }
 
+#include "amdroid/timer.h"
+u32 fb_bench(void){
+    if(!ready) return 0;
+    u64 t0 = timer_ticks();
+    while(timer_ticks() == t0) {}                /* start on a tick edge */
+    t0 = timer_ticks();
+    u32 n = 0;
+    while(timer_ticks() - t0 < 50){ fb_present(0, 0, fb_w, fb_h); n++; }
+    return n * 2;
+}
+
 void fb_present(u32 x, u32 y, u32 w, u32 h){
     if(!ready) return;
     u32 x0, y0, x1, y1;

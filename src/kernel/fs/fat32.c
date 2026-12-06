@@ -5,6 +5,8 @@
 #include "amdroid/types.h"
 #include "amdroid/usb.h"
 #include "amdroid/blk.h"
+#include "amdroid/logo.h"
+#include "amdroid/fb.h"
 #include <string.h>
 
 /* The volume the driver works on: the FAT32 volume blk_find_fat32() chose (an IDE, SATA or
@@ -75,10 +77,13 @@ static int mount_volume(void){
     return 0;
 }
 
+static char vol_label[12];                /* the label of the volume found at boot */
+
 int fat32_init(void){
     on_usb = 0;
     char label[12];
     if(blk_find_fat32(&vol_dev, &vol_start, label) != 0){ vol_dev = 0; return -1; }
+    memcpy(vol_label, label, sizeof vol_label);
     console_printf("[fat32] using %s%s, volume \"%s\" at sector %u\n", vol_dev->name,
                    vol_start ? " (partition)" : "", label, (u32)vol_start);
     return mount_volume();
@@ -92,6 +97,27 @@ int fat32_mount_usb(void){
     if(bsz != 512) return -1;
     on_usb = 1;
     if(mount_volume() != 0){ on_usb = 0; return -1; }
+    return 0;
+}
+
+static int usb_rd(void *c, u64 lba, u32 n, void *b){ (void)c; return lba > 0xFFFFFFFFull ? -1 : usb_disk_read((u32)lba, n, b); }
+static int usb_wr(void *c, u64 lba, u32 n, const void *b){ (void)c; return lba > 0xFFFFFFFFull ? -1 : usb_disk_write((u32)lba, n, b); }
+static blkdev_t usbdev;
+
+int fat32_mount_usb_volume(void){
+    if(mounted || !usb_disk_present()) return -1;
+    u32 blocks = 0, bsz = 0;
+    usb_disk_info(&blocks, &bsz, 0, 0);
+    if(bsz != 512) return -1;
+    memset(&usbdev, 0, sizeof usbdev);
+    strcpy(usbdev.name, "usb0");
+    usbdev.sectors = blocks; usbdev.read = usb_rd; usbdev.write = usb_wr;
+    u64 start = 0;
+    if(blk_find_volume_on(&usbdev, "AMDROID", &start) != 0) return -1;     /* only a volume made for Am-Droid: never someone's flash drive */
+    on_usb = 0; vol_dev = &usbdev; vol_start = start;
+    memcpy(vol_label, "AMDROID", 8);
+    if(mount_volume() != 0){ vol_dev = 0; return -1; }
+    console_printf("[fat32] using the USB disk%s as the volume (nothing else to keep files on)\n", start ? " (partition)" : "");
     return 0;
 }
 
@@ -255,13 +281,26 @@ static void fat_free_chain(u32 c){
 
 static int fat_alloc_chain(u32 n, u32 *first);   /* defined below */
 
-static u8 fmt_zero[4096];                 /* zeros, written 8 sectors at a time */
+static u8 fmt_zero[32768];                /* zeros, written 64 sectors at a time (an 8 GB card has a 15 MB FAT) */
+static u32 fmt_total, fmt_done;           /* progress of a format, in sectors */
+
+static void fmt_progress(void){
+    static int shown = -1;
+    if(!fmt_total) return;
+    int pct = (int)((u64)fmt_done * 100 / fmt_total);
+    if(pct > 100) pct = 100;
+    if(pct == shown) return;
+    shown = pct;
+    boot_status("Preparing the SD card for Am-Droid (first start only)", pct);
+}
 
 static int fmt_fill(u32 lba, u32 n){
     for(u32 i = 0; i < n; ){
-        u32 k = n - i; if(k > 8) k = 8;
+        u32 k = n - i; if(k > 64) k = 64;
         if(vol_write(lba + i, k, fmt_zero) != 0) return -1;
         i += k;
+        fmt_done += k;
+        fmt_progress();
     }
     return 0;
 }
@@ -322,6 +361,7 @@ static int format_whole_disk(blkdev_t *d){
     *(u32*)(f + 492) = 3;                       /* next free: after the root directory */
     *(u32*)(f + 508) = 0xAA550000;
 
+    fmt_total = numf * fat_sz + spc + 8; fmt_done = 0;
     if(vol_write(0, 1, b) != 0) return -1;      /* BPB */
     if(vol_write(6, 1, b) != 0) return -1;      /* backup BPB */
     if(vol_write(1, 1, f) != 0) return -1;      /* FSInfo */
@@ -364,26 +404,67 @@ int fat32_format_sd(void){
     return 0;
 }
 
+/* What is on the card: blank (nothing written to its first sectors), ours (an Am-Droid volume), or someone
+ * else's (photos, a Windows disk, ...). Someone else's is never erased without asking. */
+enum { SD_BLANK, SD_OURS, SD_OTHER };
+static int sd_content(blkdev_t *d){
+    static u8 s[512 * 4];
+    if(d->read(d->ctx, 0, 4, s) != 0) return SD_OTHER;           /* cannot even read it: do not touch it */
+    if(!memcmp(s + 3, "AMDROID ", 8) || !memcmp(s + 71, "AMDROID", 7)) return SD_OURS;
+    int any = 0;
+    for(u32 i = 0; i < sizeof s; i++) if(s[i]){ any = 1; break; }
+    return any ? SD_OTHER : SD_BLANK;
+}
+
+/* Asks on the start-up screen before erasing a card that holds other things. No answer = leave it alone. */
+static int sd_erase_ok(blkdev_t *d, const char *why){
+    char l2[64];
+    u32 mb = (u32)(d->sectors / 2048), n = 0;
+    const char *a = "The SD card (", *b = " MB) will be erased.";
+    while(*a) l2[n++] = *a++;
+    char dg[12]; int k = 0;
+    if(!mb) dg[k++] = '0';
+    while(mb){ dg[k++] = (char)('0' + mb % 10); mb /= 10; }
+    while(k) l2[n++] = dg[--k];
+    while(*b) l2[n++] = *b++;
+    l2[n] = 0;
+    return boot_ask(why, l2, "Erase it so Am-Droid can keep its files there?", 30, 0);
+}
+
 /* On first boot, if an SD card is the volume and its FAT is unusable or full, lay
-   down a fresh one so the system can save its files. */
+   down a fresh one so the system can save its files. A card that holds someone else's
+   files is only erased when the person says so at the start-up screen. */
 int fat32_autoformat_sd(void){
     blkdev_t *sd = find_sd();
     if(!sd) return 0;
     if(mounted){
         if(vol_dev && vol_dev->name[0] == 's' && vol_dev->name[1] == 'd'){
             u32 tmp;
+            const char *why = 0;
             /* The root directory must own its cluster. A FAT that marks it free
                is damaged (an earlier build could hand it out for a file). */
             if(fat_next(root_cluster) == 0){
                 console_puts("[fat] root directory cluster is free: the SD's FAT is damaged\n");
-                return fat32_format_sd();
+                why = "The SD card's file table is damaged.";
+            } else if(fat_alloc_chain(1, &tmp) == 0){ fat_free_chain(tmp); return 0; }  /* healthy */
+            else why = "The SD card is full.";
+            if(memcmp(vol_label, "AMDROID", 7) != 0 && !sd_erase_ok(sd, why)){
+                console_puts("[fat] the SD card holds other files; left alone\n");
+                return 0;
             }
-            if(fat_alloc_chain(1, &tmp) == 0){ fat_free_chain(tmp); return 0; }  /* healthy */
         } else {
             return 0;                           /* a different disk holds the volume */
         }
+    } else {
+        int what = sd_content(sd);
+        if(what == SD_OTHER && !sd_erase_ok(sd, "The SD card holds something Am-Droid cannot use.")){
+            console_puts("[fat] the SD card holds other data; left alone (no disk this time)\n");
+            return 0;
+        }
     }
-    return fat32_format_sd();
+    int r = fat32_format_sd();
+    boot_status(0, -1);
+    return r;
 }
 
 /* Allocates a chain of n clusters. Returns 0 and the first cluster. */
