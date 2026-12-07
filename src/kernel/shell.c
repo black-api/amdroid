@@ -1325,8 +1325,9 @@ void shell_exec(char *line){
             else if(strcmp(arg,"hold")==0){ tel_set_hold(1); console_puts("hold on\n"); }
             else if(strcmp(arg,"call-status")==0){
                 const tel_call_t *c = tel_call();
-                console_printf("state=%d out=%d number=%s unknown=%d keychg=%d media=%d tx=%u rx=%u hold=%d end=%d\nsafety=%s\n",
-                    c->state, c->outgoing, c->number, c->unknown, c->key_changed, c->media, c->tx_packets, c->rx_packets, c->hold, c->end_reason, c->safety);
+                console_printf("state=%d out=%d number=%s unknown=%d keychg=%d media=%d tx=%u rx=%u hold=%d end=%d\nsafety=%s\njit drops=%u plc=%u min=%u max=%u\n",
+                    c->state, c->outgoing, c->number, c->unknown, c->key_changed, c->media, c->tx_packets, c->rx_packets, c->hold, c->end_reason, c->safety,
+                    c->jit_drops, c->jit_plc_frames, c->jit_min, c->jit_max);
             }
             else console_puts("amtel selftest | server <host[:port]> [plain] [cand=ip:port] | status\n");
         }

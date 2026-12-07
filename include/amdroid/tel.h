@@ -63,6 +63,8 @@ typedef struct {
     int  mute, speaker, hold;
     int  end_reason;                 /* TEL_END_* once state is TEL_ENDED */
     u32  tx_packets, rx_packets;     /* audio packets actually sent / received */
+    u32  jit_drops, jit_plc_frames;  /* playout diagnostics: overflow drops, concealed frames */
+    u32  jit_min, jit_max;           /* buffered samples seen (after playout started) */
     int  contact;                    /* contact index, or -1 */
     u16  peer_port;                  /* where the other side's audio comes from */
     int  media;                      /* 1 once an authentic audio packet has come through */
