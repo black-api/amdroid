@@ -337,6 +337,7 @@ int hda_record(int ms, int16_t *out, u32 *frames){
 /* fills the buffers with a sine tone and starts the stream */
 int hda_play_tone(int hz, int ms){
     if(!ready && hda_init() != 0) return -1;
+    if(streaming) return -1;                      /* a call owns the output stream; do not cut it off */
     int frames = RATE * ms / 1000;
     int total_bytes = frames * CHANNELS * 2;
     int nb = (total_bytes + BUF_BYTES - 1) / BUF_BYTES;
@@ -347,13 +348,13 @@ int hda_play_tone(int hz, int ms){
         if(!bufs[i]) return -1;
     }
     if(nb > nbufs) nbufs = nb;
-    /* sine samples: amplitude 8000 */
+    /* sine samples: 18000 of 32767 (-5 dB), clearly audible next to call audio */
     int sample = 0;
     for(int b = 0; b < nb; b++){
         int16_t *p = (int16_t*)bufs[b];
         for(int i = 0; i < BUF_BYTES / 2; i += 2){
             double t = (double)sample / RATE;
-            int16_t v = (int16_t)(8000.0 * ksin(2.0 * 3.14159265358979 * hz * t));
+            int16_t v = (int16_t)(18000.0 * ksin(2.0 * 3.14159265358979 * hz * t));
             p[i] = v; p[i+1] = v;
             sample++;
             if(sample >= frames) { for(; i < BUF_BYTES / 2; i++) p[i] = 0; break; }
@@ -386,11 +387,10 @@ int hda_play_tone(int hz, int ms){
     return 0;
 }
 
-/* Silences the output stream: a tone, or a streaming caller that no longer wants it. */
+/* Silences the output stream. A tone is not a "stream" to tel, so this must not clear that flag. */
 void hda_stop_output(void){
     if(!ready) return;
     wr8(SD_BASE + (u32)stream_index * SD_SIZE + SDCTL, 0);   /* clear RUN (and RESET) */
-    streaming = 0;
 }
 
 /* Plays a tone through one output pin, re-programming that way first, so a pin the driver did not choose can

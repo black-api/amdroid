@@ -555,6 +555,7 @@ static void cmd_hda(const char *argin){
         kfree(st);
     } else if(!arg[0] || !strcmp(arg, "all")) hda_dump(arg[0] != 0);
     else if(!strcmp(arg, "stop")){
+        hda_stream_stop();
         hda_stop_output();
         console_puts("out: stopped\n");
     }
