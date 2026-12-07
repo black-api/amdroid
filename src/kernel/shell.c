@@ -403,6 +403,7 @@ static void cmd_help(void){
     console_puts("  record <s> <FILE.WAV> - record from the sound card input (root)\n");
     console_puts("  dictate [s]          - speak into the microphone, get the text\n");
     console_puts("  hda [all|level]      - how the sound card is wired; level: record 2 s and show how loud\n");
+    console_puts("  hda out [PIN]        - play a 1 s tone through the speaker (or a pin); hda stop silences it\n");
     console_puts("  scribe <FILE.WAV>    - speech to text from a WAV file\n");
     console_puts("  ask <words>          - what a voice command (Alt+Space) would do\n");
     console_puts("  usbdisk     - show a USB storage disk and its first sector\n");
@@ -553,6 +554,10 @@ static void cmd_hda(const char *argin){
         else console_printf("working: %u of %u samples were loud\n", loud, got * 2);
         kfree(st);
     } else if(!arg[0] || !strcmp(arg, "all")) hda_dump(arg[0] != 0);
+    else if(!strcmp(arg, "stop")){
+        hda_stop_output();
+        console_puts("out: stopped\n");
+    }
     else if(!strcmp(arg, "out")){
         /* the pin after the word, in hex (hda out 0b); none: the one the driver chose */
         const char *r = a + n;
@@ -567,7 +572,7 @@ static void cmd_hda(const char *argin){
         if(hda_out_test(pin, 440, 1000) != 0) console_puts("hda: that pin has no output converter (hda lists them)\n");
         else console_puts("out: done - quiet means that pin is not the speaker\n");
     }
-    else console_printf("hda: I do not know \"%s\". Use:  hda   |   hda all   |   hda level   |   hda out [pin]\n", arg);
+    else console_printf("hda: I do not know \"%s\". Use:  hda   |   hda all   |   hda level   |   hda out [pin]   |   hda stop\n", arg);
 }
 
 /* dictate [SECONDS]: records from the microphone and prints what was said */

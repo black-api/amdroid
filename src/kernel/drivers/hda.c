@@ -59,6 +59,7 @@ static int stream_index;        /* first output stream descriptor */
 static u32 *bdl;                /* buffer descriptor list (physical == virtual) */
 static u32 *bufs[64];
 static int nbufs;
+static int streaming;           /* defined with the ring further down */
 
 static inline u32 rd32(u32 off){ return *(volatile u32*)(mmio + off); }
 static inline u16 rd16(u32 off){ return *(volatile u16*)(mmio + off); }
@@ -378,7 +379,18 @@ int hda_play_tone(int hz, int ms){
     send(cmd12(dac_nid, 0x706, (1 << 4) | 0));
     wr8(sd + SDCTL + 2, (u8)(1 << 4));          /* stream tag 1 (bits 20-23) */
     wr8(sd + SDCTL, 0x2);                       /* run */
+    /* The controller loops the descriptor list for as long as RUN stays set, so a tone that is
+     * "started" plays forever. Wait out the requested time, then stop it. */
+    if(ms > 0) timer_sleep((u32)ms);
+    hda_stop_output();
     return 0;
+}
+
+/* Silences the output stream: a tone, or a streaming caller that no longer wants it. */
+void hda_stop_output(void){
+    if(!ready) return;
+    wr8(SD_BASE + (u32)stream_index * SD_SIZE + SDCTL, 0);   /* clear RUN (and RESET) */
+    streaming = 0;
 }
 
 /* Plays a tone through one output pin, re-programming that way first, so a pin the driver did not choose can
