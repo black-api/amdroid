@@ -21,6 +21,9 @@ int fat32_mount_usb(void);     /* use the FAT32 file system on the USB disk */
  * the machine booted from can keep its settings there). 0 when mounted. */
 int fat32_mount_usb_volume(void);
 int fat32_mount_boot(void);    /* back to the boot disk */
+int fat32_mount_usb_any(int read_only);   /* any FAT32 volume on the USB disk (the user's stick) */
+int fat32_usb_mounted(void);   /* 1 when the mounted volume came from that call */
+int fat32_read_only(void);     /* 1 while a read-only volume is mounted */
 int fat32_on_usb(void);
 const char *fat32_volume_name(void);   /* where the files live: "SD card", "USB disk", "disk"; "" when nothing is mounted */
 int fat32_recover(void);     /* frees clusters that no file uses (after a crash); count or -1 */

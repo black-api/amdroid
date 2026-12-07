@@ -85,9 +85,12 @@ typedef struct { blkdev_t *d; u64 lba; char label[12]; } cand_t;
 
 static const u8 esp_guid[16] = { 0x28,0x73,0x2A,0xC1,0x1F,0xF8,0xD2,0x11,0xBA,0x4B,0x00,0xA0,0xC9,0x3E,0xC9,0x3B };
 
-static void scan_disk(blkdev_t *d, cand_t *c, int *nc){
+/* Every FAT32 volume on the disk whose label is want (NULL: any label). */
+static void scan_disk(blkdev_t *d, cand_t *c, int *nc, const char *want){
     char label[12];
     if(is_fat32(d, 0, label)){                       /* the whole disk is one FAT32 */
+        /* a whole-disk volume is used whatever its label (this is how an SD card or a
+           stick erased as one FAT32 volume arrives); partitions need the wanted label */
         if(*nc < CAND_MAX){ c[*nc].d = d; c[*nc].lba = 0; memcpy(c[*nc].label, label, 12); (*nc)++; }
         return;
     }
@@ -111,7 +114,7 @@ static void scan_disk(blkdev_t *d, cand_t *c, int *nc){
             if(empty) continue;
             if(memcmp(e, esp_guid, 16) == 0) continue;            /* never the EFI system partition */
             u64 first = rd64(e + 32);
-            if(*nc < CAND_MAX && is_fat32(d, first, label) && !strcmp(label, "AMDROID")){
+            if(*nc < CAND_MAX && is_fat32(d, first, label) && (!want || !strcmp(label, want))){
                 c[*nc].d = d; c[*nc].lba = first; memcpy(c[*nc].label, label, 12); (*nc)++;
             }
         }
@@ -123,7 +126,7 @@ static void scan_disk(blkdev_t *d, cand_t *c, int *nc){
         u8 type = e[4];
         if(type != 0x0B && type != 0x0C && type != 0x1B && type != 0x1C) continue;   /* FAT32 types; not 0xEF (EFI) */
         u64 first = rd32(e + 8);
-        if(*nc < CAND_MAX && is_fat32(d, first, label) && !strcmp(label, "AMDROID")){
+        if(*nc < CAND_MAX && is_fat32(d, first, label) && (!want || !strcmp(label, want))){
             c[*nc].d = d; c[*nc].lba = first; memcpy(c[*nc].label, label, 12); (*nc)++;
         }
     }
@@ -132,15 +135,26 @@ static void scan_disk(blkdev_t *d, cand_t *c, int *nc){
 int blk_find_volume_on(blkdev_t *d, const char *label, u64 *start){
     cand_t c[CAND_MAX];
     int nc = 0;
-    scan_disk(d, c, &nc);
+    scan_disk(d, c, &nc, label);
     for(int i = 0; i < nc; i++) if(!strcmp(c[i].label, label)){ *start = c[i].lba; return 0; }
     return -1;
+}
+
+/* The first FAT32 volume on the disk, whatever its label (a stick the user brought). */
+int blk_find_fat32_any_on(blkdev_t *d, u64 *start, char label[12]){
+    cand_t c[CAND_MAX];
+    int nc = 0;
+    scan_disk(d, c, &nc, NULL);
+    if(!nc) return -1;
+    *start = c[0].lba;
+    if(label) memcpy(label, c[0].label, 12);
+    return 0;
 }
 
 int blk_find_fat32(blkdev_t **dev, u64 *start, char label[12]){
     cand_t c[CAND_MAX];
     int nc = 0;
-    for(int i = 0; i < ndevs; i++) scan_disk(&devs[i], c, &nc);
+    for(int i = 0; i < ndevs; i++) scan_disk(&devs[i], c, &nc, "AMDROID");
     if(!nc) return -1;
     int pick = 0;
     for(int i = 0; i < nc; i++) if(!strcmp(c[i].label, "AMDROID")){ pick = i; break; }

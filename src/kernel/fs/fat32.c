@@ -15,11 +15,17 @@
 static int on_usb;
 static blkdev_t *vol_dev;
 static u64 vol_start;
+/* The boot volume, kept so "back to the disk" works after visiting a USB stick. */
+static blkdev_t *boot_dev;
+static u64 boot_start;
+/* A volume mounted to look at, not to change: a stick the user brought. */
+static int read_only;
 static int vol_read(u32 lba, u32 n, void *buf){
     if(on_usb) return usb_disk_read(lba, n, buf);
     return vol_dev ? vol_dev->read(vol_dev->ctx, vol_start + lba, n, buf) : -1;
 }
 static int vol_write(u32 lba, u32 n, const void *buf){
+    if(read_only) return -1;
     if(on_usb) return usb_disk_write(lba, n, buf);
     return vol_dev ? vol_dev->write(vol_dev->ctx, vol_start + lba, n, buf) : -1;
 }
@@ -80,24 +86,27 @@ static int mount_volume(void){
 static char vol_label[12];                /* the label of the volume found at boot */
 
 int fat32_init(void){
-    on_usb = 0;
+    on_usb = 0; read_only = 0;
     char label[12];
     if(blk_find_fat32(&vol_dev, &vol_start, label) != 0){ vol_dev = 0; return -1; }
+    boot_dev = vol_dev; boot_start = vol_start;
     memcpy(vol_label, label, sizeof vol_label);
     console_printf("[fat32] using %s%s, volume \"%s\" at sector %u\n", vol_dev->name,
                    vol_start ? " (partition)" : "", label, (u32)vol_start);
     return mount_volume();
 }
 
-/* Switches the driver to a FAT32 file system on the USB disk. */
+/* Switches the driver to a FAT32 file system on the USB disk (the shell's usbmount). A stick
+   formatted as one volume is used as it is; a partitioned one uses its first FAT32 partition. */
 int fat32_mount_usb(void){
     if(!usb_disk_present()) return -1;
     u32 bsz = 0;
     usb_disk_info(0, &bsz, 0, 0);
     if(bsz != 512) return -1;
-    on_usb = 1;
-    if(mount_volume() != 0){ on_usb = 0; return -1; }
-    return 0;
+    on_usb = 1; read_only = 0;
+    if(mount_volume() == 0) return 0;
+    on_usb = 0;
+    return fat32_mount_usb_any(0);
 }
 
 static int usb_rd(void *c, u64 lba, u32 n, void *b){ (void)c; return lba > 0xFFFFFFFFull ? -1 : usb_disk_read((u32)lba, n, b); }
@@ -114,18 +123,50 @@ int fat32_mount_usb_volume(void){
     usbdev.sectors = blocks; usbdev.read = usb_rd; usbdev.write = usb_wr;
     u64 start = 0;
     if(blk_find_volume_on(&usbdev, "AMDROID", &start) != 0) return -1;     /* only a volume made for Am-Droid: never someone's flash drive */
-    on_usb = 0; vol_dev = &usbdev; vol_start = start;
+    on_usb = 0; vol_dev = &usbdev; vol_start = start; read_only = 0;
     memcpy(vol_label, "AMDROID", 8);
-    if(mount_volume() != 0){ vol_dev = 0; return -1; }
+    if(mount_volume() != 0){ vol_dev = boot_dev; vol_start = boot_start; return -1; }
+    boot_dev = &usbdev; boot_start = start;      /* booted from the stick: it is the boot disk */
     console_printf("[fat32] using the USB disk%s as the volume (nothing else to keep files on)\n", start ? " (partition)" : "");
     return 0;
 }
 
 /* Switches back to the boot disk. */
 int fat32_mount_boot(void){
-    on_usb = 0;
+    on_usb = 0; read_only = 0;
+    if(!boot_dev) return -1;
+    vol_dev = boot_dev; vol_start = boot_start;
     return mount_volume();
 }
+
+/* Mounts the first FAT32 volume on the USB disk, whatever its label: the user's own stick.
+   read_only keeps every write away from it; the Files app uses that. */
+int fat32_mount_usb_any(int ro){
+    if(!usb_disk_present()) return -1;
+    u32 blocks = 0, bsz = 0;
+    usb_disk_info(&blocks, &bsz, 0, 0);
+    if(bsz != 512) return -1;
+    memset(&usbdev, 0, sizeof usbdev);
+    strcpy(usbdev.name, "usb0");
+    usbdev.sectors = blocks; usbdev.read = usb_rd; usbdev.write = usb_wr;
+    u64 start = 0;
+    char label[12];
+    if(blk_find_fat32_any_on(&usbdev, &start, label) != 0) return -1;   /* no FAT32 volume on it */
+    blkdev_t *prev_dev = vol_dev;
+    u64 prev_start = vol_start;
+    on_usb = 0; vol_dev = &usbdev; vol_start = start; read_only = ro;
+    memcpy(vol_label, label, 12);
+    if(mount_volume() != 0){
+        vol_dev = prev_dev; vol_start = prev_start; read_only = 0;
+        return -1;
+    }
+    console_printf("[fat32] browsing the USB disk%s%s\n", start ? " (partition)" : "",
+                   ro ? ", read-only" : "");
+    return 0;
+}
+
+int fat32_usb_mounted(void){ return mounted && vol_dev == &usbdev; }
+int fat32_read_only(void){ return read_only; }
 
 int fat32_on_usb(void){ return on_usb; }
 

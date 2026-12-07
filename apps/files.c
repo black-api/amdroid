@@ -5,6 +5,7 @@
 #include "amdroid/keyboard.h"
 #include "amdroid/fb.h"
 #include "amdroid/img.h"
+#include "amdroid/usb.h"
 
 #define NAME_LEN   15
 #define PATH_LEN   120
@@ -18,6 +19,25 @@ static char path[PATH_LEN];          /* current folder, "" is the root */
 static entry_t ents[FILE_MAX];
 static int nents = 0, sel = 0, top = 0;
 static rect_t last_body;            /* the body from the last draw, for key handling */
+
+static void viewer_close(void);
+static void load(void);
+
+/* The boot disk and a stick the user brought share the one mounted volume; this switches
+   between them. A stick is always mounted read-only, so browsing cannot change it. */
+static void switch_volume(void){
+    if(fat32_usb_mounted()){
+        if(fat32_mount_boot() != 0){ ui_msg_set("Cannot go back to the disk."); return; }
+    } else {
+        viewer_close();
+        if(fat32_mount_usb_any(1) != 0){
+            ui_msg_set("No USB stick with a FAT32 volume is plugged in.");
+            return;
+        }
+    }
+    path[0] = 0;
+    load();
+}
 
 /* viewer */
 static char *vbuf = NULL;
@@ -192,6 +212,11 @@ static void activate(void){
 /* ---- the app interface ---- */
 
 static void f_open(void){
+    /* the stick was taken out while Files was closed: go back to the disk */
+    if(fat32_usb_mounted() && !usb_disk_present()){
+        fat32_mount_boot();
+        path[0] = 0;
+    }
     load();
 }
 
@@ -271,6 +296,11 @@ static void draw_picture(rect_t b){
     ui_text(w.x + (w.w - ui_text_w("Set as wallpaper", 1)) / 2, w.y + 12, "Set as wallpaper", 0x0A0E12, 1);
 }
 
+static rect_t usb_btn(rect_t b){
+    rect_t up = ui_button(b, 110);
+    return (rect_t){ up.x - 118, up.y, 110, up.h };
+}
+
 static void f_draw(rect_t b, int focused){
     (void)focused;
     last_body = b;
@@ -285,11 +315,20 @@ static void f_draw(rect_t b, int focused){
     ui_num((u32)nents, cnt);
     ui_cat(cnt, nents == 1 ? " item" : " items");
     ui_text(b.x + ui_text_w(p, UI_SCALE) + 20, b.y + 14, cnt, C_MUTED, 1);
-    /* Up: lit when there is a folder above */
+    /* Up: lit when there is a folder above. USB/Disk: show the other volume. */
     rect_t upb = ui_button(b, 110);
     int can_up = path[0] != 0;
     ui_rrect(upb.x, upb.y, upb.w, upb.h, 10, can_up ? ui_accent() : C_CARD);
     ui_text(upb.x + (upb.w - ui_text_w("Up", UI_SCALE)) / 2, upb.y + 4, "Up", can_up ? 0x0A0E12 : C_DIM, UI_SCALE);
+    rect_t ub = usb_btn(b);
+    const char *ul = fat32_usb_mounted() ? "Disk" : "USB";
+    int show_usb = b.w >= 360 && ub.x >= 0;
+    if(show_usb){
+        ui_rrect(ub.x, ub.y, ub.w, ub.h, 10, C_CARD_HI);
+        ui_text(ub.x + (ub.w - ui_text_w(ul, UI_SCALE)) / 2, ub.y + 4, ul, C_TEXT, UI_SCALE);
+    }
+    if(fat32_usb_mounted())
+        ui_text(b.x, b.y + UI_BTN_H + 6, "USB stick (read-only)", C_MUTED, 1);
 
     rect_t hd = ui_list_head(b);
     ui_text(hd.x + 60, hd.y + 4, "Name", C_MUTED, UI_SCALE);
@@ -375,6 +414,7 @@ static void f_click(rect_t b, int x, int y){
         if(ui_contains(back_btn(b), x, y)) viewer_close();
         return;
     }
+    if(b.w >= 360 && ui_contains(usb_btn(b), x, y)){ switch_volume(); return; }
     if(ui_contains(ui_button(b, 110), x, y)){ up(); return; }
     int rows = ui_list_rows(b);
     for(int i = 0; i < rows; i++){
