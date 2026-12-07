@@ -48,6 +48,8 @@ or, directly:
 That is an ordinary file copy (about 90 MB) and checks the result against the file on the PC. The boot
 image, the menu and the rest of the stick are untouched, so the stick never has to be written again.
 Because the volume is plain FAT32, a PC can also mount it and replace `boot/amdroid.elf` by hand.
+`make usb-update` builds the kernel with the Dell's 1366x768 graphics settings, so it cannot leave a
+default 800x600 kernel on the stick by accident.
 
 ## Option 2: a bootable SD card in a USB card reader
 

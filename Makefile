@@ -437,8 +437,9 @@ amdroid-touch.iso:
 
 # The Dell Latitude E6430 (1366x768 panel): the desktop build with fallback screen modes, and a safe mode at 1024x768.
 # See docs/dell-e6430.md.
+DELL_GFX = GFXMODE=1366x768x32 GFXEXTRA=,1280x800x32,1024x768x32,auto GFXSAFE=1024x768x32,auto
 amdroid-e6430.iso:
-	$(MAKE) out/amdroid.iso GFXMODE=1366x768x32 GFXEXTRA=,1280x800x32,1024x768x32,auto GFXSAFE=1024x768x32,auto
+	$(MAKE) out/amdroid.iso $(DELL_GFX)
 	cp out/amdroid.iso out/amdroid-e6430.iso
 
 # The touch build with no first-boot setup and no lock (for testing). Build it on its own, never in the
@@ -551,8 +552,9 @@ run-vnc: $(ISO)
 # Copy the current kernel to the update volume of a stick made by tools/dell/make-usb.sh.
 # The stick keeps its boot image; only /boot/amdroid.elf on it changes.
 #   make usb-update USB=/dev/sdX
-usb-update: $(KERNEL)
+usb-update:
 	@[ -n "$(USB)" ] || { echo "usage: make usb-update USB=/dev/sdX"; exit 1; }
+	$(MAKE) out/amdroid.elf $(DELL_GFX)
 	sudo tools/dell/update-usb.sh "$(USB)" "$(KERNEL)"
 
 # The phone as the emulator's screen over USB: QEMU runs here, the phone's browser
