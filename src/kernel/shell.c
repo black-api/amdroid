@@ -559,6 +559,16 @@ static void cmd_hda(const char *argin){
         hda_stop_output();
         console_puts("out: stopped\n");
     }
+    else if(!strcmp(arg, "gain")){
+        const char *r = a + n;
+        while(*r == ' ') r++;
+        int v = 0, neg = 0, any = 0;
+        if(*r == '-'){ neg = 1; r++; }
+        for(; *r >= '0' && *r <= '9'; r++){ v = v * 10 + (*r - '0'); any = 1; }
+        if(!any) console_puts("usage: hda gain DECIBELS (e.g. hda gain -18), then beep or hda out\n");
+        else if(hda_out_gain_db(neg ? -v : v) != 0) console_puts("hda: no sound card\n");
+        else console_printf("gain: output amplifiers set to %d dB each (clamped to the codec range); now try: beep\n", neg ? -v : v);
+    }
     else if(!strcmp(arg, "out")){
         /* the pin after the word, in hex (hda out 0b); none: the one the driver chose */
         const char *r = a + n;
@@ -573,7 +583,7 @@ static void cmd_hda(const char *argin){
         if(hda_out_test(pin, 440, 1000) != 0) console_puts("hda: that pin has no output converter (hda lists them)\n");
         else console_puts("out: done - quiet means that pin is not the speaker\n");
     }
-    else console_printf("hda: I do not know \"%s\". Use:  hda   |   hda all   |   hda level   |   hda out [pin]   |   hda stop\n", arg);
+    else console_printf("hda: I do not know \"%s\". Use:  hda   |   hda all   |   hda level   |   hda out [pin]   |   hda stop   |   hda gain DB\n", arg);
 }
 
 /* dictate [SECONDS]: records from the microphone and prints what was said */

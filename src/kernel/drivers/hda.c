@@ -174,6 +174,29 @@ static void program_output(int dac, int pin){
     send(cmd12(pin, 0x707, 0xC0));                                /* output enable + EAPD */
 }
 
+/* Sets both output amplifiers (DAC and pin) to a gain in decibels each, clamping to what the codec's
+ * amplifier steps allow. For testing with the shell's `hda gain` whether speaker distortion is level
+ * (amplifier driven too hot) or hardware. */
+int hda_out_gain_db(int db){
+    if(!ready && hda_init() != 0) return -1;
+    if(db < -40) db = -40;
+    if(db > 12) db = 12;
+    u32 dwc = get_param(dac_nid, 0x09), pwc = get_param(pin_nid, 0x09);
+    if(dwc == HDA_NO_ANSWER) dwc = 0;
+    if(pwc == HDA_NO_ANSWER) pwc = 0;
+    int dg = hda_amp_gain_for_db(amp_caps(dac_nid, dwc, 1), db);
+    int pg = hda_amp_gain_for_db(amp_caps(pin_nid, pwc, 1), db);
+    for(int idx = 0; idx < 2; idx++){
+        send(cmd4(dac_nid, 0x3, 0x8000u | ((u32)idx << 8) | (u32)dg));
+        send(cmd4(pin_nid, 0x3, 0x8000u | ((u32)idx << 8) | (u32)pg));
+    }
+    send(cmd4(dac_nid, 0x3, 0x8000u | 0x2000u | (u32)dg));            /* left */
+    send(cmd4(pin_nid, 0x3, 0x8000u | 0x2000u | (u32)pg));
+    send(cmd4(dac_nid, 0x3, 0x8000u | 0x4000u | (u32)dg));            /* right */
+    send(cmd4(pin_nid, 0x3, 0x8000u | 0x4000u | (u32)pg));
+    return 0;
+}
+
 int hda_init(void){
     if(ready) return 0;
     pci_dev_t *d = pci_find_class(0x04, 0x03);       /* multimedia / audio */
@@ -401,8 +424,10 @@ int hda_out_test(int pin, int hz, int ms){
     int dac = -1;
     for(int i = 0; i < out_found && i < 8; i++) if(out_all[i].nid == pin) dac = out_all[i].dac;
     if(dac < 0) return -1;
-    dac_nid = dac; pin_nid = pin;
-    program_output(dac, pin);
+    if(dac != dac_nid || pin != pin_nid){          /* switching path re-programs it (resetting gain to 0 dB) */
+        dac_nid = dac; pin_nid = pin;
+        program_output(dac, pin);
+    }                                              /* the same path keeps a gain set by hda gain */
     return hda_play_tone(hz, ms);
 }
 
