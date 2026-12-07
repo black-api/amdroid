@@ -548,6 +548,13 @@ run-vnc: $(ISO)
 		-device qemu-xhci -device usb-tablet \
 		-netdev user,id=n0 -device e1000,netdev=n0
 
+# Copy the current kernel to the update volume of a stick made by tools/dell/make-usb.sh.
+# The stick keeps its boot image; only /boot/amdroid.elf on it changes.
+#   make usb-update USB=/dev/sdX
+usb-update: $(KERNEL)
+	@[ -n "$(USB)" ] || { echo "usage: make usb-update USB=/dev/sdX"; exit 1; }
+	sudo tools/dell/update-usb.sh "$(USB)" "$(KERNEL)"
+
 # The phone as the emulator's screen over USB: QEMU runs here, the phone's browser
 # shows the screen and sends touches/keys through `adb reverse` (no app to install).
 usb-display: $(ISO)
@@ -574,7 +581,7 @@ kvm:
 		lsmod 2>/dev/null | grep -qE '^kvm_(intel|amd)' && echo "  the kvm module is loaded but /dev/kvm is missing or not writable - check its permissions"; \
 	fi; :
 
-.PHONY: all clean run run-hd run-disk run-vnc usb-display phone-bundle disk pkgs store-server store-export userprogs kvm mediatest FORCE
+.PHONY: all clean run run-hd run-disk run-vnc usb-display usb-update phone-bundle disk pkgs store-server store-export userprogs kvm mediatest FORCE
 
 # Header dependencies (written by -MMD): a changed header rebuilds the files that use it.
 -include $(OBJS:.o=.d) $(HUSSER_OBJS:.o=.d)

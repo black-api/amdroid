@@ -31,6 +31,24 @@ On the first start:
 - A card that is already a FAT32 volume (even with other labels) is simply used, nothing is erased.
 - A card that Am-Droid itself made, which is damaged or full, is set up again without asking.
 
+## Updating the stick (no rewrite)
+
+`make-usb.sh` now leaves an extra **AMDROID-UPD** FAT32 volume on the rest of the stick and puts a
+copy of the kernel on it as `/boot/amdroid.elf`. GRUB prefers that copy and falls back to the kernel
+inside the ISO when it is missing or will not load.
+
+After a build, copy the new kernel over:
+
+    make usb-update USB=/dev/sdX
+
+or, directly:
+
+    sudo tools/dell/update-usb.sh /dev/sdX out/amdroid.elf
+
+That is an ordinary file copy (about 90 MB) and checks the result against the file on the PC. The boot
+image, the menu and the rest of the stick are untouched, so the stick never has to be written again.
+Because the volume is plain FAT32, a PC can also mount it and replace `boot/amdroid.elf` by hand.
+
 ## Option 2: a bootable SD card in a USB card reader
 
 The BIOS of this laptop starts only from USB, not from the built-in slot, so the card needs a USB reader.
