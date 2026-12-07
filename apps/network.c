@@ -3,7 +3,7 @@
 #include "amdroid/net.h"
 #include "amdroid/nic.h"
 #include "amdroid/wireless.h"
-#include "amdroid/iwlwifi.h"
+#include "amdroid/wifidrv.h"
 #include "amdroid/wifi.h"
 
 static char ping_result[48] = "";
@@ -14,15 +14,21 @@ static rect_t ping_btn(rect_t b){ return (rect_t){ b.x, b.y + 5 * 40 + 20, 260, 
 /* Wi-Fi and Bluetooth: what was found, and whether there is a driver for it */
 static void wireless_rows(rect_t b, u32 y){
     const char *w = wireless_wifi(), *t = wireless_bt();
-    char line[96];
+    char line[160], state[200];                                       /* the summary is under 160 characters, so there is room for the tail */
     ui_text(b.x, y, "Wi-Fi", C_MUTED, UI_SCALE);
-    int ws = iwlwifi_state();
+    int ws = wifidrv_state();
+    state[0] = 0;
     if(w[0]){
-        ui_copy(line, w, sizeof line);
-        ui_cat(line, ws >= 3 ? " - on (see Settings > Network)" : ws == 2 ? " - off (Settings > Network)" : " - no driver for this card");
+        /* "Intel Centrino Ultimate-N 6300 (8086:422b): driver ready": the chip on one line, how it is on the next (the window is narrow) */
+        ui_copy(line, wifidrv_summary(), sizeof line);
+        for(int i = 0; line[i]; i++)
+            if(line[i] == ':' && line[i + 1] == ' '){ line[i] = 0; ui_copy(state, line + i + 2, sizeof state); break; }
+        if(ws >= WD_READY) ui_cat(state, ws >= WD_RUNNING ? " - on (Settings > Network)" : " - off (Settings > Network)");
     }
     else ui_copy(line, "No Wi-Fi card found", sizeof line);
-    ui_text(b.x + 200, y, line, w[0] ? (ws >= 2 ? C_DIM : C_WARN) : C_DIM, 1);
+    u32 col = w[0] ? (ws >= WD_READY ? C_DIM : C_WARN) : C_DIM;
+    ui_text(b.x + 200, y, line, col, 1);
+    if(state[0]) ui_text(b.x + 200, y + 16, state, col, 1);
     y += 40;
     ui_text(b.x, y, "Bluetooth", C_MUTED, UI_SCALE);
     if(t[0]){ ui_copy(line, t, sizeof line); ui_cat(line, " - no driver yet"); }

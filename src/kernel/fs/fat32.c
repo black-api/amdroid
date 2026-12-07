@@ -129,6 +129,14 @@ int fat32_mount_boot(void){
 
 int fat32_on_usb(void){ return on_usb; }
 
+/* where the files live, in words for the screen: "SD card", "USB disk", "disk"; "" when nothing is mounted */
+const char *fat32_volume_name(void){
+    if(!mounted || !vol_dev) return "";
+    if(on_usb || (vol_dev->name[0] == 'u' && vol_dev->name[1] == 's')) return "USB disk";
+    if(vol_dev->name[0] == 's' && vol_dev->name[1] == 'd') return "SD card";
+    return "disk";
+}
+
 static u32 cluster_to_lba(u32 c){ return data_start + (c-2)*sectors_per_cluster; }
 
 /* One FAT sector holds 128 entries: keep the last one read, so walking a chain or looking for

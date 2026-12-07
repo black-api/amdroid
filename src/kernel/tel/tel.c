@@ -28,8 +28,10 @@
 #include "amdroid/tel.h"
 #include "amdroid/net.h"
 #include "amdroid/hda.h"
+#include "amdroid/micagc.h"
 #include "amdroid/timer.h"
 #include "amdroid/rtc.h"
+#include "amdroid/netclock.h"
 #include "amdroid/ui.h"
 #include "amdroid/gui.h"
 #include "string.h"
@@ -157,23 +159,19 @@ static u32 tx_n = 0;
 static i32 dec_acc = 0;
 static int dec_n = 0;
 static i16 cap_scratch[1024 * 2];
+static mic_agc_t agc;                  /* automatic volume for what the microphone picks up */
 static u64 wrote_bytes = 0;         /* bytes handed to the card since this call's stream started */
 static i16 up_last = 0;             /* the last 8 kHz sample, to draw a line from */
 
 static void dbg(const char *a, const char *b){ for(const char *p = "[amtel] "; *p; p++) serial_putc(*p); for(; *a; a++) serial_putc(*a); if(b){ serial_putc(' '); for(; *b; b++) serial_putc(*b); } serial_putc('\n'); }
 
 
-/* ---- time ---- */
+/* ---- time ----
+ * The real time, from a time server (netclock.c), not the BIOS clock: a BIOS clock that is a time zone
+ * or a wrong date off made every invite look like a replay, and signed our own messages with the wrong time. */
 static u32 unix_now(void){
-    rtc_time_t t;
-    rtc_read(&t);
-    int y = t.year, m = t.month, d = t.day;
-    y -= m <= 2;
-    int era = y / 400, yoe = y - era * 400;
-    int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-    int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    long days = (long)era * 146097 + doe - 719468;
-    return (u32)(days * 86400 + t.hour * 3600 + t.min * 60 + t.sec);
+    i64 t = clock_real_unix();
+    return t < 0 ? 0 : (u32)t;
 }
 
 /* ---- numbers: 9 digits, given out by the service ---- */
@@ -385,7 +383,7 @@ static void audio_stop(void){
 }
 static void mic_start(void){
     if(mic_on || !hda_mic_present()) return;
-    if(hda_capture_start() == 0) mic_on = 1;
+    if(hda_capture_start() == 0){ mic_on = 1; micagc_reset(&agc); }
 }
 
 /* sealed packets to wherever the other side has been heard from, or to every address it offered */
@@ -406,11 +404,12 @@ static void pump_mic(void){
     int peak = 0;
     for(u32 i = 0; i < got; i++){
         int l = cap_scratch[i * 2], r = cap_scratch[i * 2 + 1];
-        int m = (l + r) / 2;
+        int m = (l + r) / 2;                           /* for the level meter */
         if(m > peak) peak = m; else if(-m > peak) peak = -m;
-        dec_acc += m;
+        dec_acc += l + r;                              /* the sum, not the average: a microphone on one side only would lose half its volume */
         if(++dec_n == UP){
-            if(tx_n < FRAME * 4) tx_pend[tx_n++] = (i16)(dec_acc / UP);
+            int v = dec_acc / UP;
+            if(tx_n < FRAME * 4) tx_pend[tx_n++] = (i16)(v > 32767 ? 32767 : v < -32767 ? -32767 : v);
             dec_acc = 0; dec_n = 0;
         }
     }
@@ -419,7 +418,10 @@ static void pump_mic(void){
     while(tx_n >= FRAME){
         if(!call.mute && media_ok){
             u8 ul[FRAME];
-            for(int i = 0; i < FRAME; i++) ul[i] = am_ulaw_enc(tx_pend[i]);
+            i16 fr[FRAME];
+            for(int i = 0; i < FRAME; i++) fr[i] = tx_pend[i];
+            micagc_apply(&agc, fr, FRAME);             /* lift a quiet microphone, never clip a loud one */
+            for(int i = 0; i < FRAME; i++) ul[i] = am_ulaw_enc(fr[i]);
             media_send(AM_T_AUDIO, ul, FRAME);
             call.tx_packets++;
         }

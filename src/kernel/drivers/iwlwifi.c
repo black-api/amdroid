@@ -16,6 +16,7 @@
 #include "amdroid/pmm.h"
 #include "amdroid/timer.h"
 #include "amdroid/console.h"
+#include "amdroid/fat32.h"
 #include <string.h>
 
 #define WLOG(fmt, ...) console_printf("[iwl] " fmt "\n", ##__VA_ARGS__)
@@ -194,6 +195,8 @@ typedef struct {
     int force;                                  /* start the firmware even though the switch reads off */
     iwl_fw_t fw;
     int fw_ok;
+    int fw_disk;                                /* the firmware was read from the data disk (it was not built in) */
+    const char *fw_bad;                         /* why the file on the disk could not be used (0: there is none, or it is fine) */
     /* RX */
     u32 *rbd;                                   /* the ring of buffer descriptors */
     u8  *stts;                                  /* status written by the card */
@@ -1193,10 +1196,37 @@ int iwlwifi_switch_on(void){
 }
 void iwlwifi_force(int on){ W.force = on; }
 
+/* The firmware may come from the data disk when none was built in. The disk is mounted after the card is probed, so this looks
+ * again whenever something wants the radio (the file may have been put there since), but not more often than once a second: it reads the disk. */
+static u64 fw_looked_at; static int fw_looked;
+static int fw_ensure(void){
+    if(W.fw_ok) return 1;
+    if(W.state < 2 || !fat32_ready()) return 0;
+    u64 now = timer_ticks();
+    if(fw_looked && now - fw_looked_at < 100) return 0;
+    fw_looked = 1; fw_looked_at = now;
+    const char *why = 0;
+    int rc = iwl_fw_from_disk(&W.fw, &why);
+    W.fw_bad = rc == -2 ? why : 0;
+    if(rc == 0){
+        W.fw_ok = 1; W.fw_disk = 1;
+        WLOG("firmware %s (API %u) read from the %s: INIT %u+%u bytes, RUNTIME %u+%u bytes", W.fw.version, W.fw.api, fat32_volume_name(),
+             W.fw.init_inst_len, W.fw.init_data_len, W.fw.inst_len, W.fw.data_len);
+        return 1;
+    }
+    static int logged = 1;                                          /* what was last said: the screens ask every second, the log should not repeat itself */
+    if(rc != logged){
+        logged = rc;
+        if(rc == -2) WLOG("%s", why);
+        else WLOG("no firmware file (%s) on the %s", IWL_FW_FILE, fat32_volume_name());
+    }
+    return 0;
+}
+
 int iwlwifi_up(void){
     if(W.state < 2){ WLOG("no card to start"); return -1; }
     if(W.state >= 3) return 0;
-    if(!W.fw_ok){ WLOG("no firmware in this build (it was not available when the OS was built)"); return -1; }
+    if(!fw_ensure()){ WLOG("no firmware: it was not built into this OS and there is no %s on the data disk (`wifi firmware` fetches it)", IWL_FW_FILE); return -1; }
     W.rfkill_off = iwlwifi_switch_on();
     if(!W.rfkill_off && !W.force){
         WLOG("the wireless switch is off (GP_CNTRL 0x%x): slide the wireless switch on the right side of the laptop to ON, or `wifi up force` to try anyway", (u32)rd(CSR_GP_CNTRL));
@@ -1265,7 +1295,7 @@ int iwlwifi_probe(void){
             W.fw_ok = 1;
             WLOG("firmware %s (API %u): INIT %u+%u bytes, RUNTIME %u+%u bytes", W.fw.version, W.fw.api, W.fw.init_inst_len, W.fw.init_data_len, W.fw.inst_len, W.fw.data_len);
         } else WLOG("the firmware that was built in is not a valid image");
-    } else WLOG("no firmware was built into this OS (copy iwlwifi-6000-4.ucode to firmware/ and rebuild)");
+    } else WLOG("no firmware was built into this OS: it is looked for on the data disk (%s) once that is mounted. (To build it in: copy iwlwifi-6000-4.ucode to firmware/ and rebuild)", IWL_FW_FILE);
 
     if(hw_start() != 0){ stop_device(); return -1; }
     W.rfkill_off = (rd(CSR_GP_CNTRL) & GP_HW_RFKILL_SW) ? 1 : 0;
@@ -1297,6 +1327,64 @@ void iwlwifi_status(void){
     static const char *names[] = { "no Wi-Fi card", "card found, not readable", "card ready, radio off", "radio running" };
     console_printf("wifi: %s (%04x:%04x)\n", names[W.state], 0x8086, (u32)W.devid);
     if(W.state >= 2) console_printf("  MAC %02x:%02x:%02x:%02x:%02x:%02x   wireless switch %s   firmware %s\n", W.mac[0], W.mac[1], W.mac[2], W.mac[3], W.mac[4], W.mac[5],
-                                    W.rfkill_off ? "ON" : "OFF", W.fw_ok ? W.fw.version : "not built in");
+                                    W.rfkill_off ? "ON" : "OFF", W.fw_ok ? W.fw.version : "not loaded");
+    if(W.state >= 2 && W.fw_ok) console_printf("  firmware from %s\n", W.fw_disk ? "the data disk" : "the OS itself (built in)");
     if(W.state >= 1) console_puts("  dmesg iwl - what the driver did, step by step\n");
 }
+
+/* ---- this driver's entry in the table of Wi-Fi drivers (wifidrv.c): everything above the chip reaches it through here ---- */
+static int drv_match(u16 vendor, u16 device){
+    if(vendor != 0x8086) return 0;
+    for(u32 i = 0; i < sizeof ids_6000 / sizeof ids_6000[0]; i++) if(device == ids_6000[i]) return 1;
+    for(u32 i = 0; i < sizeof ids_6000i / sizeof ids_6000i[0]; i++) if(device == ids_6000i[i]) return 1;
+    return 0;
+}
+static const char *drv_chip_name(u16 vendor, u16 device){
+    (void)vendor;
+    if(device == 0x422b || device == 0x4238) return "Intel Centrino Ultimate-N 6300";
+    if(device == 0x422c || device == 0x4239) return "Intel Centrino Advanced-N 6200";
+    return 0;
+}
+/* what is lacking, as the end of a sentence ("driver ready, but ..." / "Wi-Fi cannot start: ..."). Looks on the data disk, so the answer
+ * changes when the file is put there. */
+static const char *drv_missing(void){
+    if(W.state < 2 || fw_ensure()) return 0;
+    if(!fat32_ready()) return "Intel's firmware is not built into this OS, and there is no disk to read it from";
+    return W.fw_bad ? W.fw_bad : "Intel's firmware file is missing (" IWL_FW_FILE ")";
+}
+static const char *drv_get_firmware(void){
+    const char *e = iwl_fw_download();
+    fw_looked = 0;                                  /* look at the disk again at once */
+    return e;
+}
+
+const wifi_drv_t iwl_wifi_drv = {
+    .name = "Intel Wi-Fi, 6000 series",
+    .chips = "Centrino Ultimate-N 6300, Advanced-N 6200",
+    .match = drv_match,
+    .chip_name = drv_chip_name,
+    .probe = iwlwifi_probe,
+    .state = iwlwifi_state,
+    .up = iwlwifi_up,
+    .down = iwlwifi_down,
+    .switch_on = iwlwifi_switch_on,
+    .force = iwlwifi_force,
+    .mac = iwlwifi_mac,
+    .status = iwlwifi_status,
+    .missing = drv_missing,
+    .get_firmware = drv_get_firmware,
+    .radio_ready = iwl_radio_ready,
+    .channels = iwl_channels,
+    .set_rx = iwl_set_rx,
+    .poll = iwl_poll,
+    .scan_start = iwl_scan_start,
+    .scan_busy = iwl_scan_busy,
+    .tune = iwl_tune,
+    .associate = iwl_associate,
+    .unassociate = iwl_unassociate,
+    .tx = iwl_tx2,
+    .set_rate_from_rssi = iwl_set_rate_from_rssi,
+    .tx_rate_mbps = iwl_tx_rate_mbps,
+    .rx_counts = iwl_rx_counts,
+    .post_mortem = iwl_post_mortem,
+};

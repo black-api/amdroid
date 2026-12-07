@@ -19,4 +19,6 @@ int hda_mic_present(void);                      /* 1 if the card has an input pa
 int hda_capture_start(void);
 u32 hda_capture_read(int16_t *out, u32 max_frames);  /* new frames since the last call */
 void hda_capture_stop(void);
+int hda_out_test(int pin, int hz, int ms);       /* plays a tone through an output pin (0: the one chosen), re-programming it first */
+void hda_dump(int widgets);                     /* prints how the codec and the microphone are wired (1: every widget too) */
 #endif

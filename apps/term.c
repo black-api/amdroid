@@ -12,7 +12,6 @@
 #include "amdroid/ui.h"
 #include "amdroid/font.h"
 #include "amdroid/timer.h"
-#include "amdroid/rtc.h"
 #include "amdroid/auth.h"
 #include "amdroid/pmm.h"
 #include "amdroid/fat32.h"
@@ -187,7 +186,7 @@ static void run(const char *cmd){
     if(ui_streq(word, "help")){
         if(ui_streq(arg, "all")){ ui_copy(pend_cmd, "help", sizeof pend_cmd); pend_wait = 2; }
         else {
-            print("help  echo  clear  date  uptime  whoami  free  pwd  ls  cat  pkg");
+            print("help  echo  clear  date [sync]  uptime  whoami  free  pwd  ls  cat  pkg");
             print("hardware: dmesg [text]  hw  hw perf  wifi  ifconfig  dhcp  ping  dig  lspci  uname  reboot  shutdown");
             print("wifi: wifi up | scan | list | connect NUMBER [password] | disconnect | forget \"name\" | saved | off | log");
             print("keys: Left/Right/Home/End move, Delete/Backspace erase, Up/Down recall, Ctrl+A/E start/end, Ctrl+U/K/W erase before/after/word");
@@ -197,13 +196,6 @@ static void run(const char *cmd){
         print(arg);
     } else if(ui_streq(word, "clear")){
         head = count = 0;
-    } else if(ui_streq(word, "date")){
-        rtc_time_t t; rtc_read(&t);
-        char b[64];
-        ui_num(t.year, b); ui_cat(b, "-"); char m[8]; ui_num(t.month, m); ui_cat(b, m);
-        ui_cat(b, "-"); ui_num(t.day, m); ui_cat(b, m); ui_cat(b, " ");
-        ui_num(t.hour, m); ui_cat(b, m); ui_cat(b, ":"); ui_num(t.min, m); ui_cat(b, m);
-        print(b);
     } else if(ui_streq(word, "uptime")){
         u64 ticks = timer_ticks();
         print("up "); printn((u32)(ticks / 360000)); print("h ");

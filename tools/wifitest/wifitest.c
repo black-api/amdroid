@@ -10,6 +10,7 @@
 #include "amdroid/types.h"
 #include "amdroid/wifi.h"
 #include "amdroid/iwlwifi.h"
+#include "amdroid/wifidrv.h"
 #include "amdroid/ieee80211.h"
 #include "amdroid/wpacrypto.h"
 #include "amdroid/net.h"
@@ -20,26 +21,44 @@ u64 timer_ticks(void){ return now_ticks; }
 void timer_sleep(u64 ms){ now_ticks += ms / 10 + 1; }
 void console_printf(const char *fmt, ...){ if(!getenv("QUIET")){ va_list a; va_start(a, fmt); vprintf(fmt, a); va_end(a); } }
 void rand_fill(void *b, u32 n){ u8 *p = b; for(u32 i = 0; i < n; i++) p[i] = (u8)(rand() >> 7); }
-int fat32_ready(void){ return 0; }
-int fat32_read_path(const char *p, void *b, u32 m, u32 *o){ (void)p; (void)b; (void)m; (void)o; return -1; }
-int fat32_delete_path(const char *p){ (void)p; return 0; }
-int fat32_write_file(const char *n, const void *d, u32 s){ (void)n; (void)d; (void)s; return 0; }
+/* a disk with two files in memory (WIFI.CFG, WIFI.OFF): disk_present = 0 is "no SD card", disk_fail = 1 is a card that refuses writes */
+static int disk_present = 1, disk_fail;
+static struct { char name[16]; char data[2000]; u32 len; int used; } files[4];
+static int file_at(const char *n){ for(int i = 0; i < 4; i++) if(files[i].used && !strcmp(files[i].name, n)) return i; return -1; }
+int fat32_ready(void){ return disk_present; }
+const char *fat32_volume_name(void){ return disk_present ? "SD card" : ""; }
+int fat32_read_path(const char *p, void *b, u32 m, u32 *o){
+    int i = file_at(p); if(i < 0 || !disk_present) return -1;
+    u32 n = files[i].len < m ? files[i].len : m; memcpy(b, files[i].data, n); *o = files[i].len; return 0;
+}
+int fat32_delete_path(const char *p){ int i = file_at(p); if(i >= 0) files[i].used = 0; return 0; }
+int fat32_write_file(const char *n, const void *d, u32 s){
+    if(!disk_present || disk_fail) return -1;
+    int i = file_at(n);
+    if(i < 0){ for(i = 0; i < 4 && files[i].used; i++); if(i == 4) return -1; strcpy(files[i].name, n); files[i].used = 1; }
+    memcpy(files[i].data, d, s); files[i].len = s; return 0;
+}
+static int cable_up;
+int net_up(void){ return cable_up; }
 nic_t *nic_get(void){ return 0; }
 static nic_t *attached;
 void net_attach(nic_t *n){ attached = n; }
 nic_t *net_nic(void){ return attached; }
 
 static const u8 STA[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
-int iwlwifi_state(void){ return 3; }
+static int dstate = WD_READY, no_firmware;                          /* the fake chip: ready, radio off */
+int iwlwifi_state(void){ return dstate; }
 const u8 *iwlwifi_mac(void){ return STA; }
-int iwlwifi_up(void){ return 0; }
+int iwlwifi_up(void){ dstate = WD_RUNNING; return 0; }
 int iwlwifi_switch_on(void){ return 1; }
 void iwlwifi_force(int on){ (void)on; }
-void iwlwifi_down(void){}
+void iwlwifi_down(void){ dstate = WD_READY; }
+void iwlwifi_status(void){}
+static const char *fake_missing(void){ return no_firmware ? "the firmware file is missing" : 0; }
 
 /* ---------------- a fake radio and a fake access point ---------------- */
 static iwl_rx_fn rxfn;
-static int scan_g5 = -1, associated, tuned_chan;
+static int scan_g5 = -1, associated, tuned_chan, miss_scans;    /* miss_scans: TestNet is not heard in this many scans */
 static u8 tuned_bssid[6];
 int iwl_radio_ready(void){ return 1; }
 void iwl_set_rx(iwl_rx_fn f){ rxfn = f; }
@@ -205,14 +224,26 @@ int iwl_tx2(const u8 *f, u32 len, int data, int robust){
 void iwl_poll(void){
     if(scan_g5 >= 0){
         int g5 = scan_g5; scan_g5 = -1;
+        if(miss_scans > 0 && g5) miss_scans--;
         for(int i = 0; i < NAPS; i++){
             if((aps[i].chan > 14) != g5) continue;
+            if(miss_scans > 0 && !strcmp(aps[i].ssid, "TestNet")) continue;
             u8 b[300]; u32 n = build_beacon(b, &aps[i]);
             if(rxfn) rxfn(b, n, aps[i].rssi, aps[i].chan);
         }
     }
 }
 int iwl_scan_start(int g5){ scan_g5 = g5; return 0; }
+
+/* the chip as a driver: wifi.c reaches it only through wifi_drv */
+static const wifi_drv_t testdrv = {
+    .name = "test chip", .chips = "none", .state = iwlwifi_state, .up = iwlwifi_up, .down = iwlwifi_down, .switch_on = iwlwifi_switch_on,
+    .force = iwlwifi_force, .mac = iwlwifi_mac, .status = iwlwifi_status, .missing = fake_missing, .radio_ready = iwl_radio_ready,
+    .channels = iwl_channels, .set_rx = iwl_set_rx, .poll = iwl_poll, .scan_start = iwl_scan_start, .scan_busy = iwl_scan_busy,
+    .tune = iwl_tune, .associate = iwl_associate, .unassociate = iwl_unassociate, .tx = iwl_tx2, .set_rate_from_rssi = iwl_set_rate_from_rssi,
+    .tx_rate_mbps = iwl_tx_rate_mbps, .rx_counts = iwl_rx_counts, .post_mortem = iwl_post_mortem,
+};
+const wifi_drv_t *wifi_drv = &testdrv;
 
 /* ---------------- the tests ---------------- */
 static int fails, checks;
@@ -230,7 +261,104 @@ static void ap_attach(const fakeap_t *a){
     A.gtk_id = 1;
 }
 
+static int disk_has(const char *file, const char *text){
+    int i = file_at(file); if(i < 0) return 0;
+    u32 tl = (u32)strlen(text);
+    for(u32 k = 0; k + tl <= files[i].len; k++) if(!memcmp(files[i].data + k, text, tl)) return 1;
+    return 0;
+}
+
 int main(void){
+    CHECK(wifi_state() == WS_OFF, "starts off");
+
+    /* ================= the machine starts: what is remembered, what the radio does by itself ================= */
+    disk_present = 0;                                                /* no disk yet (it is mounted a little later in the boot) */
+    CHECK(wifi_setup_wanted() == 1 && wifi_boot_wanted() == 1, "nothing saved, no cable: the start-up step is due and the radio comes on for it");
+    cable_up = 1;
+    CHECK(wifi_setup_wanted() == 0, "a cable network: no start-up step");
+    cable_up = 0;
+    no_firmware = 1;
+    CHECK(wifi_boot_wanted() == 0, "no firmware: the radio is not started at boot");
+    CHECK(wifi_start() == -1 && strstr(wifi_text(), "firmware"), "no firmware: starting says why (%s)", wifi_text());
+    no_firmware = 0;
+
+    disk_present = 1;                                                /* the disk is there; it holds a network from an earlier run */
+    {   /* its key is the one the password makes */
+        u8 pmk[32]; wpa_pmk("password123", (const u8 *)"TestNet", 7, pmk);
+        char line[100]; int k = sprintf(line, "TestNet\t");
+        for(int i = 0; i < 32; i++) k += sprintf(line + k, "%02x", pmk[i]);
+        line[k++] = '\n';
+        fat32_write_file("WIFI.CFG", line, (u32)k);
+    }
+    CHECK(wifi_saved_count() == 1 && !strcmp(wifi_saved_name(0), "TestNet"), "the saved network is read from the disk (%d)", wifi_saved_count());
+    CHECK(wifi_boot_wanted() == 1, "a saved network: the radio is wanted while the machine starts");
+    CHECK(wifi_setup_wanted() == 0, "a saved network: no start-up step");
+    /* the firmware file is gone (the radio could not be started at boot): the automatic join says why, once, instead of staying silent */
+    no_firmware = 1;
+    wifi_autostart();
+    {
+        const char *an = wifi_autostart_note();
+        CHECK(an && strstr(an, "firmware") && strlen(an) < 70, "no firmware: the start-up join says so, short enough for a notification (%s)", an ? an : "-");
+    }
+    CHECK(wifi_autostart_note() == 0, "and only once");
+    no_firmware = 0;
+    CHECK(wifi_start() == 0, "boot: the radio starts");
+    ap_attach(&aps[0]); miss_scans = 1;                              /* the first scan does not hear the router */
+    for(int i = 0; i < 6000 && wifi_state() != WS_UP; i++){ now_ticks++; wifi_tick(); wifi_autostart(); }   /* the desktop, frame by frame */
+    CHECK(wifi_state() == WS_UP && A.state == 3 && A.bad_mic == 0, "joins the saved network by itself, after a second scan (%d, %s)", wifi_state(), wifi_text());
+    CHECK(wifi_remembered() == 1, "it was already remembered");
+    wifi_disconnect(); wifi_stop();
+    CHECK(wifi_state() == WS_OFF, "radio off again");
+
+    /* the router never shows: three tries, then it says so and stops */
+    miss_scans = 99;
+    CHECK(wifi_start() == 0, "radio on again re-arms the automatic join");
+    for(int i = 0; i < 8000; i++){ now_ticks++; wifi_tick(); wifi_autostart(); }
+    CHECK(wifi_state() == WS_READY && strstr(wifi_text(), "Could not join a saved network"), "gives up after three tries (%s)", wifi_text());
+    {
+        const char *an = wifi_autostart_note();
+        CHECK(an && strstr(an, "Could not join a saved network"), "and tells the desktop, for a notification (%s)", an ? an : "-");
+    }
+    CHECK(wifi_autostart_note() == 0, "once");
+    miss_scans = 0;
+
+    /* "not now": the radio goes off, and neither the step nor the radio at boot comes back */
+    wifi_forget("TestNet");
+    CHECK(wifi_saved_count() == 0 && !disk_has("WIFI.CFG", "TestNet"), "forgotten on the disk too");
+    wifi_setup_skip();
+    CHECK(wifi_state() == WS_OFF && file_at("WIFI.OFF") >= 0, "not now: radio off, and kept on the disk");
+    CHECK(wifi_setup_wanted() == 0 && wifi_boot_wanted() == 0, "not now: no step and no radio at the next start");
+    CHECK(wifi_start() == 0 && file_at("WIFI.OFF") < 0, "switching Wi-Fi on again clears it");
+
+    /* a new network, typed in: remembered on the disk, and the screen says so */
+    wifi_scan(); run(10);
+    ap_attach(&aps[0]);
+    CHECK(wifi_connect("TestNet", "password123") == 0, "join with a typed password");
+    until_state(WS_UP, 400);
+    CHECK(wifi_state() == WS_UP && wifi_remembered() == 1 && strstr(wifi_text(), "remembered on the SD card"), "remembered, and says where (%s)", wifi_text());
+    CHECK(disk_has("WIFI.CFG", "TestNet"), "WIFI.CFG holds it");
+    wifi_disconnect(); wifi_forget("TestNet");
+    /* no disk: it still joins, and the screen says it will be forgotten */
+    disk_present = 0;
+    ap_attach(&aps[0]);
+    CHECK(wifi_connect("TestNet", "password123") == 0, "join with no disk");
+    until_state(WS_UP, 400);
+    CHECK(wifi_state() == WS_UP && wifi_remembered() == -1 && strstr(wifi_text(), "No disk"), "no disk: not remembered, and it says so (%s)", wifi_text());
+    CHECK(!strcmp(wifi_store_name(), ""), "no disk: no store name");
+    wifi_disconnect(); wifi_forget("TestNet");
+    /* a card that refuses writes is the same as no disk */
+    disk_present = 1; disk_fail = 1;
+    ap_attach(&aps[0]);
+    CHECK(wifi_connect("TestNet", "password123") == 0, "join with a card that refuses writes");
+    until_state(WS_UP, 400);
+    CHECK(wifi_state() == WS_UP && wifi_remembered() == -1, "write refused: not remembered (%d)", wifi_remembered());
+    wifi_disconnect(); wifi_forget("TestNet");
+    disk_fail = 0;
+    CHECK(wifi_saved_count() == 0, "nothing left saved before the main checks (%d)", wifi_saved_count());
+    wifi_stop();
+    fat32_delete_path("WIFI.OFF");
+
+    /* ================= the radio, scanning, joining ================= */
     CHECK(wifi_state() == WS_OFF, "starts off");
     CHECK(wifi_start() == 0, "radio start");
     CHECK(wifi_state() == WS_READY, "ready after start (%d)", wifi_state());

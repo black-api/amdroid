@@ -5,6 +5,9 @@
 #include "amdroid/js.h"
 #include "string.h"
 int web_youtube_reader(void);
+/* (defined further down; the module scan above them needs these) */
+static int name_eq(const char *a, const char *b);
+const char *wnode_attr_get(wnode_t *n, const char *name);
 
 #define W_MAX_DEPTH 160
 /* Nodes come from chunks made as a page needs them (a long Wikipedia article has 30,000+). */
@@ -27,6 +30,7 @@ int web_nscripts = 0;
  * Scripts run in document order once every external one has arrived. */
 static char *script_src[WEB_SCRIPTS_MAX];
 static u8 script_wait[WEB_SCRIPTS_MAX];   /* 1: external, not here yet */
+static wnode_t *script_node[WEB_SCRIPTS_MAX];   /* the <script> element each entry came from */
 static int scripts_deferred = 0;          /* web_load held the scripts back */
 
 static void js_append(const char *text, u32 add, int idx){
@@ -44,6 +48,7 @@ static void js_append(const char *text, u32 add, int idx){
 }
 
 int web_script_count(void){ return web_nscripts; }
+wnode_t *web_script_node(int i){ return i >= 0 && i < web_nscripts ? script_node[i] : NULL; }
 const char *web_script_src(int i){ return i >= 0 && i < web_nscripts && script_wait[i] ? script_src[i] : NULL; }
 void web_add_script(int i, const char *text, u32 len){
     if(i < 0 || i >= web_nscripts || !script_wait[i]) return;
@@ -62,6 +67,239 @@ int web_run_scripts(void){
     scripts_deferred = 0;
     dom_run_scripts();
     return 1;
+}
+
+/* ---- ES modules ----
+ * SvelteKit (and other bundlers) boot from ES modules: the page lists <link rel=modulepreload>
+ * chunks and an inline script calls import(). The browser fetches each one before the scripts
+ * run, and the engine's module loader finds the text here by its absolute URL. */
+#define WEB_MODULES_MAX 192
+static char *mod_url[WEB_MODULES_MAX];
+static char *mod_src[WEB_MODULES_MAX];
+static u32 mod_len[WEB_MODULES_MAX];
+static u8 mod_have[WEB_MODULES_MAX];
+static u8 mod_scanned[WEB_MODULES_MAX];
+static int mod_n = 0;
+
+int web_module_count(void){ return mod_n; }
+const char *web_module_href(int i){ return i >= 0 && i < mod_n ? mod_url[i] : NULL; }
+int web_module_have(int i){ return i >= 0 && i < mod_n && mod_have[i]; }
+int web_modules_pending(void){
+    int n = 0;
+    for(int i = 0; i < mod_n; i++) n += !mod_have[i];
+    return n;
+}
+const char *web_module_text(const char *url, u32 *len){
+    for(int i = 0; i < mod_n; i++){
+        if(mod_have[i] && mod_src[i] && strcmp(mod_url[i], url) == 0){ if(len) *len = mod_len[i]; return mod_src[i]; }
+    }
+    if(len) *len = 0;
+    return NULL;
+}
+
+static char *dup_str(const char *s){
+    u32 n = (u32)strlen(s);
+    char *d = kmalloc(n + 1);
+    if(d) memcpy(d, s, n + 1);
+    return d;
+}
+static int mod_find(const char *url){
+    for(int i = 0; i < mod_n; i++) if(strcmp(mod_url[i], url) == 0) return i;
+    return -1;
+}
+int web_module_add(const char *url){
+    if(!url || !url[0]) return -1;
+    int i = mod_find(url);
+    if(i >= 0) return i;
+    if(mod_n >= WEB_MODULES_MAX) return -1;
+    i = mod_n;
+    mod_url[i] = dup_str(url);
+    if(!mod_url[i]) return -1;
+    mod_src[i] = NULL; mod_len[i] = 0; mod_have[i] = 0; mod_scanned[i] = 0;
+    mod_n++;
+    return i;
+}
+void web_module_put(int i, const char *text, u32 len){
+    if(i < 0 || i >= mod_n || mod_have[i]) return;
+    if(text && len){
+        mod_src[i] = kmalloc(len + 1);
+        if(!mod_src[i]) return;
+        memcpy(mod_src[i], text, len);
+        mod_src[i][len] = 0;
+        mod_len[i] = len;
+    }
+    mod_have[i] = 1;
+}
+
+/* a/b/../c -> a/c; only the path part is touched */
+static void clean_path(char *p){
+    static char tmp[512];
+    u32 n = 0;
+    const char *s = p;
+    if(*s == '/'){ tmp[n++] = '/'; s++; }
+    while(*s && n + 1 < sizeof tmp){
+        if(*s == '/'){ s++; continue; }
+        const char *seg = s;
+        while(*s && *s != '/') s++;
+        u32 len = (u32)(s - seg);
+        if(len == 1 && seg[0] == '.') continue;
+        if(len == 2 && seg[0] == '.' && seg[1] == '.'){
+            if(n > 1){ if(tmp[n - 1] == '/') n--; while(n > 1 && tmp[n - 1] != '/') n--; }
+            continue;
+        }
+        if(n && tmp[n - 1] != '/') tmp[n++] = '/';
+        for(u32 k = 0; k < len && n + 1 < sizeof tmp; k++) tmp[n++] = seg[k];
+    }
+    if(!n) tmp[n++] = '/';
+    tmp[n] = 0;
+    strcpy(p, tmp);
+}
+
+/* Absolute module URL for spec against base ("https://h/a/b.js" + "../c.js"). */
+void web_url_join(const char *base, const char *spec, char *out, u32 cap){
+    u32 n = 0;
+    while(spec && (*spec == ' ' || *spec == '\t' || *spec == '\n')) spec++;
+    out[0] = 0;
+    if(!spec || !spec[0]){ if(base) for(; base[n] && n + 1 < cap; n++) out[n] = base[n]; out[n] = 0; return; }
+    if(!strncmp(spec, "http://", 7) || !strncmp(spec, "https://", 8) || !strncmp(spec, "data:", 5)){
+        for(; spec[n] && n + 1 < cap; n++) out[n] = spec[n];
+        out[n] = 0;
+        return;
+    }
+    const char *ss = base ? strstr(base, "://") : NULL;
+    if(!ss){ for(; spec[n] && n + 1 < cap; n++) out[n] = spec[n]; out[n] = 0; return; }
+    u32 pre = (u32)(ss - base) + 3;                  /* "https://" */
+    const char *auth = base + pre;
+    const char *ap = auth;
+    while(*ap && *ap != '/' && *ap != '?' && *ap != '#') ap++;
+    u32 alen = (u32)(ap - auth);
+    if(pre + alen + 1 >= cap) return;
+    memcpy(out, base, pre); n = pre;
+    memcpy(out + n, auth, alen); n += alen;
+    char path[512];
+    u32 pl = 0;
+    if(spec[0] == '/' && spec[1] == '/'){           /* another host: keep the base's scheme */
+        u32 sl = (u32)(ss - base) + 1;              /* "https:" */
+        n = sl;                                     /* drop the base's host */
+        for(; *spec && n + 1 < cap; spec++) out[n++] = *spec;
+        out[n] = 0;
+        return;
+    }
+    if(spec[0] == '/'){ path[pl++] = '/'; spec++; }
+    else {
+        const char *bp = ap;                         /* the base's path */
+        const char *last = NULL;
+        for(const char *q = bp; *q && *q != '?' && *q != '#'; q++) if(*q == '/') last = q;
+        if(last){ u32 d = (u32)(last - bp) + 1; for(u32 k = 0; k < d && pl + 1 < sizeof path; k++) path[pl++] = bp[k]; }
+        else path[pl++] = '/';
+    }
+    for(; *spec && *spec != '?' && *spec != '#' && pl + 1 < sizeof path; spec++) path[pl++] = *spec;
+    path[pl] = 0;
+    clean_path(path);
+    for(u32 k = 0; path[k] && n + 1 < cap; k++) out[n++] = path[k];
+    out[n] = 0;
+}
+
+/* Every quoted module specifier after "from" or "import" in an ES module or a boot script. */
+static void scan_specs(const char *s, u32 n, const char *base){
+    for(u32 i = 0; i + 4 < n; i++){        char c = s[i];
+        if(c != 'f' && c != 'i') continue;
+        if(i && ((s[i-1] >= 'a' && s[i-1] <= 'z') || (s[i-1] >= 'A' && s[i-1] <= 'Z') ||
+                 (s[i-1] >= '0' && s[i-1] <= '9') || s[i-1] == '_' || s[i-1] == '$')) continue;
+        u32 j;
+        if(c == 'f'){
+            if(memcmp(s + i, "from", 4) != 0) continue;
+            j = i + 4;
+            if(j < n && ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z'))) continue;
+        } else {
+            if(i + 6 > n || memcmp(s + i, "import", 6) != 0) continue;
+            j = i + 6;
+            if(j < n && ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') || s[j] == '.')) continue;
+        }
+        while(j < n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r')) j++;
+        if(j < n && s[j] == '('){ j++; while(j < n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n')) j++; }
+        if(j >= n || (s[j] != '"' && s[j] != '\'')) continue;
+        char q = s[j++];
+        u32 a = j;
+        while(j < n && s[j] != q){ if(s[j] == '\\') j++; j++; }
+        u32 len = j - a;
+        if(len < 2 || (s[a] != '.' && s[a] != '/')) continue;
+        char spec[256];
+        u32 k = 0;
+        for(; k < len && k + 1 < sizeof spec; k++) spec[k] = s[a + k];
+        spec[k] = 0;
+        char url[512];
+        web_url_join(base, spec, url, sizeof url);
+        web_module_add(url);
+    }
+    /* Bundlers also name their lazy chunks in string tables ("../nodes/0.abc.js"), so any
+     * relative .js literal is worth having before the script runs. */
+    for(u32 i = 0; i + 4 < n; i++){
+        char q = s[i];
+        if(q != '"' && q != '\'') continue;
+        u32 a = ++i;
+        while(i < n && s[i] != q){ if(s[i] == '\\') i++; i++; }
+        u32 len = i - a;
+        if(len < 5 || len > 200) continue;
+        if(s[a] != '.' && s[a] != '/') continue;
+        if(memcmp(s + i - 3, ".js", 3) != 0) continue;
+        char spec[256];
+        u32 k = 0;
+        for(; k < len && k + 1 < sizeof spec; k++) spec[k] = s[a + k];
+        spec[k] = 0;
+        char url[512];
+        web_url_join(base, spec, url, sizeof url);
+        web_module_add(url);
+    }
+}
+
+/* Scans a fetched module for the imports it will need next. */
+void web_module_scan(int i){
+    if(i < 0 || i >= mod_n || !mod_have[i] || mod_scanned[i]) return;
+    mod_scanned[i] = 1;
+    if(mod_src[i]) scan_specs(mod_src[i], mod_len[i], mod_url[i]);
+}
+
+/* The page's own inline scripts (the SvelteKit boot lives here) and its modulepreload links. */
+static void module_preloads(wnode_t *n){
+    for(; n; n = n->next){
+        if(!n->text && name_eq(n->tag, "link")){
+            const char *rel = wnode_attr_get(n, "rel");
+            const char *href = wnode_attr_get(n, "href");
+            if(rel && href && href[0]){
+                int pre = 0;
+                for(const char *q = rel; *q; q++){
+                    if(q[0] == 'm' && !strncmp(q, "modulepreload", 13)){ pre = 1; break; }
+                }
+                if(pre){
+                    char url[512];
+                    web_url_join(web_page_url(), href, url, sizeof url);
+                    web_module_add(url);
+                }
+            }
+        }
+        if(!n->text && n->first) module_preloads(n->first);
+    }
+}
+static int has_import_call(const char *s, u32 n){
+    for(u32 i = 0; i + 7 < n; i++)
+        if(s[i] == 'i' && !memcmp(s + i, "import(", 7)) return 1;
+    return 0;
+}
+void web_modules_init(void){
+    module_preloads(web_root);
+    /* Only pages that really boot from modules pay for this: otherwise an ordinary page's
+     * inline script mentioning "something.js" would hold its scripts up for a fetch. */
+    int want = mod_n > 0;
+    for(int i = 0; i < web_nscripts && !want; i++){
+        if(script_wait[i] || web_script_len[i] == 0) continue;
+        if(has_import_call(web_js + web_script_start[i], web_script_len[i])) want = 1;
+    }
+    if(!want) return;
+    for(int i = 0; i < web_nscripts; i++){
+        if(script_wait[i] || web_script_len[i] == 0) continue;      /* only text already here */
+        scan_specs(web_js + web_script_start[i], web_script_len[i], web_page_url());
+    }
 }
 char web_title_buf[128];
 char *web_link_list[WEB_LINKS_MAX];
@@ -531,6 +769,7 @@ static void parse_into(const char *html, u32 len, wnode_t *root, int fragment){
                !(web_youtube_reader() && wnode_attr_get(n, "src"))){   /* the reader needs no app scripts */
                 const char *src = wnode_attr_get(n, "src");
                 int idx = web_nscripts++;
+                script_node[idx] = n;
                 web_script_start[idx] = 0; web_script_len[idx] = 0;
                 if(src && src[0]){
                     u32 sl = (u32)strlen(src);
@@ -567,7 +806,8 @@ int web_load(const char *html, u32 len){
     web_root->st.display = W_BLOCK;
 
     parse_into(html, len, web_root, 0);
-    if(web_scripts_pending()) scripts_deferred = 1;     /* the browser fetches them, then web_run_scripts */
+    web_modules_init();
+    if(web_scripts_pending() || web_modules_pending()) scripts_deferred = 1;   /* the browser fetches them, then web_run_scripts */
     else dom_run_scripts();
     return 0;
 }
@@ -595,6 +835,12 @@ void web_free(void){
     web_js_len = 0;
     for(int i = 0; i < web_nscripts; i++){ if(script_src[i]) kfree(script_src[i]); script_src[i] = NULL; script_wait[i] = 0; }
     web_nscripts = 0;
+    for(int i = 0; i < mod_n; i++){
+        if(mod_url[i]) kfree(mod_url[i]);
+        if(mod_src[i]) kfree(mod_src[i]);
+        mod_url[i] = NULL; mod_src[i] = NULL; mod_len[i] = 0; mod_have[i] = 0; mod_scanned[i] = 0;
+    }
+    mod_n = 0;
     scripts_deferred = 0;
     dom_reset();
     web_title_buf[0] = 0;

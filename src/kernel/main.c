@@ -25,7 +25,7 @@
 #include "amdroid/acpi.h"
 #include "amdroid/smp.h"
 #include "amdroid/wireless.h"
-#include "amdroid/iwlwifi.h"
+#include "amdroid/wifidrv.h"
 #include "amdroid/wifi.h"
 #include "amdroid/nic.h"
 #include "amdroid/net.h"
@@ -69,7 +69,7 @@ static int step_acpi(void){ acpi_init(mb_rsdp); return 0; }
 static int step_smp(void){ smp_init(); return 0; }
 static int step_cpu(void){ return cpuboost(); }
 static int step_tpm(void){ return tpm_init(); }
-static int step_wifi(void){ return iwlwifi_probe(); }
+static int step_wifi(void){ return wifidrv_attach(); }
 static int step_wifi_on(void){ return wifi_start(); }       /* a network is saved: the radio comes on with the machine */
 static int step_xhci(void){
     extern int xhci_init(void);
@@ -163,11 +163,10 @@ void kernel_main(u32 magic, u32 mbi){
     pci_init();                       /* before the disks: SATA and NVMe controllers are PCI devices */
     blk_init();                       /* its drivers are guarded one by one */
     bg_run(BG_TPM, step_tpm);         /* TPM 1.2 / 2.0 on the TIS bus; no-op if there is none */
-    wireless_scan_pci();
-    bg_run(BG_WIFI, step_wifi);       /* Intel Wi-Fi (6000-series) foundation; no-op if not present */
+    wireless_scan_pci();              /* the Wi-Fi chips found, each with the driver that claims it (wifidrv.c) */
+    bg_run(BG_WIFI, step_wifi);       /* that driver sets its chip up (Intel 6000 series so far); no-op if there is none */
     if(fat32_init()==0) boot_log("[fat32] mounted\n");
     else boot_log("[fat32] no disk\n");
-    if(iwlwifi_state() >= 2 && wifi_boot_wanted()) bg_run(BG_WIFI, step_wifi_on);   /* joined later, by the desktop */
     fat32_autoformat_sd();        /* first boot: clear an unusable/full SD card */
 
     /* scheduler */
@@ -179,6 +178,9 @@ void kernel_main(u32 magic, u32 mbi){
     if(ext2_mount() == 0) boot_log("[ext2] mounted on the secondary disk\n");
     bg_run(BG_XHCI, step_xhci);
     bg_run(BG_NIC, step_net);
+    /* The Wi-Fi radio comes on here, with the disk (the saved networks) and the cable known: when a network is saved (the
+     * desktop joins it a few seconds later), or when the start-up step is going to offer Wi-Fi. */
+    if(wifi_boot_wanted()) bg_run(BG_WIFI, step_wifi_on);
 
     /* telephony: binds its UDP ports now, so a call can come in before the Phone app has
      * ever been opened (it says "no service" by itself when there is no network) */
@@ -194,6 +196,8 @@ void kernel_main(u32 magic, u32 mbi){
     boot_log("[boot] auth done\n");
     if(fb_ready()){
         fbcon_set_active(0);
+        /* a machine with a Wi-Fi chip, no cable network and no saved network: offer to join one, once (the radio is already on) */
+        if(wifi_setup_wanted()){ boot_log("[boot] wifi setup...\n"); gui_wifi_setup(); boot_log("[boot] wifi setup done\n"); }
         boot_log("[boot] gui_login...\n");
         gui_login();                /* graphical login: no password */
         boot_log("[boot] gui_login returned\n");

@@ -2703,6 +2703,811 @@ static js_obj_t *for_in_keys(js_val_t v){
 }
 
 /* ---- wiring ---- */
+/* ---- ES2023: the array copies (they leave the original alone) and Object.groupBy ---- */
+static js_obj_t *array_copy(js_val_t self){
+    js_obj_t *out = js_new_array();
+    if(self.t == JS_OBJ && self.o->is_array) for(int i = 0; i < self.o->nitems; i++) arr_push(out, self.o->items[i]);
+    return out;
+}
+NATIVE(arr_to_sorted){
+    (void)ctx;
+    return arr_sort(js_objv(array_copy(self)), argc, argv, NULL);
+}
+NATIVE(arr_to_reversed){
+    (void)ctx;
+    return arr_reverse(js_objv(array_copy(self)), argc, argv, NULL);
+}
+NATIVE(arr_to_spliced){
+    (void)ctx;
+    js_val_t copy = js_objv(array_copy(self));
+    arr_splice(copy, argc, argv, NULL);            /* splice returns what it removed, not what is left */
+    return copy;
+}
+NATIVE(arr_with){
+    (void)ctx;
+    js_obj_t *out = array_copy(self);
+    int n = out->nitems, idx = argc > 0 ? (int)js_to_num(argv[0]) : 0;
+    if(idx < 0) idx += n;
+    if(idx < 0 || idx >= n) return js_undef();              /* a browser throws a RangeError here */
+    out->items[idx] = argc > 1 ? argv[1] : js_undef();
+    return js_objv(out);
+}
+/* Object.groupBy(items, fn): { key: [items whose fn(item, i) was key] } */
+NATIVE(obj_group_by){
+    (void)ctx;
+    js_obj_t *out = js_new_object();
+    js_val_t items = arg(argc, argv, 0), fn = arg(argc, argv, 1);
+    if(items.t != JS_OBJ || !js_callable(fn)) return js_objv(out);
+    int len = items.o->is_array ? items.o->nitems : (int)js_to_num(js_get(items.o, "length"));
+    for(int i = 0; i < len && !STOP(); i++){
+        js_val_t v;
+        if(items.o->is_array) v = items.o->items[i];
+        else {
+            char nb[12]; int k = 0, x = i, tk = 0; char t[12];
+            do { t[tk++] = (char)('0' + x % 10); x /= 10; } while(x);
+            while(tk) nb[k++] = t[--tk];
+            nb[k] = 0;
+            v = js_get(items.o, nb);
+        }
+        js_val_t a[2] = { v, js_num(i) };
+        const char *ks = js_to_str(call_value(fn, js_undef(), 2, a));
+        char key[64];
+        u32 kn = 0;
+        while(ks && ks[kn] && kn + 1 < sizeof key){ key[kn] = ks[kn]; kn++; }
+        key[kn] = 0;
+        js_val_t g = js_get(out, key);
+        js_obj_t *bucket;
+        if(g.t == JS_OBJ && g.o->is_array) bucket = g.o;
+        else { bucket = js_new_array(); js_set(out, key, js_objv(bucket)); }
+        arr_push(bucket, v);
+    }
+    return js_objv(out);
+}
+
+/* ---- URL and URLSearchParams ----
+ * Parsing only: a URL's parts are read from what was parsed, and changing searchParams does not rewrite the
+ * URL's own strings (a browser would). Relative references are resolved against the base argument. */
+static js_obj_t *url_proto = NULL, *params_proto = NULL;
+#define PARAMS_HIDDEN "\x01q"
+static char ubuf[1024], tbuf[512], kbuf[256], vbuf[256], dbuf[256], ebuf[256];
+
+static js_obj_t *params_pairs(js_obj_t *o){
+    js_val_t p = js_get(o, PARAMS_HIDDEN);
+    if(p.t == JS_OBJ && p.o->is_array) return p.o;
+    js_obj_t *a = js_new_array();
+    js_set(o, PARAMS_HIDDEN, js_objv(a));
+    prop_t *pr = find_own(o, PARAMS_HIDDEN);
+    if(pr) pr->flags = PF_HIDDEN;
+    return a;
+}
+static int hx(int c){
+    if(c >= '0' && c <= '9') return c - '0';
+    if(c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if(c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static void url_encode(char *out, u32 cap, const char *s, int space_plus){
+    static const char *hd = "0123456789ABCDEF";
+    u32 n = 0;
+    for(; s && *s; s++){
+        u32 c = (unsigned char)*s;
+        int safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                   c == '-' || c == '_' || c == '.' || c == '!' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')';
+        if(c == ' ' && space_plus){ if(n + 1 < cap) out[n++] = '+'; continue; }
+        if(safe){ if(n + 1 < cap) out[n++] = (char)c; }
+        else if(n + 3 < cap){ out[n++] = '%'; out[n++] = hd[c >> 4]; out[n++] = hd[c & 15]; }
+    }
+    if(cap) out[n < cap ? n : cap - 1] = 0;
+}
+static void url_decode(char *out, u32 cap, const char *s, int plus_space){
+    u32 n = 0;
+    for(; s && *s; s++){
+        if(*s == '%' && s[1] && s[2]){
+            int h = hx(s[1]), l = hx(s[2]);
+            if(h >= 0 && l >= 0){ if(n + 1 < cap) out[n++] = (char)(h * 16 + l); s += 2; continue; }
+        }
+        if(*s == '+' && plus_space){ if(n + 1 < cap) out[n++] = ' '; continue; }
+        if(n + 1 < cap) out[n++] = *s;
+    }
+    if(cap) out[n < cap ? n : cap - 1] = 0;
+}
+static void params_add(js_obj_t *pairs, const char *k, const char *v){
+    js_obj_t *pr = js_new_array();
+    arr_push(pr, js_str_copy(k, (u32)strlen(k)));
+    arr_push(pr, js_str_copy(v, (u32)strlen(v)));
+    arr_push(pairs, js_objv(pr));
+}
+static void params_from_query(js_obj_t *pairs, const char *q){
+    while(q && *q){
+        u32 ki = 0, vi = 0;
+        while(*q && *q != '&' && *q != '=' && ki + 1 < sizeof kbuf) kbuf[ki++] = *q++;
+        kbuf[ki] = 0;
+        if(*q == '='){ q++; while(*q && *q != '&' && vi + 1 < sizeof vbuf) vbuf[vi++] = *q++; }
+        vbuf[vi] = 0;
+        if(*q == '&') q++;
+        if(!kbuf[0] && !vbuf[0]) continue;
+        url_decode(dbuf, sizeof dbuf, kbuf, 1);
+        url_decode(ebuf, sizeof ebuf, vbuf, 1);
+        params_add(pairs, dbuf, ebuf);
+    }
+}
+static int pair_key_is(js_obj_t *pairs, int i, const char *name){
+    if(i < 0 || i >= pairs->nitems) return 0;
+    js_val_t pr = pairs->items[i];
+    if(pr.t != JS_OBJ || !pr.o->is_array || pr.o->nitems < 2) return 0;
+    return strcmp(js_to_str(pr.o->items[0]), name) == 0;
+}
+
+NATIVE(urlsp_ctor){
+    (void)ctx;
+    js_obj_t *o = ctor_self(self, params_proto);
+    if(!o) o = new_with_proto(params_proto);
+    js_obj_t *pairs = js_new_array();
+    js_set(o, PARAMS_HIDDEN, js_objv(pairs));
+    { prop_t *pr = find_own(o, PARAMS_HIDDEN); if(pr) pr->flags = PF_HIDDEN; }
+    if(argc < 1) return js_objv(o);
+    js_val_t in = argv[0];
+    if(in.t == JS_STR){
+        const char *s = in.s ? in.s : "";
+        if(*s == '?') s++;
+        params_from_query(pairs, s);
+    } else if(in.t == JS_OBJ && in.o->is_array){
+        for(int i = 0; i < in.o->nitems; i++){
+            js_val_t pr = in.o->items[i];
+            if(pr.t == JS_OBJ && pr.o->is_array && pr.o->nitems >= 2)
+                params_add(pairs, js_to_str(pr.o->items[0]), js_to_str(pr.o->items[1]));
+        }
+    } else if(in.t == JS_OBJ && js_get(in.o, PARAMS_HIDDEN).t == JS_OBJ){
+        js_obj_t *src = params_pairs(in.o);
+        for(int i = 0; i < src->nitems; i++){
+            js_val_t pr = src->items[i];
+            if(pr.t == JS_OBJ && pr.o->nitems >= 2)
+                params_add(pairs, js_to_str(pr.o->items[0]), js_to_str(pr.o->items[1]));
+        }
+    }
+    return js_objv(o);
+}
+NATIVE(params_get){
+    (void)ctx;
+    js_obj_t *p = params_pairs(self.o);
+    for(int i = 0; i < p->nitems; i++) if(pair_key_is(p, i, js_to_str(arg(argc, argv, 0)))) return p->items[i].o->items[1];
+    return js_null();
+}
+NATIVE(params_get_all){
+    (void)ctx;
+    js_obj_t *p = params_pairs(self.o), *out = js_new_array();
+    for(int i = 0; i < p->nitems; i++) if(pair_key_is(p, i, js_to_str(arg(argc, argv, 0)))) arr_push(out, p->items[i].o->items[1]);
+    return js_objv(out);
+}
+NATIVE(params_has){
+    (void)ctx;
+    js_obj_t *p = params_pairs(self.o);
+    for(int i = 0; i < p->nitems; i++) if(pair_key_is(p, i, js_to_str(arg(argc, argv, 0)))) return js_bool(1);
+    return js_bool(0);
+}
+NATIVE(params_append){
+    (void)ctx;
+    params_add(params_pairs(self.o), js_to_str(arg(argc, argv, 0)), js_to_str(arg(argc, argv, 1)));
+    return js_undef();
+}
+NATIVE(params_delete){
+    (void)ctx;
+    js_obj_t *p = params_pairs(self.o);
+    const char *name = js_to_str(arg(argc, argv, 0));
+    int w = 0;
+    for(int i = 0; i < p->nitems; i++){
+        if(pair_key_is(p, i, name)) continue;
+        p->items[w++] = p->items[i];
+    }
+    p->nitems = w;
+    return js_undef();
+}
+NATIVE(params_set){
+    (void)ctx;
+    js_obj_t *p = params_pairs(self.o);
+    const char *name = js_to_str(arg(argc, argv, 0)), *val = js_to_str(arg(argc, argv, 1));
+    int found = 0, w = 0;
+    for(int i = 0; i < p->nitems; i++){
+        if(pair_key_is(p, i, name)){
+            if(found){ continue; }
+            found = 1;
+            p->items[i].o->items[1] = js_str_copy(val, (u32)strlen(val));
+        }
+        p->items[w++] = p->items[i];
+    }
+    p->nitems = w;
+    if(!found) params_add(p, name, val);
+    return js_undef();
+}
+NATIVE(params_sort){
+    (void)ctx;
+    js_obj_t *p = params_pairs(self.o);
+    for(int i = 1; i < p->nitems && !STOP(); i++){
+        js_val_t key = p->items[i];
+        int j = i - 1;
+        while(j >= 0 && strcmp(js_to_str(p->items[j].o->items[0]), js_to_str(key.o->items[0])) > 0){
+            p->items[j + 1] = p->items[j];
+            j--;
+        }
+        p->items[j + 1] = key;
+    }
+    return js_undef();
+}
+NATIVE(params_to_string){
+    (void)ctx;
+    js_obj_t *p = params_pairs(self.o);
+    char out[1024];
+    u32 n = 0;
+    out[0] = 0;
+    for(int i = 0; i < p->nitems; i++){
+        js_val_t pr = p->items[i];
+        if(pr.t != JS_OBJ || pr.o->nitems < 2) continue;
+        char k2[512], v2[512];
+        url_encode(k2, sizeof k2, js_to_str(pr.o->items[0]), 1);
+        url_encode(v2, sizeof v2, js_to_str(pr.o->items[1]), 1);
+        if(n + (u32)strlen(k2) + (u32)strlen(v2) + 3 >= sizeof out) break;
+        if(n) out[n++] = '&';
+        for(const char *c = k2; *c; c++) out[n++] = *c;
+        out[n++] = '=';
+        for(const char *c = v2; *c; c++) out[n++] = *c;
+        out[n] = 0;
+    }
+    return js_str_copy(out, n);
+}
+NATIVE(params_for_each){
+    (void)ctx;
+    js_obj_t *p = params_pairs(self.o);
+    js_val_t fn = arg(argc, argv, 0);
+    if(!js_callable(fn)) return js_undef();
+    for(int i = 0; i < p->nitems && !STOP(); i++){
+        js_val_t pr = p->items[i];
+        if(pr.t != JS_OBJ || pr.o->nitems < 2) continue;
+        js_val_t a[3] = { pr.o->items[1], pr.o->items[0], self };
+        call_value(fn, js_undef(), 3, a);
+    }
+    return js_undef();
+}
+NATIVE(params_entries_m){
+    (void)ctx;
+    js_obj_t *p = params_pairs(self.o), *out = js_new_array();
+    int which = (int)(uintptr_t)ctx;                  /* 0 entries, 1 keys, 2 values */
+    for(int i = 0; i < p->nitems; i++){
+        js_val_t pr = p->items[i];
+        if(pr.t != JS_OBJ || pr.o->nitems < 2) continue;
+        if(which == 1) arr_push(out, pr.o->items[0]);
+        else if(which == 2) arr_push(out, pr.o->items[1]);
+        else {
+            js_obj_t *pair = js_new_array();
+            arr_push(pair, pr.o->items[0]);
+            arr_push(pair, pr.o->items[1]);
+            arr_push(out, js_objv(pair));
+        }
+    }
+    return js_objv(out);
+}
+
+/* Removes . and .. segments, so /a/b/../c becomes /a/c (module specifiers need this). */
+static void path_normalize(char *path){
+    static char out[512];
+    u32 n = 0;
+    const char *s = path;
+    if(*s == '/'){ out[n++] = '/'; s++; }                /* a path always starts at the root */
+    while(*s){
+        if(*s == '/'){                                   /* one slash, however many were written */
+            if(n && out[n - 1] != '/') out[n++] = '/';
+            s++;
+            continue;
+        }
+        const char *seg = s;
+        while(*s && *s != '/') s++;
+        u32 len = (u32)(s - seg);
+        if(len == 1 && seg[0] == '.') continue;          /* this directory */
+        if(len == 2 && seg[0] == '.' && seg[1] == '.'){
+            if(n && out[n - 1] == '/') n--;              /* the slash after the segment */
+            while(n > 0 && out[n - 1] != '/') n--;        /* then the segment itself */
+            continue;
+        }
+        if(n + len + 1 < sizeof out) for(u32 i = 0; i < len; i++) out[n++] = seg[i];
+    }
+    if(!n) out[n++] = '/';
+    out[n] = 0;
+    strcpy(path, out);
+}
+
+/* scheme://[user[:pass]@]host[:port]/path?query#hash, relative to base when it has no scheme */
+static void url_split(const char *abs, char *scheme, char *user, char *pass, char *host, char *port, char *path, char *query, char *hash){
+    scheme[0] = user[0] = pass[0] = host[0] = port[0] = path[0] = query[0] = hash[0] = 0;
+    const char *p = abs;
+    u32 n = 0;
+    while(*p && *p != ':' && *p != '/' && n + 1 < 16) scheme[n++] = *p++;
+    scheme[n] = 0;
+    if(*p == ':') p++;
+    if(p[0] == '/' && p[1] == '/'){
+        p += 2;
+        const char *at = 0;
+        for(const char *q = p; *q && *q != '/' && *q != '?' && *q != '#'; q++) if(*q == '@') at = q;
+        if(at){
+            n = 0;
+            while(p < at && n + 1 < 64) user[n++] = *p++;
+            user[n] = 0;
+            int ci = -1;
+            for(int i = 0; user[i]; i++) if(user[i] == ':'){ ci = i; break; }
+            if(ci >= 0){                                 /* user:pass */
+                u32 j = 0;
+                for(int i = ci + 1; user[i] && j + 1 < 64; i++) pass[j++] = user[i];
+                pass[j] = 0;
+                user[ci] = 0;
+            }
+            p = at + 1;
+        }
+        n = 0;
+        while(*p && *p != ':' && *p != '/' && *p != '?' && *p != '#' && n + 1 < 256) host[n++] = *p++;
+        host[n] = 0;
+        if(*p == ':'){
+            p++;
+            n = 0;
+            while(*p >= '0' && *p <= '9' && n + 1 < 8) port[n++] = *p++;
+            port[n] = 0;
+        }
+    }
+    if(*p == '/'){ n = 0; while(*p && *p != '?' && *p != '#' && n + 1 < 512) path[n++] = *p++; path[n] = 0; }
+    if(*p == '?'){ p++; n = 0; while(*p && *p != '#' && n + 1 < 512) query[n++] = *p++; query[n] = 0; }
+    if(*p == '#'){ p++; n = 0; while(*p && n + 1 < 256) hash[n++] = *p++; hash[n] = 0; }
+    if(!path[0]){ path[0] = '/'; path[1] = 0; }
+    path_normalize(path);
+    if(!strcmp(scheme, "http") && !strcmp(port, "80")) port[0] = 0;
+    if(!strcmp(scheme, "https") && !strcmp(port, "443")) port[0] = 0;
+}
+NATIVE(url_ctor){
+    (void)ctx;
+    js_obj_t *o = ctor_self(self, url_proto);
+    if(!o) o = new_with_proto(url_proto);
+    js_val_t in = arg(argc, argv, 0), bv = arg(argc, argv, 1);
+    const char *add = in.s ? in.s : js_to_str(in);
+    u32 n = 0;
+    while(add[n] && n + 1 < sizeof ubuf) ubuf[n] = add[n], n++;
+    ubuf[n] = 0;
+    if(!strstr(ubuf, "://") && bv.t != JS_UNDEF && bv.t != JS_NULL){
+        char base[1024];
+        const char *bs = bv.t == JS_STR ? bv.s : js_to_str(bv);
+        u32 bn = 0;
+        while(bs[bn] && bn + 1 < sizeof base) base[bn] = bs[bn], bn++;
+        base[bn] = 0;
+        char bs_scheme[16], bu[64], bp[64], bh[256], bport[8], bpath[512], bq[512], bhash[256];
+        url_split(base, bs_scheme, bu, bp, bh, bport, bpath, bq, bhash);
+        char joined[1024];
+        joined[0] = 0;
+        if(ubuf[0] == '/' && ubuf[1] == '/'){
+            strcat(joined, bs_scheme); strcat(joined, ":"); strcat(joined, ubuf);
+        } else if(ubuf[0] == '/' || ubuf[0] == '?' || ubuf[0] == '#'){
+            strcat(joined, bs_scheme); strcat(joined, "://"); strcat(joined, bh);
+            if(bport[0]){ strcat(joined, ":"); strcat(joined, bport); }
+            if(ubuf[0] == '/'){ strcat(joined, ubuf); }
+            else { strcat(joined, bpath); strcat(joined, ubuf); }
+        } else {
+            strcat(joined, bs_scheme); strcat(joined, "://"); strcat(joined, bh);
+            if(bport[0]){ strcat(joined, ":"); strcat(joined, bport); }
+            u32 cut = 0;
+            for(u32 i = 0; bpath[i]; i++) if(bpath[i] == '/') cut = i;
+            for(u32 i = 0; i < cut; i++){ u32 jl = (u32)strlen(joined); joined[jl] = bpath[i]; joined[jl + 1] = 0; }   /* the base's directory */
+            strcat(joined, "/");
+            strcat(joined, ubuf);
+        }
+        u32 jn = 0;
+        while(joined[jn] && jn + 1 < sizeof ubuf) ubuf[jn] = joined[jn], jn++;
+        ubuf[jn] = 0;
+    }
+    static char s_scheme[16], s_user[64], s_pass[64], s_host[256], s_port[8], s_path[512], s_query[512], s_hash[256];
+    url_split(ubuf, s_scheme, s_user, s_pass, s_host, s_port, s_path, s_query, s_hash);
+    char href[1024];
+    href[0] = 0;
+    if(s_scheme[0]){ strcat(href, s_scheme); strcat(href, ":"); }
+    if(s_host[0]){
+        strcat(href, "//");
+        if(s_user[0]){ strcat(href, s_user); if(s_pass[0]){ strcat(href, ":"); strcat(href, s_pass); } strcat(href, "@"); }
+        strcat(href, s_host);
+        if(s_port[0]){ strcat(href, ":"); strcat(href, s_port); }
+    }
+    strcat(href, s_path);
+    if(s_query[0]){ strcat(href, "?"); strcat(href, s_query); }
+    if(s_hash[0]){ strcat(href, "#"); strcat(href, s_hash); }
+    char origin[512];
+    origin[0] = 0;
+    if(s_scheme[0] && s_host[0]){
+        strcat(origin, s_scheme); strcat(origin, "://"); strcat(origin, s_host);
+        if(s_port[0]){ strcat(origin, ":"); strcat(origin, s_port); }
+    }
+    char hostport[300];
+    strcpy(hostport, s_host);
+    if(s_port[0]){ strcat(hostport, ":"); strcat(hostport, s_port); }
+    js_set(o, "href", js_str_copy(href, (u32)strlen(href)));
+    js_set(o, "origin", js_str_copy(origin, (u32)strlen(origin)));
+    { char proto[20]; proto[0] = 0; strcpy(proto, s_scheme); if(proto[0]) strcat(proto, ":"); js_set(o, "protocol", js_str_copy(proto, (u32)strlen(proto))); }
+    js_set(o, "username", js_str_copy(s_user, (u32)strlen(s_user)));
+    js_set(o, "password", js_str_copy(s_pass, (u32)strlen(s_pass)));
+    js_set(o, "host", js_str_copy(hostport, (u32)strlen(hostport)));
+    js_set(o, "hostname", js_str_copy(s_host, (u32)strlen(s_host)));
+    js_set(o, "port", js_str_copy(s_port, (u32)strlen(s_port)));
+    js_set(o, "pathname", js_str_copy(s_path, (u32)strlen(s_path)));
+    { char sq[520]; if(s_query[0]){ sq[0] = '?'; sq[1] = 0; strcat(sq, s_query); } else sq[0] = 0; js_set(o, "search", js_str_copy(sq, (u32)strlen(sq))); }
+    { char sh[300]; if(s_hash[0]){ sh[0] = '#'; sh[1] = 0; strcat(sh, s_hash); } else sh[0] = 0; js_set(o, "hash", js_str_copy(sh, (u32)strlen(sh))); }
+    /* searchParams, built from the query */
+    {
+        js_obj_t *po = new_with_proto(params_proto);
+        js_obj_t *pairs = js_new_array();
+        js_set(po, PARAMS_HIDDEN, js_objv(pairs));
+        { prop_t *pr = find_own(po, PARAMS_HIDDEN); if(pr) pr->flags = PF_HIDDEN; }
+        params_from_query(pairs, s_query);
+        js_set(o, "searchParams", js_objv(po));
+    }
+    return js_objv(o);
+}
+NATIVE(url_to_string){
+    (void)ctx; (void)argc; (void)argv;
+    js_val_t h = js_get(self.o, "href");
+    return h.t == JS_STR ? h : js_str("");
+}
+NATIVE(url_to_json){
+    (void)ctx; (void)argc; (void)argv;
+    js_val_t h = js_get(self.o, "href");
+    return h.t == JS_STR ? h : js_str("");
+}
+
+/* ---- ES modules: scan import/export, resolve specifiers, cache, evaluate in their own scope ----
+ * Not the full specification: modules run as functions (so their top level is private), live bindings and
+ * top-level await are not there, and a bare specifier ("lodash") is an error (there is no package map). */
+#define MOD_MAX 8
+#define MOD_SRC_MAX 32768
+typedef struct { char url[256]; js_val_t ns; int done; } mod_t;
+static mod_t mods[MOD_MAX];
+static char mod_srcs[MOD_MAX][MOD_SRC_MAX];      /* the text of each module, outside the script heap */
+static int mod_n = 0;
+
+typedef struct { char spec[200]; char local[24][40]; char remote[24][40]; int nnames; int def; int ns; } mod_imp_t;
+typedef struct { char name[40]; char local[40]; } mod_exp_t;
+typedef struct {
+    mod_imp_t imp[8]; int nimp;
+    mod_exp_t exp[24]; int nexp;       /* exported name -> local name */
+    int has_default; char default_local[40];
+    char *body;                        /* the source with the import/export statements blanked */
+} mod_scan_t;
+
+static int word_at(const char *s, const char *w){ u32 n = (u32)strlen(w); return !strncmp(s, w, n) && !(s[n] >= 'a' && s[n] <= 'z') && !(s[n] >= 'A' && s[n] <= 'Z') && !(s[n] >= '0' && s[n] <= '9') && s[n] != '_' && s[n] != '$'; }
+static void copy_trim(char *dst, u32 cap, const char *a, const char *b){
+    u32 n = 0;
+    while(a < b && (*a == ' ' || *a == '\t' || *a == '\n' || *a == '\r')) a++;
+    while(b > a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\n' || b[-1] == '\r')) b--;
+    while(a < b && n + 1 < cap) dst[n++] = *a++;
+    dst[n] = 0;
+}
+/* the declared names in a declaration (the part before = or ( or {) */
+static void decl_names(const char *a, const char *b, mod_scan_t *sc, const char *alias_of){
+    while(a < b && sc->nexp < 24){
+        while(a < b && (*a == ' ' || *a == ',' || *a == '\t' || *a == '\n')) a++;
+        const char *s = a;
+        while(a < b && ((*a >= 'a' && *a <= 'z') || (*a >= 'A' && *a <= 'Z') || (*a >= '0' && *a <= '9') || *a == '_' || *a == '$')) a++;
+        if(a == s) break;
+        copy_trim(sc->exp[sc->nexp].name, 40, s, a);
+        if(alias_of) copy_trim(sc->exp[sc->nexp].local, 40, alias_of, alias_of + strlen(alias_of));
+        else copy_trim(sc->exp[sc->nexp].local, 40, s, a);
+        sc->nexp++;
+        while(a < b && *a != ',') a++;
+        if(a >= b) break;
+        a++;
+    }
+}
+/* scans one module: fills sc (imports, exports) and returns a copy of src with those statements blanked */
+static int mod_scan(const char *src, mod_scan_t *sc){
+    memset(sc, 0, sizeof *sc);
+    u32 n = (u32)strlen(src);
+    char *out = jalloc(n + 1);
+    if(!out) return -1;
+    for(u32 i = 0; i < n; i++) out[i] = src[i];
+    out[n] = 0;
+    sc->body = out;
+    for(u32 i = 0; i < n; ){
+        char c = src[i];
+        if(c == '/' && i + 1 < n && src[i + 1] == '/'){ while(i < n && src[i] != '\n') i++; continue; }
+        if(c == '/' && i + 1 < n && src[i + 1] == '*'){ i += 2; while(i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) i++; i += 2; continue; }
+        if(c == '"' || c == '\'' || c == '`'){
+            char q = c; i++;
+            while(i < n && src[i] != q){ if(src[i] == '\\' && i + 1 < n) i++; i++; }
+            i++; continue;
+        }
+        int at = (i == 0) || !((src[i-1] >= 'a' && src[i-1] <= 'z') || (src[i-1] >= 'A' && src[i-1] <= 'Z') || (src[i-1] >= '0' && src[i-1] <= '9') || src[i-1] == '_' || src[i-1] == '$' || src[i-1] == '.');
+        if(at && word_at(src + i, "import")){
+            u32 s = i, e = i;
+            while(e < n && src[e] != ';' && src[e] != '\n') e++;
+            if(e < n && src[e] == ';') e++;
+            /* the specifier is the last quoted string in the statement */
+            const char *qa = 0, *qb = 0;
+            for(u32 k = s; k < e; k++) if(src[k] == '"' || src[k] == '\''){ qa = src + k + 1; u32 m = k + 1; while(m < e && src[m] != src[k]) m++; qb = src + m; break; }
+            if(qa && qb && !memcmp(src + s, "import(", 7) == 0){
+                mod_imp_t *im = sc->nimp < 8 ? &sc->imp[sc->nimp] : 0;
+                if(im){
+                    memset(im, 0, sizeof *im);
+                    copy_trim(im->spec, sizeof im->spec, qa, qb);
+                    const char *brace = 0;
+                    for(u32 k = s; k < e; k++) if(src[k] == '{'){ brace = src + k; break; }
+                    if(brace){
+                        const char *bend = brace;
+                        while(bend < src + e && *bend != '}') bend++;
+                        const char *p = brace + 1;
+                        while(p < bend && im->nnames < 24){
+                            while(p < bend && (*p == ' ' || *p == ',' || *p == '\n' || *p == '\t')) p++;
+                            const char *as = p;
+                            while(p < bend && ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || *p == '_' || *p == '$')) p++;
+                            if(p == as) break;
+                            copy_trim(im->remote[im->nnames], 40, as, p);
+                            while(p < bend && *p != ',') p++;
+                            copy_trim(im->local[im->nnames], 40, as, as + strlen(im->remote[im->nnames]));
+                            /* "a as b": the local name follows the as */
+                            const char *k2 = as;
+                            while(k2 < p && !(k2[0] == 'a' && k2[1] == 's' && (k2[2] == ' ' || k2[2] == '\t'))) k2++;
+                            if(k2 < p){ k2 += 2; while(k2 < p && (*k2 == ' ' || *k2 == '\t')) k2++; copy_trim(im->local[im->nnames], 40, k2, p); }
+                            im->nnames++;
+                        }
+                    } else {
+                        const char *after = src + s + 6;
+                        while(after < src + e && (*after == ' ' || *after == '\t')) after++;
+                        if(after < src + e && *after == '*'){
+                            im->ns = 1;
+                            const char *as2 = after;
+                            while(as2 < src + e && !(*as2 >= 'a' && *as2 <= 'z')) as2++;
+                            if(as2 < src + e){ const char *nm = as2; while(as2 < src + e && ((*as2 >= 'a' && *as2 <= 'z') || (*as2 >= '0' && *as2 <= '9') || *as2 == '_' || *as2 == '$')) as2++; copy_trim(im->local[0], 40, nm, as2); }
+                        } else if(after < src + e && *after != '"' && *after != '\''){
+                            im->def = 1;
+                            const char *nm = after;
+                            while(after < src + e && !((*after >= 'a' && *after <= 'z') || (*after >= 'A' && *after <= 'Z') || *after == '_' || *after == '$') && *after != '"' && *after != '\'') after++;
+                            nm = after;
+                            while(after < src + e && ((*after >= 'a' && *after <= 'z') || (*after >= 'A' && *after <= 'Z') || (*after >= '0' && *after <= '9') || *after == '_' || *after == '$')) after++;
+                            copy_trim(im->local[0], 40, nm, after);
+                        }
+                    }
+                    sc->nimp++;
+                }
+            }
+            for(u32 k = s; k < e && k < n; k++) if(src[k] != '\n') out[k] = ' ';
+            i = e;
+            continue;
+        }
+        if(at && word_at(src + i, "export")){
+            u32 s = i, e = i;
+            while(e < n && src[e] != ';' && src[e] != '\n') e++;
+            if(e < n && src[e] == ';') e++;
+            const char *p = src + s + 6;
+            while(p < src + e && (*p == ' ' || *p == '\t')) p++;
+            if(p < src + e && word_at(p, "default")){
+                p += 7;
+                while(p < src + e && (*p == ' ' || *p == '\t')) p++;
+                const char *after = p;
+                if(word_at(after, "async")){ after += 5; while(*after == ' ') after++; }
+                int named = 0;
+                if(word_at(after, "function")){ after += 8; named = 1; }
+                else if(word_at(after, "class")){ after += 5; named = 1; }
+                const char *nm = after, *ne = after;
+                if(named){
+                    while(nm < src + e && (*nm == ' ' || *nm == '\t')) nm++;
+                    ne = nm;
+                    while(ne < src + e && ((*ne >= 'a' && *ne <= 'z') || (*ne >= 'A' && *ne <= 'Z') || (*ne >= '0' && *ne <= '9') || *ne == '_' || *ne == '$')) ne++;
+                }
+                for(u32 k = s; k < (u32)((p - src)); k++) if(src[k] != '\n') out[k] = ' ';
+                if(named && ne > nm){                      /* export default function foo() {} */
+                    copy_trim(sc->default_local, 40, nm, ne);
+                } else {                                    /* export default <expression> */
+                    u32 j = s;
+                    const char *w2 = "var __default=";     /* 14 characters: the same as "export default" */
+                    for(u32 k = 0; w2[k] && j < n; k++, j++) out[j] = w2[k];
+                    strcpy(sc->default_local, "__default");
+                }
+                sc->has_default = 1;
+            } else if(p < src + e && *p == '{'){
+                const char *q = p + 1;
+                while(q < src + e && *q != '}' && sc->nexp < 24){
+                    while(q < src + e && (*q == ' ' || *q == ',' || *q == '\n' || *q == '\t')) q++;
+                    const char *as = q;
+                    while(q < src + e && ((*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') || *q == '_' || *q == '$')) q++;
+                    if(q == as) break;
+                    copy_trim(sc->exp[sc->nexp].local, 40, as, q);
+                    copy_trim(sc->exp[sc->nexp].name, 40, as, q);
+                    const char *k2 = as;
+                    while(k2 < src + e && !(k2[0] == 'a' && k2[1] == 's' && (k2[2] == ' ' || k2[2] == '\t'))) k2++;
+                    if(k2 < src + e){ k2 += 2; while(k2 < src + e && (*k2 == ' ' || *k2 == '\t')) k2++; const char *nm = k2; while(k2 < src + e && *k2 != ',' && *k2 != '}' && *k2 != ' ') k2++; copy_trim(sc->exp[sc->nexp].name, 40, nm, k2); }
+                    sc->nexp++;
+                    while(q < src + e && *q != ',') q++;
+                }
+                for(u32 k = s; k < e && k < n; k++) if(src[k] != '\n') out[k] = ' ';
+            } else {
+                /* export const/let/var/function/class ... */
+                for(u32 k = s; k < (u32)((p - src)); k++) if(src[k] != '\n') out[k] = ' ';
+                const char *nm = p;
+                while(nm < src + e && (*nm == ' ' || *nm == '\t')) nm++;
+                if(word_at(nm, "async")){ nm += 5; while(*nm == ' ') nm++; }
+                if(word_at(nm, "const")) nm += 5;
+                else if(word_at(nm, "let")) nm += 3;
+                else if(word_at(nm, "var")) nm += 3;
+                else if(word_at(nm, "function")) nm += 8;
+                else if(word_at(nm, "class")) nm += 5;
+                while(*nm == ' ' || *nm == '\t') nm++;
+                decl_names(nm, src + e, sc, 0);
+            }
+            i = e;
+            continue;
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* "a/b.js" + "https://h/x/y.js" -> "https://h/x/a/b.js" */
+static void mod_resolve(const char *spec, const char *base, char *out, u32 cap){
+    if(strstr(spec, "://")){ copy_trim(out, cap, spec, spec + strlen(spec)); return; }
+    static char bs[16], bu[64], bp[64], bh[256], bport[8], bpath[512], bq[512], bhash[256];
+    url_split(base ? base : "", bs, bu, bp, bh, bport, bpath, bq, bhash);
+    char tmp[1024];
+    tmp[0] = 0;
+    strcat(tmp, bs); strcat(tmp, "://"); strcat(tmp, bh);
+    if(bport[0]){ strcat(tmp, ":"); strcat(tmp, bport); }
+    if(spec[0] == '/'){
+        strcat(tmp, spec);
+    } else {
+        u32 cut = 0;
+        for(u32 i = 0; bpath[i]; i++) if(bpath[i] == '/') cut = i;
+        for(u32 i = 0; i < cut; i++){ u32 tl = (u32)strlen(tmp); tmp[tl] = bpath[i]; tmp[tl + 1] = 0; }
+        if(bpath[0] != '/' || cut == 0) strcat(tmp, "/");
+        else strcat(tmp, "/");
+        strcat(tmp, spec);
+    }
+    char cs[16], cu[64], cp[64], ch[256], cport[8], cpath[512], cq[512], chash[256];
+    url_split(tmp, cs, cu, cp, ch, cport, cpath, cq, chash);
+    char clean[1024];
+    clean[0] = 0;
+    strcat(clean, cs); strcat(clean, "://"); strcat(clean, ch);
+    if(cport[0]){ strcat(clean, ":"); strcat(clean, cport); }
+    strcat(clean, cpath);
+    copy_trim(out, cap, clean, clean + strlen(clean));
+}
+static mod_t *mod_find(const char *url){
+    for(int i = 0; i < mod_n; i++) if(!strcmp(mods[i].url, url)) return &mods[i];
+    return NULL;
+}
+static mod_t *mod_add(const char *url){
+    if(mod_n >= MOD_MAX) return NULL;
+    mod_t *m = &mods[mod_n++];
+    copy_trim(m->url, sizeof m->url, url, url + strlen(url));
+    m->ns = js_undef();
+    m->done = 0;
+    return m;
+}
+static void mod_put(const char *url, const char *src){
+    mod_t *m = mod_find(url);
+    if(!m) m = mod_add(url);
+    if(!m) return;
+    u32 n = (u32)strlen(src);
+    if(n >= MOD_SRC_MAX) n = MOD_SRC_MAX - 1;
+    int i = (int)(m - mods);
+    memcpy(mod_srcs[i], src, n);
+    mod_srcs[i][n] = 0;
+    m->done = 0;
+}
+
+/* Evaluates a module: its dependencies first, then its own body as a function whose parameters are the
+ * dependency namespaces (so its top level is private) and whose return value is its namespace. */
+static js_val_t mod_eval(mod_t *m, int depth){
+    if(m->done) return m->ns;
+    int mi = (int)(m - mods);
+    if(depth > 6 || !mod_srcs[mi][0]) return js_undef();
+    mod_scan_t sc;
+    if(mod_scan(mod_srcs[mi], &sc) != 0) return js_undef();
+    js_val_t nsv[8];
+    for(int i = 0; i < sc.nimp; i++){
+        char url[256];
+        mod_resolve(sc.imp[i].spec, m->url, url, sizeof url);
+        mod_t *d = mod_find(url);
+        if(!d) d = mod_add(url);
+        nsv[i] = d ? mod_eval(d, depth + 1) : js_undef();
+    }
+    u32 blen = (u32)strlen(sc.body);
+    u32 cap = blen + 2048 + (u32)sc.nimp * 300 + (u32)sc.nexp * 160;
+    char *src = jalloc(cap);
+    if(!src) return js_undef();
+    u32 n = 0;
+    for(int i = 0; i < sc.nimp; i++){
+        char mref[12];
+        mref[0] = '$'; mref[1] = 'm'; mref[2] = '['; mref[3] = (char)('0' + i); mref[4] = ']'; mref[5] = 0;
+        const char *mn = mref;
+        char pre[300];
+        pre[0] = 0;
+        if(sc.imp[i].ns || sc.imp[i].def){
+            strcpy(pre, "var "); strcat(pre, sc.imp[i].local[0]); strcat(pre, " = "); strcat(pre, mn);
+            strcat(pre, sc.imp[i].def ? "[\"default\"];" : ";");
+        }
+        for(u32 k = 0; pre[k] && n + 1 < cap; k++) src[n++] = pre[k];
+        for(int k = 0; k < sc.imp[i].nnames; k++){
+            char one[300];
+            one[0] = 0;
+            strcat(one, "var "); strcat(one, sc.imp[i].local[k]); strcat(one, " = "); strcat(one, mn);
+            strcat(one, "[\""); strcat(one, sc.imp[i].remote[k]); strcat(one, "\"];");
+            for(u32 q = 0; one[q] && n + 1 < cap; q++) src[n++] = one[q];
+        }
+    }
+    for(u32 k = 0; k < blen && n + 1 < cap; k++) src[n++] = sc.body[k];
+    { const char *r = "\nreturn {"; for(u32 k = 0; r[k] && n + 1 < cap; k++) src[n++] = r[k]; }
+    for(int i = 0; i < sc.nexp; i++){
+        char one[200];
+        one[0] = 0;
+        strcat(one, "\""); strcat(one, sc.exp[i].name); strcat(one, "\":"); strcat(one, sc.exp[i].local); strcat(one, ",");
+        for(u32 k = 0; one[k] && n + 1 < cap; k++) src[n++] = one[k];
+    }
+    if(sc.has_default){
+        char one[200];
+        one[0] = 0;
+        strcat(one, "\"default\":"); strcat(one, sc.default_local); strcat(one, ",");
+        for(u32 k = 0; one[k] && n + 1 < cap; k++) src[n++] = one[k];
+    }
+    if(n + 3 < cap){ src[n++] = '}'; src[n++] = ';'; }
+    src[n] = 0;
+    js_val_t fn = js_compile_function(src, n, "$m");     /* one parameter: the array of dependency namespaces */
+    if(fn.t == JS_UNDEF) return js_undef();
+    js_obj_t *args = js_new_array();
+    for(int i = 0; i < sc.nimp; i++) arr_push(args, nsv[i]);
+    js_val_t one = js_objv(args);
+    js_val_t ns = js_call(fn, js_undef(), 1, &one);
+    if(ns.t != JS_OBJ) ns = js_objv(js_new_object());
+    m->ns = ns;
+    m->done = 1;
+    return ns;
+}
+
+/* Looks a specifier up against a base URL and evaluates it (the source must already be in the cache). */
+void js_module_put(const char *url, const char *src){ mod_put(url, src); }
+
+js_val_t js_import_module(const char *spec, const char *base){
+    char url[256];
+    mod_resolve(spec, base, url, sizeof url);
+    mod_t *m = mod_find(url);
+    if(!m) m = mod_add(url);
+    return m ? mod_eval(m, 0) : js_undef();
+}
+
+/* test hooks: prime a module, load one, resolve a specifier, look at what the scanner found */
+NATIVE(mod_add_m){
+    (void)ctx;
+    mod_put(js_to_str(arg(argc, argv, 0)), js_to_str(arg(argc, argv, 1)));
+    return js_num(mod_n);
+}
+NATIVE(mod_load_m){
+    (void)ctx;
+    char url[256];
+    mod_resolve(js_to_str(arg(argc, argv, 0)), js_to_str(arg(argc, argv, 1)), url, sizeof url);
+    mod_t *m = mod_find(url);
+    return m ? mod_eval(m, 0) : js_undef();
+}
+NATIVE(mod_resolve_m){
+    (void)ctx;
+    char url[256];
+    mod_resolve(js_to_str(arg(argc, argv, 0)), js_to_str(arg(argc, argv, 1)), url, sizeof url);
+    return js_str_copy(url, (u32)strlen(url));
+}
+NATIVE(mod_scan_m){
+    (void)ctx;
+    mod_scan_t sc;
+    js_obj_t *o = js_new_object();
+    if(mod_scan(js_to_str(arg(argc, argv, 0)), &sc) == 0){
+        js_set(o, "imports", js_num(sc.nimp));
+        js_set(o, "exports", js_num(sc.nexp));
+        js_set(o, "default", js_bool(sc.has_default));
+        js_obj_t *names = js_new_array();
+        for(int i = 0; i < sc.nexp; i++) arr_push(names, js_str_copy(sc.exp[i].name, (u32)strlen(sc.exp[i].name)));
+        js_set(o, "names", js_objv(names));
+        js_obj_t *specs = js_new_array();
+        for(int i = 0; i < sc.nimp; i++) arr_push(specs, js_str_copy(sc.imp[i].spec, (u32)strlen(sc.imp[i].spec)));
+        js_set(o, "specs", js_objv(specs));
+        js_set(o, "body", js_str_copy(sc.body, (u32)strlen(sc.body)));
+    }
+    return js_objv(o);
+}
+
 static void jslib_early(void){
     js_gc_root(&function_proto, sizeof function_proto);
     js_gc_root(&bool_proto, sizeof bool_proto);
@@ -2839,6 +3644,11 @@ static void jslib_init(void){
     put_fn(array_proto, "keys", arr_keys, NULL);
     put_fn(array_proto, "values", arr_values, NULL);
     put_fn(array_proto, "entries", arr_entries, NULL);
+    put_fn(array_proto, "toSorted", arr_to_sorted, NULL);
+    put_fn(array_proto, "toReversed", arr_to_reversed, NULL);
+    put_fn(array_proto, "toSpliced", arr_to_spliced, NULL);
+    put_fn(array_proto, "with", arr_with, NULL);
+    { js_obj_t *oc = js_get(g, "Object").o; if(oc) put_fn(oc, "groupBy", obj_group_by, NULL); }
     put_fn(array_proto, SYM_ITERATOR, arr_values, NULL);
     iter_proto = js_new_object();
     put_fn(iter_proto, SYM_ITERATOR, return_self, NULL);
@@ -3044,6 +3854,34 @@ static void jslib_init(void){
     }
     ctor_named("TextEncoder", text_ctor, js_new_object())->ctx = NULL;
     ctor_named("TextDecoder", text_ctor, js_new_object())->ctx = (void *)1;
+
+    /* URL and URLSearchParams */
+    params_proto = new_with_proto(object_proto);
+    url_proto = new_with_proto(object_proto);
+    ctor_named("URLSearchParams", urlsp_ctor, params_proto);
+    ctor_named("URL", url_ctor, url_proto);
+    put_fn(params_proto, "append", params_append, NULL);
+    put_fn(params_proto, "delete", params_delete, NULL);
+    put_fn(params_proto, "get", params_get, NULL);
+    put_fn(params_proto, "getAll", params_get_all, NULL);
+    put_fn(params_proto, "has", params_has, NULL);
+    put_fn(params_proto, "set", params_set, NULL);
+    put_fn(params_proto, "sort", params_sort, NULL);
+    put_fn(params_proto, "toString", params_to_string, NULL);
+    put_fn(params_proto, "forEach", params_for_each, NULL);
+    put_fn(params_proto, "entries", params_entries_m, (void *)0);
+    put_fn(params_proto, "keys", params_entries_m, (void *)1);
+    put_fn(params_proto, "values", params_entries_m, (void *)2);
+    js_set(params_proto, SYM_TO_STRING_TAG, js_str("URLSearchParams"));
+    put_fn(url_proto, "toString", url_to_string, NULL);
+    put_fn(url_proto, "toJSON", url_to_json, NULL);
+    js_set(url_proto, SYM_TO_STRING_TAG, js_str("URL"));
+
+    /* the module loader (module scripts and, in the host test, __module* below) */
+    put_fn(g, "__moduleAdd", mod_add_m, NULL);
+    put_fn(g, "__moduleLoad", mod_load_m, NULL);
+    put_fn(g, "__moduleResolve", mod_resolve_m, NULL);
+    put_fn(g, "__moduleScan", mod_scan_m, NULL);
 
     ctor_named("Proxy", proxy_ctor, NULL);
 

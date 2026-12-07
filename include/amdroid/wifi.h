@@ -1,7 +1,7 @@
 #ifndef AMDROID_WIFI_H
 #define AMDROID_WIFI_H
 /* Wi-Fi as the rest of the OS sees it: networks in range, joining one (open or WPA2-PSK), and a network interface (nic_t)
- * that carries Ethernet frames over 802.11. The chip driver is iwlwifi.c (Intel 6000 series); this file is the part that
+ * that carries Ethernet frames over 802.11. The chip drivers are listed in wifidrv.h (iwlwifi.c: Intel 6000 series); this file is the part that
  * talks 802.11 and WPA2: scan results, authentication, association, the four-way handshake, CCMP in software, and the
  * conversion between Ethernet and 802.11 frames. Nothing here blocks: wifi_tick() moves everything along and must be
  * called often (the desktop does, and so do the network waits). */
@@ -50,12 +50,19 @@ int  wifi_rssi(void);                           /* dBm of the joined access poin
 int  wifi_rate(void);                           /* Mbit/s of the link */
 nic_t *wifi_nic(void);                          /* the interface, once joined */
 int  wifi_present(void);                        /* a supported card is in this computer */
+const char *wifi_missing(void);                 /* what the chip lacks before it can start (its firmware file), as the end of a sentence; 0 when nothing. Looks on the data disk: not every frame */
+const char *wifi_get_firmware(void);            /* downloads that file onto the data disk (blocks): NULL when the chip has what it needs now, else why not */
 
 /* saved networks: the key derived from the password (not the password itself) is kept in WIFI.CFG */
 int  wifi_saved_count(void);
 const char *wifi_saved_name(int i);
 void wifi_forget(const char *ssid);
 void wifi_autostart(void);                      /* the desktop calls this every frame: starts the radio and joins a saved network after boot */
-int  wifi_boot_wanted(void);                    /* a network is saved and the user did not switch Wi-Fi off: start the radio at boot */
+int  wifi_boot_wanted(void);                    /* the radio should come on while the machine starts: a network is saved and Wi-Fi was not switched off, or the start-up step will offer it */
+int  wifi_setup_wanted(void);                   /* the start-up Wi-Fi step is due: a chip with a driver, nothing saved, no cable network, and nobody said "not now" */
+void wifi_setup_skip(void);                     /* "not now": the radio goes off and stays off until it is switched on in Settings */
+const char *wifi_store_name(void);              /* where saved networks are kept: "SD card", "USB disk", or "" when there is no disk */
+int  wifi_remembered(void);                     /* the network joined last: 1 kept on the disk, -1 not kept (no disk), 0 nothing joined yet */
+const char *wifi_autostart_note(void);          /* once, when the start-up join gave up (no firmware, switch off, no saved network in range): what to tell the user; else 0 */
 void wifi_auto(int on);                         /* 0: the user switched Wi-Fi off, so autostart stays quiet */
 #endif

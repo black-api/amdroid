@@ -238,7 +238,7 @@ static int sheets_pending(void){
 }
 /* Anything the page still waits for (stylesheets, scripts, images). */
 static int outstanding(void){
-    int n = sheets_pending() + web_scripts_pending();
+    int n = sheets_pending() + web_scripts_pending() + web_modules_pending();
     int ni = web_image_count();
     for(int i = 0; i < ni; i++){
         if(web_image_state(i) != 0 || !web_image_wanted(i)) continue;
@@ -273,7 +273,18 @@ static void emit_needs(void){
         str_copy(shm->need[slot].url, src, HUSSER_URL_NEED);
         slot++;
     }
-    if(nsc && !web_scripts_pending() && web_run_scripts()) relayout_pending = 1;
+    /* the ES modules those scripts import: fetched before any script runs */
+    int nm = web_module_count();
+    for(int i = 0; i < nm && slot < HUSSER_NEED_MAX; i++){
+        if(web_module_have(i)) continue;
+        const char *url = web_module_href(i);
+        if(!url || !url[0]) continue;
+        shm->need[slot].kind = 3;
+        shm->need[slot].idx = (u32)(WEB_MODULE_IDX + i);
+        str_copy(shm->need[slot].url, url, HUSSER_URL_NEED);
+        slot++;
+    }
+    if((nsc || nm) && !web_scripts_pending() && !web_modules_pending() && web_run_scripts()) relayout_pending = 1;
     int ni = web_image_count();
     for(int i = 0; i < ni && slot < HUSSER_NEED_MAX; i++){
         if(web_image_state(i) != 0 || !web_image_wanted(i)) continue;   /* only images a layout showed */
@@ -350,11 +361,20 @@ static void res_done(void){
     if(len != RES_FAIL){
         if(kind == 1 && idx < SHEETS){ web_add_css_at((int)idx, (const char *)RES_SRC, len); sheet_done[idx] = 1; }
         else if(kind == 2){ web_add_image((int)idx, (const char *)RES_SRC, len); }
-        else if(kind == 3){ web_add_script((int)idx, (const char *)RES_SRC, len); }
+        else if(kind == 3){
+            if(idx >= WEB_MODULE_IDX){                 /* an ES module chunk */
+                int mi = (int)idx - WEB_MODULE_IDX;
+                web_module_put(mi, (const char *)RES_SRC, len);
+                web_module_scan(mi);                  /* its own imports become needs */
+            } else web_add_script((int)idx, (const char *)RES_SRC, len);
+        }
     } else {
         if(kind == 1 && idx < SHEETS) sheet_done[idx] = 1;  /* the failed sheet is left out */
         else if(kind == 2) web_add_image((int)idx, "", 0);  /* the failed image shows its alt text */
-        else if(kind == 3) web_add_script((int)idx, "", 0); /* the failed script is skipped */
+        else if(kind == 3){
+            if(idx >= WEB_MODULE_IDX) web_module_put((int)idx - WEB_MODULE_IDX, NULL, 0);
+            else web_add_script((int)idx, "", 0);           /* the failed script is skipped */
+        }
     }
     relayout_pending = 1;
     emit_needs();                                       /* the browser fetches the next ones meanwhile */

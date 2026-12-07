@@ -36,6 +36,7 @@ void   win_relayout_step(void);
 void osk_init(u32 w, u32 h);
 void osk_show(int on);
 int  osk_visible(void);
+int  osk_top(void);                           /* the screen row where the keyboard (and its key pop-up) begins; the screen height when it is hidden */
 int  osk_contains(int x, int y);
 void osk_draw(void);
 void osk_damage(void);

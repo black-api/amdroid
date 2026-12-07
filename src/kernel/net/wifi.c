@@ -1,14 +1,14 @@
 /* wifi.c — Wi-Fi above the chip driver: the list of networks in range, joining one (open, or WPA2-PSK with CCMP), and the
  * network interface (nic_t) that carries Ethernet frames over 802.11.
  *
- * The chip driver (iwlwifi.c) hands this file every received 802.11 frame through a handler that only queues it; wifi_tick()
+ * The chip driver (wifidrv.h: iwlwifi.c for Intel) hands this file every received 802.11 frame through a handler that only queues it; wifi_tick()
  * does the rest outside the handler, so nothing here runs inside the driver's receive loop. A join is a small state machine:
  *   AUTH (open-system authentication)  ->  ASSOC (association; the card is then told it is associated)
  *   ->  KEYS (WPA2: the four-way handshake, EAPOL frames carried as data frames)  ->  UP (the link carries traffic).
  * The card does no encryption for us: CCMP is done here (ccmp.c), with the pairwise key for unicast frames and the group
  * key for broadcasts. Every step logs to the console ring ("dmesg wifi"). */
 #include "amdroid/wifi.h"
-#include "amdroid/iwlwifi.h"
+#include "amdroid/wifidrv.h"
 #include "amdroid/ieee80211.h"
 #include "amdroid/wpacrypto.h"
 #include "amdroid/net.h"
@@ -19,6 +19,30 @@
 #include <string.h>
 
 #define WLOG(fmt, ...) console_printf("[wifi] " fmt "\n", ##__VA_ARGS__)
+
+/* ---------------------------------------------------------------- the chip driver, whichever it is ---- */
+/* wifi_drv (wifidrv.c) is the driver that runs the chip. These wrappers keep every call safe when there is none. */
+#define WD wifi_drv
+static const u8 no_mac[6];
+static const u8 *drv_mac(void){ return WD ? WD->mac() : no_mac; }
+static int  drv_state(void){ return WD ? WD->state() : WD_NONE; }
+static int  drv_up(void){ return WD ? WD->up() : -1; }
+static void drv_down(void){ if(WD) WD->down(); }
+static int  drv_switch_on(void){ return WD ? WD->switch_on() : 0; }
+static int  drv_tx2(const u8 *f, u32 len, int data, int robust){ return WD ? WD->tx(f, len, data, robust) : -1; }
+static void drv_set_rx(wd_rx_fn fn){ if(WD) WD->set_rx(fn); }
+static int  drv_scan_start(int g5){ return WD ? WD->scan_start(g5) : -1; }
+static int  drv_scan_busy(void){ return WD ? WD->scan_busy() : 0; }
+static void drv_rx_counts(u32 *g, u32 *b){ if(WD) WD->rx_counts(g, b); else { *g = 0; *b = 0; } }
+static void drv_post_mortem(const char *why){ if(WD) WD->post_mortem(why); }
+static void drv_poll(void){ if(WD) WD->poll(); }
+static int  drv_unassociate(void){ return WD ? WD->unassociate() : -1; }
+static int  drv_tx_rate(void){ return WD ? WD->tx_rate_mbps() : 0; }
+static int  drv_tune(u8 chan, const u8 *bssid){ return WD ? WD->tune(chan, bssid) : -1; }
+static void drv_set_rate(int rssi){ if(WD) WD->set_rate_from_rssi(rssi); }
+static int  drv_radio_ready(void){ return WD ? WD->radio_ready() : 0; }
+static int  drv_channels(wd_chan_t *o, int max){ return WD ? WD->channels(o, max) : 0; }
+static int  drv_associate(u16 aid, u16 bi, u64 tsf, u8 dtim){ return WD ? WD->associate(aid, bi, tsf, dtim) : -1; }
 
 static u16 le16(const u8 *p){ return (u16)(p[0] | (p[1] << 8)); }
 static u64 le64(const u8 *p){ return (u64)p[0] | ((u64)p[1] << 8) | ((u64)p[2] << 16) | ((u64)p[3] << 24) | ((u64)p[4] << 32) | ((u64)p[5] << 40) | ((u64)p[6] << 48) | ((u64)p[7] << 56); }
@@ -73,13 +97,13 @@ static struct {
     u32 n_ap_beacon, n_oth_beacon, n_mgmt, n_ctrl, n_data, n_logged, rx0_good, rx0_bad;   /* everything the card handed up since the association (to see whether it still listens) */
 } J;
 
-static void say(const char *a, const char *b, const char *c){
+static void say_q(const char *a, const char *b, const char *c){          /* the line the screens show, not written to the log */
     u32 n = 0;
     const char *p[3] = { a, b, c };
     for(int i = 0; i < 3; i++) for(const char *s = p[i]; s && *s && n < sizeof text - 1; s++) text[n++] = *s;
     text[n] = 0;
-    WLOG("%s", text);
 }
+static void say(const char *a, const char *b, const char *c){ say_q(a, b, c); WLOG("%s", text); }
 static void num(char *o, u32 v){ char t[12]; int n = 0; do { t[n++] = (char)('0' + v % 10); v /= 10; } while(v); for(int i = 0; i < n; i++) o[i] = t[n - 1 - i]; o[n] = 0; }
 
 /* ---------------------------------------------------------------- networks in range ---- */
@@ -177,7 +201,7 @@ static void saved_load(void){
     }
 }
 
-static void saved_store(void){
+static int saved_store(void){
     static char buf[1500];
     u32 n = 0;
     const char *hx = "0123456789abcdef";
@@ -190,20 +214,22 @@ static void saved_store(void){
         else for(int k = 0; k < 32; k++){ buf[n++] = hx[saved[i].pmk[k] >> 4]; buf[n++] = hx[saved[i].pmk[k] & 15]; }
         buf[n++] = '\n';
     }
-    if(fat32_ready()) fat32_write_file(SAVED_FILE, buf, n);
+    if(!fat32_ready()) return -1;
+    return fat32_write_file(SAVED_FILE, buf, n) == 0 ? 0 : -1;
 }
 
 static int saved_find(const char *ssid){ saved_load(); for(int i = 0; i < nsaved; i++) if(strcmp(saved[i].ssid, ssid) == 0) return i; return -1; }
 
-static void saved_put(const char *ssid, const u8 *pmk){
+/* remembers a network (in memory, and in WIFI.CFG when there is a disk). 0 = kept on the disk, -1 = only until the power goes off */
+static int saved_put(const char *ssid, const u8 *pmk){
     saved_load();
-    if(strchr(ssid, '\t') || strchr(ssid, '\n')) return;
+    if(strchr(ssid, '\t') || strchr(ssid, '\n')) return -1;
     int i = saved_find(ssid);
     if(i < 0){ if(nsaved == SAVED_MAX){ memmove(&saved[0], &saved[1], sizeof saved[0] * (SAVED_MAX - 1)); nsaved--; } i = nsaved++; }
     strcpy(saved[i].ssid, ssid);
     saved[i].open = pmk == 0;
     if(pmk) memcpy(saved[i].pmk, pmk, 32);
-    saved_store();
+    return saved_store();
 }
 
 /* "Wi-Fi off" is remembered across boots with an empty marker file */
@@ -221,7 +247,27 @@ static void off_set(int off){
     off_flag = off;
     if(off) fat32_write_file(OFF_FILE, "1", 1); else fat32_delete_path(OFF_FILE);
 }
-int wifi_boot_wanted(void){ off_load(); return !off_flag && wifi_saved_count() > 0; }
+/* where saved networks go: the disk the files live on ("SD card", "USB disk"), or "" when there is none */
+const char *wifi_store_name(void){ return fat32_ready() ? fat32_volume_name() : ""; }
+static int remembered;                                             /* 1: the network joined last is kept on the disk, -1: it is not, 0: nothing joined yet */
+int wifi_remembered(void){ return remembered; }
+
+/* The start-up Wi-Fi step is for a machine that has a Wi-Fi chip with a driver, no network saved yet, no cable network, and
+ * where nobody said "not now" (that is the same marker as "Wi-Fi off": WIFI.OFF). */
+int wifi_setup_wanted(void){
+    off_load();
+    if(off_flag || drv_state() < WD_READY) return 0;
+    if(wifi_saved_count() > 0 || net_up()) return 0;
+    return 1;
+}
+/* the radio comes on while the machine starts when a network is saved (it joins by itself a few seconds after the desktop appears),
+ * or when the start-up step is going to offer Wi-Fi (and there is a firmware to start it with) */
+int wifi_boot_wanted(void){
+    off_load();
+    if(off_flag || drv_state() != WD_READY) return 0;
+    if(WD->missing && WD->missing()) return 0;
+    return wifi_saved_count() > 0 || wifi_setup_wanted();
+}
 
 int wifi_saved_count(void){ saved_load(); return nsaved; }
 const char *wifi_saved_name(int i){ saved_load(); return i >= 0 && i < nsaved ? saved[i].ssid : ""; }
@@ -237,7 +283,7 @@ void wifi_forget(const char *ssid){
 static u8 hdrbuf[24];
 static u8 txbuf[2400];
 
-static int send_mgmt(const u8 *frame, u32 len){ J.last_tx = timer_ticks(); return iwl_tx(frame, len, 0); }
+static int send_mgmt(const u8 *frame, u32 len){ J.last_tx = timer_ticks(); return drv_tx2(frame, len, 0, 0); }
 
 /* an 802.11 data frame to the AP (ToDS): dst is the final destination, ethertype + payload follow an LLC/SNAP header */
 static int tx_data(const u8 *dst, u16 ethertype, const u8 *pl, u32 plen, int encrypt){
@@ -247,7 +293,7 @@ static int tx_data(const u8 *dst, u16 ethertype, const u8 *pl, u32 plen, int enc
     hdrbuf[0] = 0x08;                                              /* data */
     hdrbuf[1] = (u8)(0x01 | (encrypt ? 0x40 : 0));                 /* to the distribution system; protected */
     memcpy(hdrbuf + 4, J.ap.bssid, 6);
-    memcpy(hdrbuf + 10, iwlwifi_mac(), 6);
+    memcpy(hdrbuf + 10, drv_mac(), 6);
     memcpy(hdrbuf + 16, dst, 6);
     static const u8 llc[6] = { 0xAA, 0xAA, 0x03, 0, 0, 0 };
     memcpy(body, llc, 6); body[6] = (u8)(ethertype >> 8); body[7] = (u8)ethertype;
@@ -262,18 +308,18 @@ static int tx_data(const u8 *dst, u16 ethertype, const u8 *pl, u32 plen, int enc
         total = 24 + n;
     } else { memcpy(txbuf + 24, body, plen + 8); total = 24 + plen + 8; }
     J.last_tx = timer_ticks();
-    return iwl_tx2(txbuf, total, 1, ethertype == 0x888E);          /* the key handshake goes out at the lowest rate: the most likely to be heard */
+    return drv_tx2(txbuf, total, 1, ethertype == 0x888E);          /* the key handshake goes out at the lowest rate: the most likely to be heard */
 }
 
 static void send_auth(void){
     u8 f[40];
-    u32 n = ieee80211_build_auth(f, sizeof f, J.ap.bssid, iwlwifi_mac());
+    u32 n = ieee80211_build_auth(f, sizeof f, J.ap.bssid, drv_mac());
     if(n) send_mgmt(f, n);
 }
 static void send_assoc(void){
     u8 f[200];
     u32 rl = 0; const u8 *rsn = J.secure ? wpa_sta_rsn_ie(&rl) : 0;
-    u32 n = ieee80211_build_assoc_req2(f, sizeof f, J.ap.bssid, iwlwifi_mac(), J.ap.ssid, rsn, rl, J.ap.g5, J.secure);
+    u32 n = ieee80211_build_assoc_req2(f, sizeof f, J.ap.bssid, drv_mac(), J.ap.ssid, rsn, rl, J.ap.g5, J.secure);
     if(n) send_mgmt(f, n);
 }
 
@@ -293,7 +339,7 @@ static void drop_link(int keep_radio_assoc){
     J.st = J_IDLE; J.sm_on = 0; J.ptk_on = J.gtk_on = 0; J.pn = 0; J.rssi = 0;
     eq_r = eq_w = 0;
     if(net_nic() == wifi_nic()) net_attach(0);                     /* the cable (if any) is the interface again */
-    iwl_unassociate();
+    drv_unassociate();
 }
 
 static void fail(const char *why){
@@ -312,9 +358,18 @@ static int wired_has_link(void){
 static void link_up(void){
     J.st = J_UP;
     J.last_beacon = timer_ticks(); J.last_tx = J.last_beacon;
-    if(J.have_pass){ if(J.secure) saved_put(J.ssid, J.pmk); else saved_put(J.ssid, 0); }
-    else if(!J.secure && saved_find(J.ssid) < 0) saved_put(J.ssid, 0);
-    say("Connected to ", J.ssid, "");
+    int fresh = 0;                                                  /* a network that was typed in or is new: say whether it is kept */
+    if(J.have_pass){ fresh = 1; remembered = (J.secure ? saved_put(J.ssid, J.pmk) : saved_put(J.ssid, 0)) == 0 ? 1 : -1; }
+    else if(!J.secure && saved_find(J.ssid) < 0){ fresh = 1; remembered = saved_put(J.ssid, 0) == 0 ? 1 : -1; }
+    else remembered = fat32_ready() ? 1 : -1;
+    if(fresh && remembered > 0){
+        char tail[48] = ". It is remembered on the ";
+        strcpy(tail + strlen(tail), wifi_store_name());
+        strcat(tail, ".");
+        say("Connected to ", J.ssid, tail);
+    }
+    else if(fresh) say("Connected to ", J.ssid, ". No disk to keep it on: enter it again after a restart.");
+    else say("Connected to ", J.ssid, "");
     if(!wired_has_link()) net_attach(wifi_nic());
 }
 
@@ -322,8 +377,8 @@ static void link_up(void){
 static int join_start(void){
     J.aid = 0; J.sm_on = 0; J.ptk_on = J.gtk_on = 0; J.pn = 0; J.gtk_gen = 0;
     J.eapol_rx = J.eapol_tx = J.data_rx = 0;
-    if(iwl_tune(J.ap.chan, J.ap.bssid) != 0) return -1;
-    iwl_set_rate_from_rssi(J.ap.rssi);
+    if(drv_tune(J.ap.chan, J.ap.bssid) != 0) return -1;
+    drv_set_rate(J.ap.rssi);
     J.st = J_AUTH; J.t0 = timer_ticks(); J.tries = 0; J.rssi = J.ap.rssi;
     J.last_beacon = J.t0;
     send_auth();
@@ -349,7 +404,7 @@ int wifi_connect(const char *ssid, const char *pass){
         } else if(si >= 0 && !saved[si].open) memcpy(J.pmk, saved[si].pmk, 32);
         else return -2;
     } else if(pass && *pass) J.have_pass = 0;
-    if(iwl_scan_busy()){ say("Wait for the scan to finish.", "", ""); return -1; }
+    if(drv_scan_busy()){ say("Wait for the scan to finish.", "", ""); return -1; }
     scan_stage = 0;
     J.ap = *ap;
     strcpy(J.ssid, ssid);
@@ -365,9 +420,9 @@ void wifi_disconnect(void){
     if(J.st == J_IDLE) return;
     if(J.st >= J_ASSOC){
         u8 f[26]; memset(f, 0, sizeof f);                          /* tell the AP: deauthentication, reason 3 (leaving) */
-        f[0] = 0xC0; memcpy(f + 4, J.ap.bssid, 6); memcpy(f + 10, iwlwifi_mac(), 6); memcpy(f + 16, J.ap.bssid, 6); f[24] = 3;
+        f[0] = 0xC0; memcpy(f + 4, J.ap.bssid, 6); memcpy(f + 10, drv_mac(), 6); memcpy(f + 16, J.ap.bssid, 6); f[24] = 3;
         send_mgmt(f, 26);
-        for(int i = 0; i < 20; i++){ iwl_poll(); timer_sleep(2); }  /* give the card a moment to send it */
+        for(int i = 0; i < 20; i++){ drv_poll(); timer_sleep(2); }  /* give the card a moment to send it */
     }
     drop_link(0);
     say("Wi-Fi is on. Not connected.", "", "");
@@ -393,13 +448,13 @@ static void rx_mgmt_join(const u8 *f, u32 len){
             return;
         }
         J.aid = le16(b + 4) & 0x3FFF;
-        if(iwl_associate(J.aid, J.ap.beacon_int, J.ap.tsf, J.ap.dtim) != 0){ fail("The Wi-Fi card refused the association."); return; }
+        if(drv_associate(J.aid, J.ap.beacon_int, J.ap.tsf, J.ap.dtim) != 0){ fail("The Wi-Fi card refused the association."); return; }
         WLOG("associated, AID %u", J.aid);
         J.n_ap_beacon = J.n_oth_beacon = J.n_mgmt = J.n_ctrl = J.n_data = J.n_logged = 0;
-        iwl_rx_counts(&J.rx0_good, &J.rx0_bad);
+        drv_rx_counts(&J.rx0_good, &J.rx0_bad);
         if(J.secure){
             u8 sn[32]; rand_fill(sn, 32);
-            wpa_sm_init(&J.sm, J.pmk, J.ap.bssid, iwlwifi_mac(), sn);
+            wpa_sm_init(&J.sm, J.pmk, J.ap.bssid, drv_mac(), sn);
             J.sm_on = 1; J.st = J_KEYS; J.t0 = timer_ticks();
             say("Joining ", J.ssid, ": checking the password...");
         } else link_up();
@@ -452,7 +507,7 @@ static void rx_data(const u8 *f, u32 len){
     if(len < hl + 8) return;
     const u8 *da = f + 4, *ta = f + 10, *sa = f + 16;
     if(!same6(ta, J.ap.bssid)) return;
-    if(same6(sa, iwlwifi_mac())) return;                             /* our own broadcast, sent back by the AP */
+    if(same6(sa, drv_mac())) return;                             /* our own broadcast, sent back by the AP */
     static u8 plain[2400];
     const u8 *pl; u32 plen;
     if(fc1 & 0x40){                                                  /* protected */
@@ -492,7 +547,7 @@ static void tally(const u8 *f, u32 len, int type, int sub){
     if(J.n_logged < 8 && len >= 16){
         J.n_logged++;
         WLOG("frame while waiting for the keys: type %d subtype %d, %u bytes, to %02x:%02x:%02x:%02x:%02x:%02x%s, from %02x:%02x:%02x:%02x:%02x:%02x", type, sub, len,
-             f[4], f[5], f[6], f[7], f[8], f[9], same6(f + 4, iwlwifi_mac()) ? " (us)" : "", f[10], f[11], f[12], f[13], f[14], f[15]);
+             f[4], f[5], f[6], f[7], f[8], f[9], same6(f + 4, drv_mac()) ? " (us)" : "", f[10], f[11], f[12], f[13], f[14], f[15]);
     }
 }
 
@@ -511,7 +566,7 @@ static void handle_frame(const u8 *f, u32 len, int rssi, u8 chan){
             }
             return;
         }
-        if(J.st != J_IDLE && same6(f + 16, J.ap.bssid) && same6(f + 4, iwlwifi_mac())) rx_mgmt_join(f, len);
+        if(J.st != J_IDLE && same6(f + 16, J.ap.bssid) && same6(f + 4, drv_mac())) rx_mgmt_join(f, len);
     } else if(type == 2 && len >= 24 && J.st >= J_KEYS) rx_data(f, len);
 }
 
@@ -532,19 +587,42 @@ static int wnic_recv(u8 *f, u32 max, u32 *n){
 static int wnic_link(void){ return J.st == J_UP; }
 static nic_t wnic = { "wifi", { 0 }, wnic_send, wnic_recv, wnic_link };
 
-nic_t *wifi_nic(void){ memcpy(wnic.mac, iwlwifi_mac(), 6); return &wnic; }
+nic_t *wifi_nic(void){ memcpy(wnic.mac, drv_mac(), 6); return &wnic; }
 
 /* ---------------------------------------------------------------- the radio, scanning ---- */
-int wifi_present(void){ return iwlwifi_state() >= 2; }
+int wifi_present(void){ return drv_state() >= WD_READY; }
+
+/* what the chip lacks before it can start (its firmware file), as the end of a sentence; 0 when it lacks nothing */
+const char *wifi_missing(void){ return WD && drv_state() >= WD_READY && WD->missing ? WD->missing() : 0; }
+
+/* fetch that file over the network onto the data disk (blocks while it downloads): NULL when the chip has what it needs now, else why not */
+const char *wifi_get_firmware(void){
+    if(!WD || drv_state() < WD_READY) return "there is no Wi-Fi chip with a driver in this computer";
+    if(!WD->get_firmware) return "this Wi-Fi chip needs no extra file";
+    if(!wifi_missing()) return "the firmware is already there";
+    const char *e = WD->get_firmware();
+    if(e) return e;
+    return wifi_missing();                              /* saved: it must load now (or say what is wrong with it) */
+}
 
 static int want_radio;                                             /* start the radio as soon as the wireless switch is on */
+static int a_stage, a_tries; static u64 a_at;                    /* wifi_autostart(): where it is (3 = done); wifi_start() re-arms it */
+static char a_note[96]; static int a_note_set;                    /* why the start-up join gave up, for one notification */
+static void a_gave_up(const char *a, const char *b){
+    u32 n = 0;
+    for(const char *p = a; p && *p && n < sizeof a_note - 1; p++) a_note[n++] = *p;
+    for(const char *p = b; p && *p && n < sizeof a_note - 1; p++) a_note[n++] = *p;
+    a_note[n] = 0; a_note_set = 1;
+}
+const char *wifi_autostart_note(void){ if(!a_note_set) return 0; a_note_set = 0; return a_note; }
 
 int wifi_start(void){
-    if(iwlwifi_state() < 2){ say("No Wi-Fi card this OS knows.", "", ""); return -1; }
+    if(drv_state() < WD_READY){ say("No Wi-Fi card this OS knows.", "", ""); return -1; }
     if(radio) return 0;
+    if(WD->missing && WD->missing()){ say("Wi-Fi cannot start: ", WD->missing(), "."); return -1; }
     say("Starting the Wi-Fi card (loading its firmware)...", "", "");
-    if(iwlwifi_state() < 3){
-        int rc = iwlwifi_up();
+    if(drv_state() < WD_RUNNING){
+        int rc = drv_up();
         if(rc == -2){
             want_radio = 1;                                           /* it starts by itself when the switch is flipped */
             say("The Wi-Fi switch is off. Slide the wireless switch on the right side of the laptop to ON and it starts by itself.", "", "");
@@ -552,13 +630,14 @@ int wifi_start(void){
         }
         if(rc != 0){ say("The Wi-Fi card did not start. In the shell: dmesg iwl", "", ""); return -1; }
     }
-    if(!iwl_radio_ready()){ say("The Wi-Fi card is running but could not be set up. In the shell: dmesg iwl", "", ""); return -1; }
+    if(!drv_radio_ready()){ say("The Wi-Fi card is running but could not be set up. In the shell: dmesg iwl", "", ""); return -1; }
     rq_w = rq_r = 0; eq_w = eq_r = 0;
-    iwl_set_rx(on_rx);
+    drv_set_rx(on_rx);
     radio = 1;
     want_radio = 0;
     auto_on = 1;
     off_set(0);
+    a_stage = 0; a_tries = 0;                                      /* a saved network in range is joined a few seconds from now */
     say("Wi-Fi is on.", "", "");
     return 0;
 }
@@ -566,9 +645,9 @@ int wifi_start(void){
 void wifi_stop(void){
     want_radio = 0;
     if(J.st != J_IDLE) wifi_disconnect();
-    iwl_set_rx(0);
+    drv_set_rx(0);
     radio = 0; scan_stage = 0; nnets = 0; auto_pending = 0;
-    iwlwifi_down();
+    drv_down();
     off_set(1);
     say("Wi-Fi is off.", "", "");
 }
@@ -577,7 +656,7 @@ void wifi_auto(int on){ auto_on = on; }
 
 void wifi_scan(void){
     if(!radio || scan_stage || (J.st >= J_AUTH && J.st <= J_KEYS)) return;
-    if(iwl_scan_start(0) == 0){ scan_stage = 1; if(J.st == J_IDLE) say("Looking for networks...", "", ""); }
+    if(drv_scan_start(0) == 0){ scan_stage = 1; if(J.st == J_IDLE) say_q("Looking for networks...", "", ""); }
 }
 int wifi_scanning(void){ return scan_stage != 0; }
 
@@ -625,7 +704,7 @@ int wifi_resolve(const char *typed, char *out){
 }
 
 int wifi_state(void){
-    if(iwlwifi_state() < 2) return WS_NONE;
+    if(drv_state() < 2) return WS_NONE;
     if(!radio) return WS_OFF;
     if(J.st == J_UP) return WS_UP;
     if(J.st != J_IDLE) return WS_JOINING;
@@ -641,7 +720,7 @@ const char *wifi_text(void){
 }
 const char *wifi_ssid(void){ return J.st != J_IDLE ? J.ssid : ""; }
 int wifi_rssi(void){ return J.st == J_UP ? J.rssi : 0; }
-int wifi_rate(void){ return J.st == J_UP ? iwl_tx_rate_mbps() : 0; }
+int wifi_rate(void){ return J.st == J_UP ? drv_tx_rate() : 0; }
 
 /* ---------------------------------------------------------------- the clock of it all ---- */
 void wifi_tick(void){
@@ -651,12 +730,12 @@ void wifi_tick(void){
         u64 t = timer_ticks();
         if(t >= next){
             next = t + 100;
-            if(iwlwifi_switch_on()){ busy = 1; wifi_start(); busy = 0; }
+            if(drv_switch_on()){ busy = 1; wifi_start(); busy = 0; }
         }
     }
     if(!radio || busy) return;
     busy = 1;
-    iwl_poll();
+    drv_poll();
     while(rq_r != rq_w){
         u32 i = rq_r % RXQ;
         handle_frame(rxq[i].d, rxq[i].len, rxq[i].rssi, rxq[i].chan);
@@ -664,18 +743,20 @@ void wifi_tick(void){
     }
     u64 now = timer_ticks();
 
-    if(scan_stage && !iwl_scan_busy()){
+    if(scan_stage && !drv_scan_busy()){
         if(scan_stage == 1){
-            iwl_chan_t ch[64]; int all = iwl_channels(ch, 64), has5 = 0;
+            wd_chan_t ch[64]; int all = drv_channels(ch, 64), has5 = 0;
             for(int i = 0; i < all; i++) if(ch[i].g5) has5 = 1;
-            if(has5 && iwl_scan_start(1) == 0) scan_stage = 2;
+            if(has5 && drv_scan_start(1) == 0) scan_stage = 2;
             else scan_stage = 0;
         } else scan_stage = 0;
         if(!scan_stage){
             static wifi_net_t l[WIFI_MAX_NETS];
-            char n[12]; num(n, (u32)wifi_nets(l, WIFI_MAX_NETS));
-            WLOG("scan finished: %s networks", n);
-            if(J.st == J_IDLE) say(n, " networks found.", "");
+            static int last_count = -1;                              /* scans repeat by themselves while a list is on the screen: log a scan only when the result changed */
+            int cnt = wifi_nets(l, WIFI_MAX_NETS);
+            char n[12]; num(n, (u32)cnt);
+            if(cnt != last_count){ WLOG("scan finished: %s networks", n); last_count = cnt; }
+            if(J.st == J_IDLE) say_q(n, " networks found.", "");
         }
     }
     if(auto_pending && !scan_stage && J.st == J_IDLE){              /* after the autostart scan: the first saved network in range */
@@ -700,8 +781,8 @@ void wifi_tick(void){
         break;
     case J_KEYS:
         if(now - J.t0 > 600){
-            u32 g, b; iwl_rx_counts(&g, &b);
-            if(J.keys_try < 1) iwl_post_mortem("the key exchange timed out");
+            u32 g, b; drv_rx_counts(&g, &b);
+            if(J.keys_try < 1) drv_post_mortem("the key exchange timed out");
             WLOG("the key exchange timed out: %d key messages from the router, %d answers sent, %d data frames seen", J.eapol_rx, J.eapol_tx, J.data_rx);
             WLOG("heard since the association: %u beacons from the router, %u beacons from other networks, %u other management, %u control, %u data; the card handed up %u frames and dropped %u with a bad checksum",
                  J.n_ap_beacon, J.n_oth_beacon, J.n_mgmt, J.n_ctrl, J.n_data, g - J.rx0_good, b - J.rx0_bad);
@@ -710,7 +791,7 @@ void wifi_tick(void){
                 drop_link(0);
                 if(join_start() == 0){ say("Joining ", J.ssid, " once more..."); break; }
                 WLOG("the second try could not start: the card did not take the tuning (see wifi log)");
-                iwl_post_mortem("the second try could not start");
+                drv_post_mortem("the second try could not start");
             }
             if(J.eapol_rx == 0) say("The router did not start the key exchange. Move closer to it, or try again.", "", "");
             else if(J.eapol_tx == 0) say("The Wi-Fi card could not answer the router's key message. Try again.", "", "");
@@ -728,9 +809,9 @@ void wifi_tick(void){
         } else if(now - J.last_tx > 2000){                            /* keep-alive: a null data frame, so the router does not forget us */
             u8 nf[24]; memset(nf, 0, sizeof nf);
             nf[0] = 0x48; nf[1] = 0x01;
-            memcpy(nf + 4, J.ap.bssid, 6); memcpy(nf + 10, iwlwifi_mac(), 6); memcpy(nf + 16, J.ap.bssid, 6);
+            memcpy(nf + 4, J.ap.bssid, 6); memcpy(nf + 10, drv_mac(), 6); memcpy(nf + 16, J.ap.bssid, 6);
             J.last_tx = now;
-            iwl_tx(nf, 24, 1);
+            drv_tx2(nf, 24, 1, 0);
         }
         break;
     default: break;
@@ -745,17 +826,40 @@ void wifi_tick(void){
 }
 
 /* The desktop calls this every frame. The radio itself is started at boot (main.c, inside the boot guard) when a network is
- * saved; a few seconds after the desktop appears this looks for networks and joins a saved one that is in range. */
+ * saved. A few seconds after the desktop appears this looks for networks and joins a saved one that is in range; if the
+ * network is not heard (the router was still starting, a scan missed it) or the join fails, it tries again, three times in all.
+ * When the radio was not started at boot (the disk showed up late) it is started here first. */
 void wifi_autostart(void){
-    static int stage; static u64 at;
-    if(stage >= 2) return;
+    if(a_stage >= 3) return;
     u64 now = timer_ticks();
-    if(stage == 0){
-        if(!radio){ if(iwlwifi_state() < 2 || wifi_saved_count() == 0) stage = 2; return; }
-        at = now + 300; stage = 1; return;                            /* let the desktop settle first */
+    if(a_stage == 0){
+        off_load();
+        if(!auto_on || off_flag || drv_state() < WD_READY || wifi_saved_count() == 0 || J.st != J_IDLE){ a_stage = 3; return; }
+        if(!radio){
+            const char *miss = WD->missing ? WD->missing() : 0;
+            if(miss){ a_stage = 3; a_gave_up(miss, ""); return; }
+            if(wifi_start() != 0){ a_stage = 3; a_gave_up(want_radio ? "The wireless switch is off: slide it to ON." : wifi_text(), ""); return; }
+        }
+        a_at = now + 300; a_stage = 1; a_tries = 0; return;           /* let the desktop settle first */
     }
-    if(now < at) return;
-    stage = 2;
-    if(!auto_on || !radio) return;
-    wifi_scan(); auto_pending = 1;
+    if(now < a_at) return;
+    if(!auto_on || !radio){ a_stage = 3; return; }
+    if(a_stage == 1){
+        if(J.st != J_IDLE || scan_stage){ a_at = now + 100; return; }
+        wifi_scan(); auto_pending = 1; a_stage = 2; a_at = now + 1200; /* give the scan and the join 12 s */
+        return;
+    }
+    /* stage 2: did it work? */
+    if(J.st == J_UP){ a_stage = 3; return; }
+    if(J.st != J_IDLE || scan_stage || auto_pending){ a_at = now + 100; return; }
+    if(++a_tries >= 3){
+        a_stage = 3;
+        say("Could not join a saved network. Look for it in Settings > Network.", "", "");
+        a_gave_up("Could not join a saved network. Look in Settings > Network.", "");
+        return;
+    }
+    a_stage = 1; a_at = now + 200;
 }
+
+/* "Not now" at the start-up step: Wi-Fi stays off until it is switched on in Settings */
+void wifi_setup_skip(void){ wifi_stop(); }

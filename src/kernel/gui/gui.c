@@ -1149,6 +1149,17 @@ int gui_run(void){
         if(next_vt) break;
         tel_tick();                   /* audio and signalling for a call, and the saved phone data */
         wifi_tick(); wifi_autostart();   /* Wi-Fi: frames in, the join, a saved network after boot */
+        { const char *an = wifi_autostart_note(); if(an) ui_notify(find_app(UI_ICO_NET), "Wi-Fi did not connect", an); }
+        {   /* a join that just worked (by itself at start-up, or typed in): say so, and say whether it is remembered */
+            static int was_up;
+            int up = wifi_state() == WS_UP;
+            if(up && !was_up){
+                char body[72]; ui_copy(body, wifi_ssid(), sizeof body);
+                if(wifi_remembered() < 0) ui_cat(body, " (not remembered: no disk)");
+                ui_notify(find_app(UI_ICO_NET), "Wi-Fi connected", body);
+            }
+            was_up = up;
+        }
         { static u64 nw = 0; u64 t = timer_ticks(); if(t - nw >= 100){ nw = t; net_watch(); } }   /* a cable plugged in later */
         amd_tick(1);                  /* the debug bridge */
 #ifdef PHONE

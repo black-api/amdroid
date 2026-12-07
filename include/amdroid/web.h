@@ -74,6 +74,26 @@ void web_add_script(int i, const char *text, u32 len);
 int web_scripts_pending(void);
 int web_run_scripts(void);                 /* 1 if held-back scripts ran now */
 const char *web_script_error(int i);      /* the error script i stopped with, or "" */
+/* ES modules: web_modules_init() finds the page's <link rel=modulepreload> chunks and the
+   import() calls in its inline scripts. The browser fetches every web_module_href(i) that
+   web_module_have(i) does not have yet, hands the text to web_module_put(i), which scans it
+   for further imports. Scripts run once web_modules_pending() is 0; the engine's module
+   loader then finds each chunk by its absolute URL (web_module_text). */
+const char *web_page_url(void);
+/* Module fetches ride on resource kind 3 (script) with idx = WEB_MODULE_IDX + slot, so the
+   browser needs no new kind and its per-index "already asked" table keeps them unique. */
+#define WEB_MODULE_IDX 128
+int  web_module_count(void);
+const char *web_module_href(int i);
+int  web_module_have(int i);
+int  web_modules_pending(void);
+const char *web_module_text(const char *url, u32 *len);
+int  web_module_add(const char *url);          /* -1 when full; deduplicated */
+void web_module_put(int i, const char *text, u32 len);
+void web_module_scan(int i);
+void web_modules_init(void);
+/* Module URL for spec against base; also used by the engine's import resolver. */
+void web_url_join(const char *base, const char *spec, char *out, u32 cap);
 /* Scripts: they run when the page loads. web_js_error() is their error, or "". */
 const char *web_js_error(void);
 /* A click on an element: runs its JavaScript click handlers (and its ancestors').

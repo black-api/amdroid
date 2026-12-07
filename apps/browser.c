@@ -58,7 +58,7 @@ static int last_hx = -1, last_hy = -1;   /* the pointer position Husser was last
 static u32 need_seq_consumed = 0;   /* the need list we last saw */
 static u32 nav_seq_consumed = 0;    /* a navigation Husser asked for */
 #define RES_KINDS 3                  /* 1 stylesheet, 2 image, 3 script */
-#define RES_IDX   256
+#define RES_IDX   512
 static u8  res_done[RES_KINDS][RES_IDX];   /* [kind-1][idx]: fetched or in flight */
 static int waiting_link = -1;       /* the link index we are waiting a url for */
 static u32 waiting_link_seq = 0;    /* the link_url_seq it answers */

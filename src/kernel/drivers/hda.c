@@ -4,6 +4,7 @@
  * immediate command interface, find a DAC wired to a line/speaker/headphone
  * pin, set up one output stream with a buffer descriptor list, and play PCM. */
 #include "amdroid/hda.h"
+#include "amdroid/hdapath.h"
 #include "amdroid/pci.h"
 #include "amdroid/vmm.h"
 #include "amdroid/pmm.h"
@@ -42,6 +43,15 @@ static int codec_cad;           /* codec address on the link (usually 0) */
 void hda_capture_stop(void);
 static int dac_nid, pin_nid;
 static int adc_nid, mic_nid;     /* capture: an input converter and an input pin */
+static int first_w, count_w;         /* the widgets of the audio function group */
+static int afg_nid;              /* the audio function group (its amplifier capabilities are the defaults) */
+static hda_in_path_t in_best;    /* the way the microphone is wired: converter, mixers/selectors, pin */
+static hda_in_path_t in_all[8];  /* every way found (for the "hda" command) */
+static int in_found;             /* how many ways were found */
+static hda_out_pin_t out_best;   /* the output pin the speaker plays through */
+static hda_out_pin_t out_all[8]; /* every output found (for the "hda" command) */
+static int out_found;
+static int cap_mono;             /* the input converter is mono: it records 16-bit mono, which we make stereo */
 static u32 *cbdl;
 static u8 *cbuf[200];
 
@@ -86,6 +96,83 @@ static u32 get_param(int nid, u32 param){
 
 static int widget_type(int nid){ return (int)((get_param(nid, 0x09) >> 20) & 0xF); }
 
+/* the codec as hdapath.c sees it */
+static u32 codec_verb(void *ctx, int nid, u32 verb, u32 payload){
+    (void)ctx;
+    return (u32)send(cmd12(nid, verb, payload));
+}
+static u32 amp_caps(int nid, u32 wcaps, int out){
+    if(wcaps & 8){                                                /* the widget has its own amplifier capabilities */
+        u32 c = get_param(nid, out ? 0x12 : 0x0D);
+        if(c != HDA_NO_ANSWER && c) return c;
+    }
+    u32 c = get_param(afg_nid, out ? 0x12 : 0x0D);                /* otherwise the function group's */
+    return c == HDA_NO_ANSWER ? 0 : c;
+}
+
+/* Programs the way found to the microphone: power, which input each converter/selector listens to, every
+ * amplifier on the way unmuted (at 0 dB, with a little gain on the converter and the pin's boost), and the pin
+ * turned into an input with a bias voltage for an electret microphone. */
+static void program_input(const hda_in_path_t *p){
+    for(int i = 0; i < p->hops; i++){
+        int nid = p->hop[i].nid, t = p->hop[i].type;
+        u32 wc = get_param(nid, 0x09);
+        if(wc == HDA_NO_ANSWER) wc = 0;
+        send(cmd12(nid, 0x705, 0));                               /* powered up */
+        if(i < p->hops - 1){
+            if(t == 1 || t == 3) send(cmd12(nid, 0x701, (u32)p->hop[i].sel));       /* listen to the next widget on the way */
+            if(wc & 2){                                           /* the input amplifier for that connection */
+                int g = hda_amp_gain_for_db(amp_caps(nid, wc, 0), t == 1 ? 6 : 0);
+                send(cmd4(nid, 0x3, 0x7000u | ((u32)(p->hop[i].sel & 0xF) << 8) | (u32)g));
+            }
+            if(wc & 4){                                           /* and the output amplifier */
+                int g = hda_amp_gain_for_db(amp_caps(nid, wc, 1), 0);
+                send(cmd4(nid, 0x3, 0xB000u | (u32)g));
+            }
+        }
+    }
+    int pin = p->pin;
+    u32 pwc = get_param(pin, 0x09), pc = get_param(pin, 0x0C);
+    if(pwc == HDA_NO_ANSWER) pwc = 0;
+    if(pc == HDA_NO_ANSWER) pc = 0;
+    u32 ctl = 0x20;                                               /* input enable */
+    if(p->dev == 0xA && !p->digital){                             /* bias for an electret microphone: 80%, else 50%, else 100% */
+        if((pc >> 10) & 1) ctl |= 2; else if((pc >> 9) & 1) ctl |= 1; else if((pc >> 11) & 1) ctl |= 3;
+    }
+    send(cmd12(pin, 0x707, ctl));
+    if(pwc & 4){                                                  /* the pin's own amplifier is the microphone boost */
+        int g = hda_amp_gain_for_db(amp_caps(pin, pwc, 1), p->dev == 0xA ? 10 : 0);
+        send(cmd4(pin, 0x3, 0xB000u | (u32)g));
+    }
+    adc_nid = p->hop[0].nid; mic_nid = pin;
+    u32 awc = get_param(adc_nid, 0x09);
+    cap_mono = awc != HDA_NO_ANSWER && !(awc & 1);
+}
+
+/* Opens the way to an output pin: power, 48 kHz 16-bit stereo on the converter, every amplifier on the way
+ * unmuted at 0 dB, and the pin as an output with EAPD on (a laptop's speaker amplifier stays off without it). */
+static void program_output(int dac, int pin){
+    send(cmd12(dac, 0x705, 0));                                   /* powered up */
+    send(cmd12(pin, 0x705, 0));
+    send(cmd4(dac, 0x2, 0x0011));                                 /* 48 kHz, 16-bit, 2 channels */
+    u32 dwc = get_param(dac, 0x09), pwc = get_param(pin, 0x09);
+    if(dwc == HDA_NO_ANSWER) dwc = 0;
+    if(pwc == HDA_NO_ANSWER) pwc = 0;
+    int dg = hda_amp_gain_for_db(amp_caps(dac, dwc, 1), 0);
+    int pg = hda_amp_gain_for_db(amp_caps(pin, pwc, 1), 0);
+    /* the payload has an index for codecs with several outputs and left/right bits for stereo ones: write
+     * every form, so whichever way this codec is built the amplifier ends up unmuted at 0 dB */
+    for(int idx = 0; idx < 2; idx++){
+        send(cmd4(dac, 0x3, 0x8000u | ((u32)idx << 8) | (u32)dg));
+        send(cmd4(pin, 0x3, 0x8000u | ((u32)idx << 8) | (u32)pg));
+    }
+    send(cmd4(dac, 0x3, 0x8000u | 0x2000u | (u32)dg));            /* left */
+    send(cmd4(pin, 0x3, 0x8000u | 0x2000u | (u32)pg));
+    send(cmd4(dac, 0x3, 0x8000u | 0x4000u | (u32)dg));            /* right */
+    send(cmd4(pin, 0x3, 0x8000u | 0x4000u | (u32)pg));
+    send(cmd12(pin, 0x707, 0xC0));                                /* output enable + EAPD */
+}
+
 int hda_init(void){
     if(ready) return 0;
     pci_dev_t *d = pci_find_class(0x04, 0x03);       /* multimedia / audio */
@@ -119,69 +206,38 @@ int hda_init(void){
     for(int n = fg_start; n < fg_start + fg_count; n++)
         if((get_param(n, 0x05) & 0xFF) == 0x01){ afg = n; break; }
     if(afg < 0){ console_puts("[hda] no audio function group\n"); return -1; }
+    afg_nid = afg;
     send(cmd12(afg, 0x705, 0));       /* power up */
     u32 wn = get_param(afg, 0x04);
     int w_start = (int)((wn >> 16) & 0xFF), w_count = (int)(wn & 0xFF);
+    first_w = w_start; count_w = w_count;
 
-    /* a DAC that feeds an output pin (line out, speaker or headphones) */
+    /* an output converter behind a pin: the built-in speaker, a jack with something in it, or line out */
     dac_nid = -1; pin_nid = -1;
-    for(int n = w_start; n < w_start + w_count && pin_nid < 0; n++){
-        if(widget_type(n) != 4) continue;                       /* pin complex */
-        u32 cfg = (u32)send(cmd12(n, 0xF1C, 0));                /* config default */
-        int dev = (int)((cfg >> 20) & 0xF);
-        int connected = (int)((cfg >> 30) & 0x3) != 1;          /* not "no connection" */
-        if(!connected || dev > 2) continue;
-        if(!((get_param(n, 0x0C) >> 4) & 1)) continue;          /* output capable */
-        /* walk the pin's connections to an audio output (DAC) */
-        u32 cl = get_param(n, 0x0E);
-        int ncons = (int)(cl & 0x7F);
-        for(int c = 0; c < ncons && dac_nid < 0; c++){
-            int nid = (int)(send(cmd12(n, 0xF02, (u32)c)) & 0xFF);
-            if(widget_type(nid) == 0) dac_nid = nid;
-        }
-        if(dac_nid >= 0) pin_nid = n;
-    }
-    if(dac_nid < 0){ console_puts("[hda] no output path\n"); return -1; }
+    out_found = hda_find_output(codec_verb, 0, w_start, w_count, &out_best, out_all, 8);
+    if(out_found <= 0 || out_best.nid < 0){ console_puts("[hda] no output path\n"); return -1; }
+    dac_nid = out_best.dac; pin_nid = out_best.nid;
 
     /* the first output stream descriptor comes after the input streams */
     u16 gcap = rd16(GCAP);
     int iss = (gcap >> 8) & 0xF;
     stream_index = iss;
 
-    /* power, format, amplifiers */
-    send(cmd12(dac_nid, 0x705, 0));
-    send(cmd12(pin_nid, 0x705, 0));
-    send(cmd4(dac_nid, 0x2, 0x0011));                            /* 48 kHz, 16-bit, 2 channels */
-    send(cmd12(pin_nid, 0x707, 0x40));                           /* pin output enable */
-    send(cmd4(dac_nid, 0x3, 0xB000 | 0x3F));                     /* DAC gain, out, left+right */
-    send(cmd4(pin_nid, 0x3, 0xB000 | 0x3F));
+    /* power, format, amplifiers, EAPD */
+    program_output(dac_nid, pin_nid);
 
-    /* capture path: an input converter (type 1) fed by an input pin (mic or line in) */
-    adc_nid = -1; mic_nid = -1;
-    for(int n = w_start; n < w_start + w_count && mic_nid < 0; n++){
-        if(widget_type(n) != 4) continue;                       /* candidate input pin */
-        u32 cfg2 = (u32)send(cmd12(n, 0xF1C, 0));
-        int dev2 = (int)((cfg2 >> 20) & 0xF);
-        if(((cfg2 >> 30) & 3) == 1 || !(dev2 == 0x0A || dev2 == 0x08 || dev2 == 0x0E)) continue;
-        if(!((get_param(n, 0x0C) >> 5) & 1)) continue;          /* input capable */
-        /* the converter that reads this pin lists it in its own connections */
-        for(int c = w_start; c < w_start + w_count && adc_nid < 0; c++){
-            if(widget_type(c) != 1) continue;
-            u32 cl2 = get_param(c, 0x0E);
-            int ncons2 = (int)(cl2 & 0x7F);
-            for(int k = 0; k < ncons2; k++)
-                if((int)(send(cmd12(c, 0xF02, (u32)k)) & 0xFF) == n){ adc_nid = c; break; }
-        }
-        if(adc_nid >= 0) mic_nid = n;
-    }
-    if(adc_nid >= 0 && ((rd16(GCAP) >> 8) & 0xF) > 0){
-        send(cmd12(adc_nid, 0x705, 0));
-        send(cmd12(mic_nid, 0x705, 0));
-        send(cmd12(mic_nid, 0x707, 0x20));                       /* pin input enable */
-        send(cmd4(mic_nid, 0x3, 0x7000 | 0x3F));                 /* pin amp: input side */
-        send(cmd4(adc_nid, 0x3, 0x7000 | 0x3F));                 /* ADC amp: input side */
-        cbdl = pmm_alloc_page();
-        if(cbdl) memset(cbdl, 0, 4096);
+    /* capture path: walk from every input converter, through mixers and selectors, to a microphone pin */
+    adc_nid = -1; mic_nid = -1; in_found = 0; cap_mono = 0;
+    if(((rd16(GCAP) >> 8) & 0xF) > 0){
+        in_found = hda_find_input(codec_verb, 0, w_start, w_count, &in_best, in_all, 8);
+        if(in_found > 0){
+            program_input(&in_best);
+            cbdl = pmm_alloc_page();
+            if(cbdl) memset(cbdl, 0, 4096);
+            console_printf("[hda] microphone: converter %d, pin %d (%s%s), %d way%s found\n", adc_nid, mic_nid,
+                           in_best.fixed ? "built in" : in_best.plugged == 1 ? "plugged in" : "jack",
+                           in_best.digital ? ", digital" : "", in_found, in_found == 1 ? "" : "s");
+        } else console_puts("[hda] no microphone found (try the hda command)\n");
     }
 
     /* buffers and the buffer descriptor list (one page-sized buffer each) */
@@ -226,8 +282,8 @@ int hda_capture_start(void){
     wr32(sd + SDBDPU, 0);
     wr32(sd + SDCBL, CRING * BUF_BYTES);
     wr16(sd + SDLVI, (u16)(CRING - 1));
-    wr16(sd + SDFMT, 0x0011);                     /* 48 kHz, 16-bit, 2 channels */
-    send(cmd4(adc_nid, 0x2, 0x0011));             /* the converter must use the same format */
+    wr16(sd + SDFMT, cap_mono ? 0x0010 : 0x0011);                       /* 48 kHz, 16-bit, 2 channels (1 for a mono converter) */
+    send(cmd4(adc_nid, 0x2, cap_mono ? 0x0010 : 0x0011));               /* the converter must use the same format */
     send(cmd12(adc_nid, 0x706, (2 << 4) | 0));    /* stream tag 2, channel 0 */
     wr8(sd + SDCTL + 2, (u8)(2 << 4));
     cap_pos = 0;
@@ -239,19 +295,21 @@ int hda_capture_start(void){
 /* Copies the stereo frames captured since the last call (at most max) into out; returns the count. */
 u32 hda_capture_read(int16_t *out, u32 max_frames){
     if(!capturing) return 0;
+    u32 bpf = cap_mono ? 2 : 4;                   /* bytes per frame as the converter writes them */
     u32 ring = CRING * BUF_BYTES;
     u32 lpib = *(volatile u32 *)(mmio + SD_BASE + 0x04) % ring;
     u32 have = (lpib + ring - cap_pos) % ring;    /* bytes ready */
-    u32 bytes = have & ~3u;
-    if(bytes > max_frames * 4) bytes = max_frames * 4;
+    u32 bytes = have & ~(bpf - 1);
+    if(bytes > max_frames * bpf) bytes = max_frames * bpf;
     u8 *d = (u8 *)out;
     for(u32 done = 0; done < bytes; ){
         u32 page = cap_pos / BUF_BYTES, in = cap_pos % BUF_BYTES, take = BUF_BYTES - in;
         if(take > bytes - done) take = bytes - done;
-        memcpy(d + done, cbuf[page] + in, take);
+        if(cap_mono) hda_mono_to_stereo((const int16_t *)(cbuf[page] + in), (int16_t *)(d + done * 2), take / 2);   /* each 2-byte frame becomes 4 bytes */
+        else memcpy(d + done, cbuf[page] + in, take);
         done += take; cap_pos = (cap_pos + take) % ring;
     }
-    return bytes / 4;
+    return bytes / bpf;
 }
 
 void hda_capture_stop(void){
@@ -321,6 +379,19 @@ int hda_play_tone(int hz, int ms){
     wr8(sd + SDCTL + 2, (u8)(1 << 4));          /* stream tag 1 (bits 20-23) */
     wr8(sd + SDCTL, 0x2);                       /* run */
     return 0;
+}
+
+/* Plays a tone through one output pin, re-programming that way first, so a pin the driver did not choose can
+ * be tried without a reboot. pin 0 means the one in use. Returns 0 on success. */
+int hda_out_test(int pin, int hz, int ms){
+    if(!ready && hda_init() != 0) return -1;
+    if(!pin) pin = pin_nid;
+    int dac = -1;
+    for(int i = 0; i < out_found && i < 8; i++) if(out_all[i].nid == pin) dac = out_all[i].dac;
+    if(dac < 0) return -1;
+    dac_nid = dac; pin_nid = pin;
+    program_output(dac, pin);
+    return hda_play_tone(hz, ms);
 }
 
 /* ---- streaming: a ring the controller plays in a loop; the caller keeps it filled ----
@@ -415,3 +486,47 @@ u32 hda_stream_pending(void){ return streaming ? ring_pending() / 4 : 0; }   /* 
 int hda_stream_active(void){ return streaming; }
 
 int hda_present(void){ return ready || hda_init() == 0; }
+
+/* ---- the "hda" command: what the codec is made of, and how the microphone is wired ---- */
+static const char *wname(int t){
+    switch(t){ case 0: return "out"; case 1: return "in "; case 2: return "mix"; case 3: return "sel"; case 4: return "pin";
+               case 5: return "pwr"; case 6: return "vol"; case 7: return "bep"; default: return "???"; }
+}
+static const char *out_dev_name(int dev){ return dev == 1 ? "speaker" : dev == 2 ? "headphones" : "line out"; }
+static void say_conns(int nid){
+    int c[HDA_MAXCONN];
+    int n = hda_conn_list(codec_verb, 0, nid, c, HDA_MAXCONN);
+    if(n) console_puts(" <-");
+    for(int i = 0; i < n; i++) console_printf(" %x", c[i]);
+}
+void hda_dump(int widgets){
+    if(!ready && hda_init() != 0){ console_puts("hda: no sound card\n"); return; }
+    console_printf("codec %d: id %08x, function group %x, widgets %x-%x\n", codec_cad, get_param(0, 0x00), afg_nid, first_w, first_w + count_w - 1);
+    console_printf("speaker: DAC %x, pin %x (%s%s)\n", dac_nid, pin_nid, out_dev_name(out_best.dev),
+                   out_best.fixed ? ", built in" : out_best.plugged == 1 ? ", plugged in" : out_best.plugged == 0 ? ", empty" : "");
+    for(int i = 0; i < out_found && i < 8; i++){
+        const hda_out_pin_t *o = &out_all[i];
+        console_printf("  out %d: pin %x dac %x %s score %d%s%s\n", i + 1, o->nid, o->dac, out_dev_name(o->dev), o->score,
+                       o->nid == pin_nid ? " <- using" : "", o->fixed ? " built in" : o->plugged == 1 ? " plugged" : o->plugged == 0 ? " empty" : "");
+    }
+    if(adc_nid < 0) console_printf("microphone: none (%d input paths)\n", in_found);
+    else{
+        console_printf("microphone: %d way%s; using", in_found, in_found == 1 ? "" : "s");
+        for(int i = 0; i < in_best.hops; i++) console_printf(" %s%x", i ? "> " : "", in_best.hop[i].nid);
+        console_printf(" (%s%s, %s)\n", in_best.fixed ? "built in" : in_best.plugged == 1 ? "jack, plugged in" : in_best.plugged == 0 ? "jack, empty" : "jack",
+                       in_best.digital ? ", digital" : "", cap_mono ? "mono converter" : "stereo converter");
+    }
+    for(int i = 0; i < in_found && i < 8; i++){
+        const hda_in_path_t *p = &in_all[i];
+        console_printf("  way %d: pin %x cfg %08x score %d%s%s\n", i + 1, p->pin, p->defcfg, p->score,
+                       p->fixed ? " built in" : p->plugged == 1 ? " plugged" : p->plugged == 0 ? " empty" : "", p->digital ? " digital" : "");
+    }
+    if(!widgets){ console_puts("(hda all: lists every widget)\n"); return; }
+    for(int n = first_w; n < first_w + count_w; n++){
+        int t = hda_wtype(codec_verb, 0, n);
+        console_printf("%2x %s w=%05x", n, wname(t), get_param(n, 0x09) & 0xFFFFF);
+        if(t == 4) console_printf(" cfg=%08x pc=%05x", (u32)send(cmd12(n, 0xF1C, 0)), get_param(n, 0x0C) & 0xFFFFF);
+        say_conns(n);
+        console_putc('\n');
+    }
+}

@@ -6,7 +6,7 @@
 #include "amdroid/mouse.h"
 #include "amdroid/fb.h"
 #include "amdroid/ui.h"
-#include "amdroid/iwlwifi.h"
+#include "amdroid/wifidrv.h"
 #include "amdroid/wifi.h"
 #include "amdroid/vmm.h"
 #include "amdroid/scribe.h"
@@ -27,6 +27,7 @@ int userdemo_run(void);
 #include "amdroid/husser.h"
 #include "amdroid/elf.h"
 #include "amdroid/rtc.h"
+#include "amdroid/netclock.h"
 #include "amdroid/auth.h"
 #include "amdroid/ext2.h"
 #include "amdroid/usb.h"
@@ -393,7 +394,7 @@ static void cmd_help(void){
     console_puts("  run <file>  - run a static ELF program from the disk\n");
     console_puts("  ps          - list processes\n");
     console_puts("  kill [-N] <pid> - send a signal (default: terminate)\n");
-    console_puts("  date        - show the real-time clock\n");
+    console_puts("  date [sync] - show the BIOS clock; sync asks a time server for the real time\n");
     console_puts("  tpm         - show the TPM (1.2 or 2.0) and its vendor ID\n");
     console_puts("  ident [sign <text>|recovery|recover <code>|forget] - this device's identity\n");
     console_puts("  amtel selftest - check the AMTEL/2 cryptography against fixed vectors\n");
@@ -401,6 +402,7 @@ static void cmd_help(void){
     console_puts("  whoami      - show the current user\n");
     console_puts("  record <s> <FILE.WAV> - record from the sound card input (root)\n");
     console_puts("  dictate [s]          - speak into the microphone, get the text\n");
+    console_puts("  hda [all|level]      - how the sound card is wired; level: record 2 s and show how loud\n");
     console_puts("  scribe <FILE.WAV>    - speech to text from a WAV file\n");
     console_puts("  ask <words>          - what a voice command (Alt+Space) would do\n");
     console_puts("  usbdisk     - show a USB storage disk and its first sector\n");
@@ -414,7 +416,7 @@ static void cmd_help(void){
     console_puts("  ping <ip>   - ICMP echo\n");
     console_puts("  wget <host> <port> [/path] - HTTP GET over TCP\n");
     console_puts("  dhcp - ask the network for an address now\n");
-    console_puts("  wifi [up|off|scan|list|connect|disconnect|forget|saved|log] - Wi-Fi: type wifi for the state and the commands (wifi log: what the last join did)\n");
+    console_puts("  wifi [up|off|scan|list|connect|disconnect|forget|saved|drivers|firmware|log] - Wi-Fi: type wifi for the state and the commands (wifi log: what the last join did)\n");
     console_puts("  dmesg [text] - the boot messages (last 40 lines, or those with the text)\n");
     console_puts("  dig <name> [server [port]] - DNS lookup\n");
     console_puts("  listen <port> - accept one TCP connection and echo it\n");
@@ -523,6 +525,51 @@ static void cmd_ask(const char *arg){
         (unsigned long long)(timer_ticks() - t0) * 10);
 }
 
+/* hda [all|level]: how the sound card's codec is wired; "level" records 2 seconds and prints how loud it was */
+static void cmd_hda(const char *argin){
+    char arg[16];                                   /* the word after "hda", without spaces around it, any case */
+    const char *a = argin ? argin : "";
+    while(*a == ' ') a++;
+    int n = 0;
+    for(; a[n] && a[n] != ' ' && n < 15; n++) arg[n] = (a[n] >= 'A' && a[n] <= 'Z') ? (char)(a[n] + 32) : a[n];
+    arg[n] = 0;
+    if(!strcmp(arg, "level")){
+        if(!hda_mic_present()){ console_puts("hda: no microphone found (hda shows why)\n"); return; }
+        u32 want = 2 * 48000u, got = 0;
+        int16_t *st = kmalloc((u64)want * 4);
+        if(!st){ console_puts("hda: out of memory\n"); return; }
+        console_puts("speak now, listening for 2 seconds...\n");
+        if(hda_record(2000, st, &got) != 0){ console_puts("hda: the microphone did not start\n"); kfree(st); return; }
+        int peak = 0, pl = 0, pr = 0; u32 loud = 0;
+        for(u32 i = 0; i < got * 2; i++){
+            int v = st[i] < 0 ? -st[i] : st[i];
+            if(v > peak) peak = v;
+            if(i & 1){ if(v > pr) pr = v; } else if(v > pl) pl = v;
+            if(v > 1000) loud++;
+        }
+        console_printf("heard %u frames, peak level %d of 32767 (%d%%), left %d, right %d\n", got, peak, peak * 100 / 32767, pl, pr);
+        if(!peak) console_puts("exactly zero: the converter delivers nothing (muted or not connected)\n");
+        else if(peak < 300) console_puts("very quiet: the microphone may be muted, or the wrong input\n");
+        else console_printf("working: %u of %u samples were loud\n", loud, got * 2);
+        kfree(st);
+    } else if(!arg[0] || !strcmp(arg, "all")) hda_dump(arg[0] != 0);
+    else if(!strcmp(arg, "out")){
+        /* the pin after the word, in hex (hda out 0b); none: the one the driver chose */
+        const char *r = a + n;
+        while(*r == ' ') r++;
+        int pin = 0;
+        for(const char *p = r; *p; p++){
+            int d = (*p >= '0' && *p <= '9') ? *p - '0' : (*p >= 'a' && *p <= 'f') ? *p - 'a' + 10 : -1;
+            if(d < 0) break;
+            pin = pin * 16 + d;
+        }
+        console_printf("out: playing 1 second through pin %x%s\n", pin, pin ? "" : " (the chosen one)");
+        if(hda_out_test(pin, 440, 1000) != 0) console_puts("hda: that pin has no output converter (hda lists them)\n");
+        else console_puts("out: done - quiet means that pin is not the speaker\n");
+    }
+    else console_printf("hda: I do not know \"%s\". Use:  hda   |   hda all   |   hda level   |   hda out [pin]\n", arg);
+}
+
 /* dictate [SECONDS]: records from the microphone and prints what was said */
 static void cmd_dictate(const char *arg){
     int secs = 0;
@@ -626,9 +673,9 @@ static void cmd_wifi(char *arg){
     if(strcmp(sub, "up") == 0 || strcmp(sub, "on") == 0){
         console_puts("starting the Wi-Fi radio (loads the firmware; a few seconds)...\n");
         int force = n > 1 && strcmp(v[1], "force") == 0;
-        if(force) iwlwifi_force(1);                                  /* the switch reads off - try anyway */
+        if(force && wifi_drv) wifi_drv->force(1);                   /* the switch reads off - try anyway */
         wifi_start(); console_printf("%s\n", wifi_text());
-        if(force) iwlwifi_force(0);
+        if(force && wifi_drv) wifi_drv->force(0);
     } else if(strcmp(sub, "off") == 0){
         wifi_stop(); console_printf("%s\n", wifi_text());
     } else if(strcmp(sub, "scan") == 0 || strcmp(sub, "list") == 0){
@@ -658,6 +705,16 @@ static void cmd_wifi(char *arg){
             int d = net_renew();
             console_puts(d == 0 ? "got an address (ifconfig)\n" : "no address from the router (dhcp to try again)\n");
         }
+    } else if(strcmp(sub, "firmware") == 0){
+        const char *m = wifi_missing();
+        if(!wifi_present()){ console_puts("no Wi-Fi chip with a driver here\n"); return; }
+        if(!m){ console_puts("the Wi-Fi chip has the firmware it needs\n"); return; }
+        console_printf("%s\n", m);
+        if(!net_up()){ console_puts("there is no network to download it from: connect a network cable, or copy the file onto the SD card\n"); return; }
+        console_puts("downloading it (about 450 KB)...\n");
+        const char *e = wifi_get_firmware();
+        if(e) console_printf("not done: %s\n", e);
+        else console_printf("done: the firmware is on the %s. Next: wifi up\n", wifi_store_name()[0] ? wifi_store_name() : "disk");
     } else if(strcmp(sub, "log") == 0){
         wifi_print_log();
     } else if(strcmp(sub, "disconnect") == 0){
@@ -669,10 +726,22 @@ static void cmd_wifi(char *arg){
         int c = wifi_saved_count();
         if(!c) console_puts("no saved networks\n");
         for(int i = 0; i < c; i++) console_printf("  %s\n", wifi_saved_name(i));
+    } else if(strcmp(sub, "drivers") == 0){
+        static char dl[400];
+        wifidrv_listed(dl, sizeof dl);
+        console_puts("Wi-Fi drivers in this OS:\n"); console_puts(dl);
+        if(wifidrv_count()) console_printf("found here: %s\n", wifidrv_summary()); else console_puts("found here: no Wi-Fi card\n");
     } else {
-        iwlwifi_status();
+        console_printf("%s\n", wifidrv_count() ? wifidrv_summary() : "no Wi-Fi card found");
+        if(wifi_drv) wifi_drv->status();
+        if(wifi_state() != WS_NONE){
+            int sc = wifi_saved_count();
+            if(wifi_store_name()[0]) console_printf("  saved networks: %d, kept on the %s\n", sc, wifi_store_name());
+            else console_printf("  saved networks: %d, NOT kept across a restart: there is no disk (put a FAT32 SD card in the slot)\n", sc);
+        }
         int st = wifi_state();
-        if(st == WS_OFF) console_puts("  wifi up   - switch the radio on (loads the firmware, a few seconds)\n");
+        if(wifi_missing()) console_printf("  needs a file: %s\n  wifi firmware - download it (with a network cable)\n", wifi_missing());
+        else if(st == WS_OFF) console_puts("  wifi up   - switch the radio on (loads the firmware, a few seconds)\n");
         if(st >= WS_READY){
             console_printf("  %s\n", wifi_text());
             if(st == WS_UP){
@@ -680,7 +749,7 @@ static void cmd_wifi(char *arg){
                 console_printf("  joined %s  signal %d dBm  link %d Mbit/s  address %u.%u.%u.%u\n", wifi_ssid(), wifi_rssi(), wifi_rate(),
                                ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
             }
-            console_puts("  wifi scan | list | connect NUMBER [password] | disconnect | forget \"name\" | saved | off | log\n");
+            console_puts("  wifi scan | list | connect NUMBER [password] | disconnect | forget \"name\" | saved | drivers | off | log\n");
         }
     }
 }
@@ -701,6 +770,7 @@ void shell_exec(char *line){
         else if(strcmp(cmd,"cat")==0) cmd_cat(arg);
         else if(strcmp(cmd,"scribe")==0) cmd_scribe(arg);
         else if(strcmp(cmd,"dictate")==0) cmd_dictate(arg);
+        else if(strcmp(cmd,"hda")==0) cmd_hda(arg);
         else if(strcmp(cmd,"ask")==0) cmd_ask(arg);
         else if(strcmp(cmd,"screen")==0) cmd_screen(arg);
         else if(strcmp(cmd,"echo")==0) console_printf("%s\n", arg);
@@ -825,7 +895,7 @@ void shell_exec(char *line){
         }
         else if(strcmp(cmd,"ifconfig")==0){
             extern const char *wireless_wifi(void); extern const char *wireless_bt(void);
-            if(wireless_wifi()[0]) console_printf("wifi: %s (%s)\n", wireless_wifi(), iwlwifi_state() >= 3 ? wifi_text() : iwlwifi_state() == 2 ? "driver ready: type wifi" : "no driver for this card");
+            if(wireless_wifi()[0]) console_printf("wifi: %s\n", wifidrv_summary());
             if(wireless_bt()[0]) console_printf("bluetooth: %s (no driver yet)\n", wireless_bt());
             if(!net_up()){
                 nic_t *n = nic_get();
@@ -1288,8 +1358,28 @@ void shell_exec(char *line){
             else console_puts("no usable TPM 1.2/2.0 TIS device detected\n");
         }
         else if(strcmp(cmd,"date")==0){
+            /* date [sync] : the BIOS clock; "sync" asks a time server what time it really is */
+            char sub[12];
+            const char *q = arg ? arg : "";
+            take_word(&q, sub, sizeof sub);
+            if(strcmp(sub, "sync") == 0){
+                if(!net_up()) console_puts("date: no network, so no time server to ask\n");
+                else {
+                    console_puts("asking a time server...\n");
+                    if(clock_sync() != 0) console_printf("date: no answer: %s\n", clock_why());
+                }
+            }
             rtc_time_t t; rtc_read(&t);
-            console_printf("%u-%02u-%02u %02u:%02u:%02u UTC\n", t.year, t.month, t.day, t.hour, t.min, t.sec);
+            console_printf("%u-%02u-%02u %02u:%02u:%02u UTC (the BIOS clock)\n", t.year, t.month, t.day, t.hour, t.min, t.sec);
+            if(clock_synced()){
+                int y, mo, d, h, mi, sc;
+                clock_civil_of(clock_now_unix(), &y, &mo, &d, &h, &mi, &sc);
+                char off[48];
+                clock_off_text(off, sizeof off);
+                console_printf("%04d-%02d-%02d %02d:%02d:%02d UTC the real time (%s)\n", y, mo, d, h, mi, sc, clock_server());
+                console_printf("the BIOS clock is %s\n", off);
+            }
+            else if(strcmp(sub, "sync") != 0) console_puts("(date sync asks a time server for the real time)\n");
         }
         else if(strcmp(cmd,"ps")==0){
             console_puts("  PID  STATE    NAME\n");

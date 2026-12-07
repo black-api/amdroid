@@ -27,6 +27,12 @@ u32          js_error_at(void);                   /* source offset of a parse er
 const char  *js_last_log(void);                   /* the last console.log line */
 /* Compiles a function body (with the parameter names given) into a function value. */
 js_val_t     js_compile_function(const char *src, u32 len, const char *param);
+/* Evaluates an ES module whose source is already in the module cache (js_module_put), after its imports.
+ * spec may be relative ("../chunks/a.js"); it is resolved against base, an absolute URL. Returns the
+ * module's namespace object, or undefined when the source is missing. */
+js_val_t     js_import_module(const char *spec, const char *base);
+/* Copies a module's source into the cache under its absolute URL, ready for js_import_module. */
+void         js_module_put(const char *url, const char *src);
 /* Registers a variable or array (outside the heap) that holds pointers into the heap, so
    they keep their objects alive. The registrations last until the next js_init(). */
 void         js_gc_root(void *p, u32 n);

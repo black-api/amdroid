@@ -286,6 +286,7 @@ void osk_show(int on){
 }
 
 int osk_visible(void){ return visible && want_visible; }
+int osk_top(void){ if(!visible || !want_visible) return sh; place(); return py - POP_H - 4; }   /* the first row of the screen the keyboard may cover */
 static int osk_hit(int x, int y);
 int osk_contains(int x, int y){ return visible && osk_hit(x, y) >= 0; }
 

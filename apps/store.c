@@ -411,8 +411,10 @@ typedef struct {
     int status;
     u64 last;                        /* last progress, for the timeout */
     char path[128];
+    char err[160];                   /* why the secure connection failed, when it did */
 } job_t;
 static job_t job;
+static char cat_err[160];            /* the same, for the catalog: shown on the "Can't reach the store" screen */
 
 #define QMAX 8
 static int queue[QMAX], nqueue;      /* catalog indexes waiting to download */
@@ -475,7 +477,10 @@ static void job_step(void){
         ui_cat(req, " HTTP/1.0\r\nHost: ");
         ui_cat(req, srv_host);
         ui_cat(req, "\r\nUser-Agent: AmDroid-Store/1\r\n\r\n");
-        if(srv_https && tls_start(job.sock, srv_host) != 0){ job.sock = -1; job.state = J_FAIL; return; }
+        if(srv_https && tls_start(job.sock, srv_host) != 0){
+            ui_copy(job.err, tls_error(), sizeof job.err);
+            job.sock = -1; job.state = J_FAIL; return;
+        }
         if(stream_send(job.sock, req, slen(req)) != 0){ job.state = J_FAIL; return; }
         job.state = J_RECV;
         job.last = now_ms();
@@ -876,9 +881,13 @@ static int draw_discover(rect_t c, int y){
         ui_cat(where, "/catalog");
         int nostore = !srv_host[0];
         const char *l1 = nostore ? "No store is set up in this build." : net_up() ? where : "This phone has no network connection.";
+        char secure[200];
+        secure[0] = 0;
+        if(cat_err[0]){ ui_copy(secure, "The secure connection failed: ", sizeof secure); ui_cat(secure, cat_err); }
         const char *l2 = nostore ? "Put its address in STORE.CFG on the disk (or in config/services.conf)."
                        : !net_up() ? "Connect it, then try again."
                        : local ? "That is a server on your own network: start it (tools/store-server.py) and try again."
+                       : secure[0] ? secure
                                : "Check the connection, or set another address in STORE.CFG on the disk.";
         const char *l3 = "Apps already installed are in the Library.";
 
@@ -1176,6 +1185,7 @@ static void go(int pg){
 
 static void start_catalog(void){
     cat_state = 0;
+    cat_err[0] = 0;
     cat_t = now_ms();
     char path[128] = "";
     if(srv_base[0]) ui_copy(path, srv_base, sizeof path);
@@ -1231,7 +1241,7 @@ static void finish_job(void){
         if(job.state == J_DONE){
             parse_catalog((const char *)job.buf + job.body, job.len - job.body);
             cat_state = ncat ? 1 : 2;
-        } else cat_state = 2;
+        } else { cat_state = 2; ui_copy(cat_err, job.err, sizeof cat_err); }
         cat_t = now_ms();
         banner = banner_prev = 0;
         banner_t = now_ms();

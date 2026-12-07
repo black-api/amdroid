@@ -17,6 +17,7 @@ static int nlisteners = 0;
 static int dirty = 0;
 static char js_err[160] = "";
 static js_obj_t *document = NULL;
+static wnode_t *cur_script = NULL;      /* the <script> running right now (document.currentScript) */
 
 void dom_mark_dirty(void){ dirty = 1; }
 int web_take_prevented(void){ return js_take_prevented(); }
@@ -580,6 +581,7 @@ static int doc_get(js_obj_t *o, const char *name, js_val_t *out){
     if(strcmp(name, "nodeType") == 0){ *out = js_num(9); return 1; }
     if(strcmp(name, "nodeName") == 0){ *out = js_str("#document"); return 1; }
     if(strcmp(name, "defaultView") == 0){ *out = js_objv(js_global()); return 1; }
+    if(strcmp(name, "currentScript") == 0){ *out = cur_script ? js_objv(wrap(cur_script)) : js_null(); return 1; }
     if(strcmp(name, "ownerDocument") == 0){ *out = js_null(); return 1; }
     if(strcmp(name, "compatMode") == 0){ *out = js_str(web_quirks ? "BackCompat" : "CSS1Compat"); return 1; }
     if(strcmp(name, "characterSet") == 0 || strcmp(name, "charset") == 0){ *out = js_str("UTF-8"); return 1; }
@@ -1210,7 +1212,9 @@ void dom_run_scripts(void){
     for(int i = 0; i < web_nscripts && web_js; i++){
         script_errs[i][0] = 0;
         if(web_script_len[i] == 0) continue;
+        cur_script = web_script_node(i);
         if(js_run(web_js + web_script_start[i], web_script_len[i]) != 0){
+            cur_script = NULL;
             const char *e = js_error();
             u32 k = 0;
             while(e[k] && k + 1 < sizeof js_err){ js_err[k] = e[k]; k++; }
@@ -1218,6 +1222,7 @@ void dom_run_scripts(void){
             for(k = 0; e[k] && k + 1 < sizeof script_errs[i]; k++) script_errs[i][k] = e[k];
             script_errs[i][k] = 0;
         }
+        cur_script = NULL;
     }
     if(web_youtube_reader() && js_run(youtube_reader_js, (u32)sizeof youtube_reader_js - 1) != 0){
         const char *e = js_error();

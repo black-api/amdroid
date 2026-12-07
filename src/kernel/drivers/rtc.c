@@ -22,7 +22,8 @@ void rtc_read(rtc_time_t *t){
             a.day = from_bcd(a.day); a.month = from_bcd(a.month); a.year = from_bcd(a.year);
             century = from_bcd(century);
         }
-        a.year = (u16)(century ? century * 100 + a.year : 2000 + a.year);
+        /* the century byte counts only when it holds a century this OS can be in: some BIOSes keep something else there */
+        a.year = (u16)((century >= 20 && century <= 29) ? century * 100 + a.year : 2000 + a.year);
         b = a;
         if(tries == 1 || a.sec == b.sec) break;
     }

@@ -129,6 +129,8 @@ extern u32 web_js_len;
 #define WEB_LINKS_MAX   2048
 #define WEB_SCRIPTS_MAX 128
 extern u32 web_script_start[WEB_SCRIPTS_MAX], web_script_len[WEB_SCRIPTS_MAX];
+int web_script_count(void);
+wnode_t *web_script_node(int i);       /* the <script> element entry i came from (for document.currentScript) */
 extern int web_nscripts;
 extern char web_title_buf[128];
 extern char *web_link_list[WEB_LINKS_MAX];

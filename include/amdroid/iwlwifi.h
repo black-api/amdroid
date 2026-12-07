@@ -5,7 +5,9 @@
  * WPA2) sits on top of iwl_cmd()/the RX handler. It cannot be tested in QEMU (no Intel Wi-Fi there), so it logs every
  * step ("dmesg iwl" shows them) and every hardware wait has a timeout: it can fail, but never hang the boot. */
 #include "amdroid/types.h"
+#include "amdroid/wifidrv.h"
 
+extern const wifi_drv_t iwl_wifi_drv;   /* this driver's entry in the table (wifidrv.c): wifi.c reaches the chip through it */
 int  iwlwifi_probe(void);            /* boot: attach, read the card's NVM (MAC address ...). 0 if a card was found and read */
 int  iwlwifi_up(void);               /* load the firmware (INIT, then RUNTIME) and start the radio. 0 on success */
 void iwlwifi_down(void);             /* stop the radio (back to state 2) */
@@ -19,8 +21,8 @@ int  iwl_cmd(u8 id, const void *data, u32 len, u8 *resp, u32 cap, u32 *rlen, u32
 int  iwl_cmd_nowait(u8 id, const void *data, u32 len);          /* post a command and return at once (its answer is only logged) */
 
 /* ---- the radio, once the firmware runs: channels, scanning, joining, frames (everything above this is in wifi.c) ---- */
-typedef struct { u8 num; u8 flags; u8 g5; } iwl_chan_t;      /* flags: 1 valid, 8 active scanning allowed, 16 radar (passive only) */
-typedef void (*iwl_rx_fn)(const u8 *frame, u32 len, int rssi, u8 chan);   /* one received 802.11 frame, FCS already checked */
+typedef wd_chan_t iwl_chan_t;                                 /* flags: 1 valid, 8 active scanning allowed, 16 radar (passive only) */
+typedef wd_rx_fn  iwl_rx_fn;                                  /* one received 802.11 frame, FCS already checked */
 int  iwl_radio_ready(void);                                   /* 1 once the firmware is running and the radio is configured */
 int  iwl_channels(iwl_chan_t *out, int max);                  /* the channels this card may use, from its NVM */
 void iwl_set_rx(iwl_rx_fn fn);                                /* where received frames go; the handler must only queue them */
@@ -50,4 +52,12 @@ typedef struct {
 } iwl_fw_t;
 /* Returns 0 and fills the section pointers (into `blob`) when the runtime and init images are present; -1 on a bad image. */
 int iwl_fw_parse(const u8 *blob, u32 len, iwl_fw_t *fw);
+
+/* ---- the firmware when it was not built into the OS: from the data disk, or downloaded once (iwl_fwdisk.c) ---- */
+#define IWL_FW_FILE "IWL6000.UCO"        /* its name on the data disk (the file system keeps 8.3 names) */
+/* Looks for the file on the data disk, reads it and checks it. 0: found and valid (fw is filled; the bytes stay in memory).
+ * -1: there is no such file. -2: there is one, but it cannot be used (*why says why). */
+int iwl_fw_from_disk(iwl_fw_t *fw, const char **why);
+/* Fetches the firmware over the network (https), checks its SHA-256 and keeps it on the data disk. NULL when done, else why not. */
+const char *iwl_fw_download(void);
 #endif

@@ -740,8 +740,20 @@ static const char *call_status(const tel_call_t *k){
     }
 }
 
+/* The two things on the call screen that change by themselves: the running clock and the audio meters.
+ * Drawing them is cheap, but the frame is only cheap if the damage is small, so the caller repaints these
+ * rectangles ten times a second instead of the whole screen (which freezes and then jumps). */
+static rect_t dyn_dur, dyn_meters;
+extern void gui_damage(int x, int y, int w, int h);
+void phone_call_dyn_damage(void){
+    if(dyn_dur.w) gui_damage((int)dyn_dur.x, (int)dyn_dur.y, (int)dyn_dur.w, (int)dyn_dur.h);
+    if(dyn_meters.w) gui_damage((int)dyn_meters.x, (int)dyn_meters.y, (int)dyn_meters.w, (int)dyn_meters.h);
+}
+
 void phone_call_draw(rect_t b){
     const tel_call_t *k = tel_call();
+    dyn_dur = (rect_t){ 0, 0, 0, 0 };
+    dyn_meters = (rect_t){ 0, 0, 0, 0 };
     mui_begin(b);
     const mui_colors_t *c = mui_c();
     const mui_metrics_t *m = mui_m();
@@ -759,6 +771,7 @@ void phone_call_draw(rect_t b){
         u32 sc = mui_fit_scale(who, b.w - m->gut * 2, 3, 2);
         mui_text(b, b.y + 28, who, c->text, sc, MUI_CENTER);
         mui_text(b, b.y + 28 + FONT_H * sc + 8, d, c->accent, m->t_body, MUI_CENTER);
+        dyn_dur = (rect_t){ b.x, b.y + 28 + FONT_H * sc + 6, b.w, FONT_H * m->t_body + 6 };
         rect_t p = cc_pad(b);
         if(!ui_glass_panel(p.x, p.y, p.w, p.h, 24)) ui_rrect(p.x, p.y, p.w, p.h, 24, c->surface);
         const char *sent = tel_dtmf_sent();
@@ -800,6 +813,7 @@ void phone_call_draw(rect_t b){
         char d[16];
         mui_duration(d, tel_duration_s());
         mui_text(b, y, d, c->accent, m->t_title, MUI_CENTER);
+        dyn_dur = (rect_t){ b.x, y - 2, b.w, FONT_H * m->t_title + 6 };
         y += FONT_H * m->t_title + 18;
     }
 
@@ -828,6 +842,7 @@ void phone_call_draw(rect_t b){
         rect_t rx = { b.x + b.w / 2 + 8, y, mw, 6 };
         mui_meter(tx, k->mute ? 0 : tel_level_tx(), k->mute ? c->bad : c->accent);
         mui_meter(rx, tel_level_rx(), c->good);
+        dyn_meters = (rect_t){ tx.x, y - 3, (rx.x + rx.w) - tx.x, 12 + FONT_H + 8 };
         ui_text(tx.x, tx.y + 12, k->mute ? "mic muted" : "mic", c->text_faint, 1);
         ui_text(rx.x, rx.y + 12, "them", c->text_faint, 1);
         y += 12 + FONT_H + 12;

@@ -43,6 +43,15 @@ ifdef PERF_LOG
 CFLAGS += -DGUI_PERF_LOG
 endif
 
+# make WIFI_MOCK=1: a made-up Wi-Fi chip with made-up networks (src/kernel/net/wifimock.c), to try the Wi-Fi screens in an emulator.
+# Never part of a shipped OS: build it in a separate copy of the tree (the flags change, so everything is compiled again).
+ifdef WIFI_MOCK
+CFLAGS += -DWIFI_MOCK
+ifdef WIFI_MOCK_FW
+CFLAGS += -DWIFI_MOCK_FW
+endif
+endif
+
 # GUI: the core in src/kernel/gui/, and every app in apps/.
 GUI_SRCS = $(wildcard src/kernel/gui/*.c) $(wildcard apps/*.c)
 
@@ -128,9 +137,11 @@ C_SRCS = \
  src/kernel/fs/ext2.c \
  src/kernel/drivers/pci.c \
  src/kernel/drivers/hda.c \
+ src/kernel/drivers/hdapath.c \
  src/kernel/drivers/e1000.c \
  src/kernel/drivers/iwlwifi.c \
  src/kernel/drivers/iwl_fw.c \
+ src/kernel/drivers/iwl_fwdisk.c \
  src/kernel/drivers/virtio_net.c \
  src/kernel/drivers/rtl8169.c \
  src/kernel/drivers/rtl8139.c \
@@ -144,15 +155,19 @@ C_SRCS = \
  src/kernel/drivers/xhci.c \
  src/kernel/net/nic.c \
  src/kernel/net/wireless.c \
+ src/kernel/net/wifidrv.c \
+ src/kernel/net/wifimock.c \
  src/kernel/net/ieee80211.c \
  src/kernel/net/wpa_sm.c \
  src/kernel/net/ccmp.c \
  src/kernel/net/wifi.c \
  src/kernel/net/net.c \
  src/kernel/net/tls.c \
+ src/kernel/net/netclock.c \
  src/kernel/net/ident.c \
  src/kernel/net/fetch.c \
  src/kernel/tel/tel.c \
+ src/kernel/tel/micagc.c \
  src/kernel/tel/telstore.c \
  src/kernel/tel/amcrypto.c \
  src/kernel/tel/amlink.c \
@@ -178,8 +193,9 @@ ASM_SRCS = \
 OBJS = $(C_SRCS:.c=.o) $(ASM_SRCS:.asm=.o)
 
 # The Intel Wi-Fi firmware (the 6000 series: Ultimate-N 6300 and Advanced-N 6200) is Intel's file, kept out of the repository:
-# drop iwlwifi-6000-4.ucode (from linux-firmware) into firmware/ and it is built into the kernel; without it the OS still builds
-# and the Wi-Fi driver says "no firmware was built into this OS".
+# drop iwlwifi-6000-4.ucode (from linux-firmware) into firmware/ and it is built into every variant of the OS (tools/dell/get-wifi-firmware.sh
+# fetches it and checks it); without it the OS still builds, and the Wi-Fi driver looks for IWL6000.UCO on the data disk instead
+# (or downloads it: `wifi firmware`, or Settings > Network).
 IWL_FW = firmware/iwlwifi-6000-4.ucode
 ifneq ($(wildcard $(IWL_FW)),)
 OBJS += src/kernel/drivers/iwl_fw_blob.o

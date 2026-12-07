@@ -11,6 +11,7 @@
 #include "amdroid/net.h"
 #include "amdroid/heap.h"
 #include "amdroid/rtc.h"
+#include "amdroid/netclock.h"
 #include "amdroid/timer.h"
 #include "amdroid/serial.h"
 #include "amdroid/sched.h"
@@ -33,6 +34,7 @@ typedef struct {
 
 static tls_t *tls_of[SOCKS];
 static const char *last_error = "";
+static int date_fixed;                      /* the last handshake failed on its dates, and the clock has been put right since */
 
 /* sessions of recent hosts: a second connection skips the expensive part of the handshake */
 static struct { char host[128]; br_ssl_session_parameters p; int used; } sessions[SESSIONS];
@@ -119,22 +121,29 @@ void rand_fill(void *buf, u32 n){
     }
 }
 
-/* ---- the clock, as BearSSL counts it: days since 1 January of year 0, and seconds ---- */
+/* ---- the clock, as BearSSL counts it: days since 1 January of year 0, and seconds ----
+ * The real time: the BIOS clock, corrected by a time server when it is plainly wrong
+ * (netclock.c). Without that, one dead coin cell on the motherboard means no HTTPS at all. */
 static void set_time(br_x509_minimal_context *xc){
-    rtc_time_t t;
-    rtc_read(&t);
-    int y = t.year, m = t.month, d = t.day;
-    y -= m <= 2;
-    int era = y / 400, yoe = y - era * 400;
-    int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-    int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    long days_1970 = (long)era * 146097 + doe - 719468;
-    br_x509_minimal_set_time(xc, (u32)(days_1970 + 719528), (u32)(t.hour * 3600 + t.min * 60 + t.sec));
+    i64 now = clock_now_unix();
+    if(now < 0) now = 0;
+    br_x509_minimal_set_time(xc, (u32)(now / 86400 + 719528), (u32)(now % 86400));
 }
 
 static const char *why(int err){
     switch(err){
-        case BR_ERR_X509_EXPIRED:         return "the site's certificate is out of date (or this machine's clock is wrong)";
+        case BR_ERR_X509_EXPIRED:
+            if(clock_synced()) return "the site's certificate is out of date";     /* the time came from a time server */
+            else {
+                static char m[200];
+                char c[24];
+                clock_rtc_text(c, sizeof c);
+                strcpy(m, "the site's certificate is out of date, or this machine's clock is wrong (it says ");
+                strcat(m, c);
+                strcat(m, ")");
+                if(clock_why()[0]){ strcat(m, "; a time server could not be asked: "); strcat(m, clock_why()); }
+                return m;
+            }
         case BR_ERR_X509_NOT_TRUSTED:     return "the site's certificate is not signed by a trusted authority";
         case BR_ERR_X509_BAD_SERVER_NAME: return "the site's certificate is for another name";
         case BR_ERR_BAD_VERSION:
@@ -188,6 +197,7 @@ int tls_begin(int sock, const char *host){
         BR_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,       BR_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
     };
     last_error = "";
+    date_fixed = 0;
     if(sock < 0 || sock >= SOCKS){ last_error = "no connection"; return -1; }
     drop(sock);
     u32 hl = (u32)strlen(host);
@@ -242,7 +252,10 @@ int tls_step(int sock){
     }
     if(t->dead || (state & BR_SSL_CLOSED) || timer_ticks() - t->t0 > HANDSHAKE_TICKS){
         int err = br_ssl_engine_last_error(&t->sc.eng);
-        last_error = err ? why(err) : "the server did not finish the secure connection";
+        /* a certificate whose dates do not fit: if the clock was the culprit, a time server sets it right now */
+        date_fixed = err == BR_ERR_X509_EXPIRED && clock_date_failed();
+        last_error = date_fixed ? "this machine's clock was wrong and is now set right from a time server: try again"
+                   : err ? why(err) : "the server did not finish the secure connection";
         say("tls: "); say(t->host); say(": "); say(last_error); say("\n");
         drop(sock);
         tcp_close(sock);
@@ -262,11 +275,16 @@ int tls_start(int sock, const char *host){
 
 int stream_connect(u32 ip, u16 port, const char *host, int secure){
     last_error = "";
-    int sock = tcp_connect(ip, port);
-    if(sock < 0) return -1;
-    if(sock < SOCKS) drop(sock);                               /* state left on a reused socket */
-    if(secure && tls_start(sock, host) != 0) return -1;
-    return sock;
+    if(secure) clock_now_unix();                               /* the real time first, not while a handshake is waiting */
+    for(int attempt = 0; attempt < 2; attempt++){
+        int sock = tcp_connect(ip, port);
+        if(sock < 0) return -1;
+        if(sock < SOCKS) drop(sock);                           /* state left on a reused socket */
+        if(!secure) return sock;
+        if(tls_start(sock, host) == 0) return sock;
+        if(!date_fixed) return -1;                             /* the clock was wrong and is right now: once more */
+    }
+    return -1;
 }
 
 int stream_send(int sock, const void *data, u32 len){

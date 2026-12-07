@@ -235,6 +235,7 @@ enum { UI_HOME_NORMAL = 0, UI_HOME_HIDDEN = 2, UI_HOME_DEV = 1, UI_HOME_ROOT = 3
 void phone_call_draw(rect_t area);
 int  phone_call_click(rect_t area, int x, int y);   /* 1 when the press was used */
 int  phone_call_wants_screen(void);
+void phone_call_dyn_damage(void);            /* repaints just the call screen's clock and meters */
 void phone_show_number(const char *number);         /* open the keypad with it typed in */
 
 /* The apps, in the order of their keys (1, 2, 3, ...). NULL-terminated. */

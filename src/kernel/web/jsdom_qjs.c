@@ -28,6 +28,7 @@
 static JSRuntime *rt = NULL;
 static JSContext *ctx = NULL;
 static JSValue g_global, g_document, g_roots;         /* per-page, freed on reset */
+static wnode_t *cur_script = NULL;                    /* the <script> running right now (document.currentScript) */
 static JSValue g_elem_proto, g_elem_proto_video;
 static u32 g_nroots = 0;
 static u32 g_heap_bytes = 8u << 20;
@@ -761,11 +762,10 @@ int web_tick(void){
 
 /* ---- document ---- */
 enum { DG_BODY, DG_HEAD, DG_DOCEL, DG_TITLE, DG_COOKIE, DG_READYSTATE, DG_NODETYPE, DG_NODENAME,
-       DG_DEFAULTVIEW, DG_OWNERDOC, DG_COMPAT, DG_CHARSET, DG_LOCATION };
+       DG_DEFAULTVIEW, DG_OWNERDOC, DG_COMPAT, DG_CHARSET, DG_LOCATION, DG_CURRENTSCRIPT };
 enum { DS_TITLE, DS_COOKIE };
 
-static char page_cookies[4096], cookie_out[4096];
-static u32 cookie_out_len;
+static char page_cookies[4096], cookie_out[4096];static u32 cookie_out_len;
 void web_set_cookies(const char *s){
     u32 k = 0; for(; s && s[k] && k + 1 < sizeof page_cookies; k++) page_cookies[k] = s[k];
     page_cookies[k] = 0; cookie_out_len = 0;
@@ -822,6 +822,7 @@ static JSValue doc_get(JSContext *c, JSValueConst self, int magic){
     case DG_COMPAT: return jstr(web_quirks ? "BackCompat" : "CSS1Compat");
     case DG_CHARSET: return jstr("UTF-8");
     case DG_LOCATION: return JS_GetPropertyStr(ctx, g_global, "location");
+    case DG_CURRENTSCRIPT: return cur_script ? wrap(cur_script) : JS_NULL;
     }
     return JS_UNDEFINED;
 }
@@ -1303,6 +1304,7 @@ static JSValue build_document(void){
     doc_def_get(d, "characterSet", DG_CHARSET, -1);
     doc_def_get(d, "charset", DG_CHARSET, -1);
     doc_def_get(d, "location", DG_LOCATION, -1);
+    doc_def_get(d, "currentScript", DG_CURRENTSCRIPT, -1);
     JS_SetPropertyStr(ctx, d, "getElementById", JS_NewCFunctionMagic(ctx, elem_method, "getElementById", 1, JS_CFUNC_generic_magic, EM_GETELEMBYID));
     JS_SetPropertyStr(ctx, d, "querySelector", JS_NewCFunctionMagic(ctx, elem_method, "querySelector", 1, JS_CFUNC_generic_magic, EM_QS));
     JS_SetPropertyStr(ctx, d, "querySelectorAll", JS_NewCFunctionMagic(ctx, elem_method, "querySelectorAll", 1, JS_CFUNC_generic_magic, EM_QSA));
@@ -1437,8 +1439,39 @@ static void capture_error(const char *prefix){
     if(msg) JS_FreeCString(ctx, msg);
     JS_FreeValue(ctx, e);
 }
-static int run_js(const char *src, u32 len, const char *name){
-    /* JS_Eval needs a zero after the last byte. The page's scripts lie one after another in
+/* ---- ES modules ----
+ * Every chunk was fetched before the scripts ran and sits in html.c's module table by its
+ * absolute URL. import() in a classic script resolves against the page; a static import
+ * resolves against the chunk that wrote it. */
+static char *qjs_module_normalize(JSContext *c, const char *base, const char *name, void *op){
+    (void)op;
+    char url[512];
+    const char *b = (base && strstr(base, "://")) ? base : web_page_url();
+    web_url_join(b, name, url, sizeof url);
+    return js_strdup(c, url);
+}
+static JSModuleDef *qjs_module_loader(JSContext *c, const char *name, void *op){
+    (void)op;
+    u32 len = 0;
+    const char *src = web_module_text(name, &len);
+    if(!src){
+        JS_ThrowReferenceError(c, "could not load module '%s'", name);
+        return NULL;
+    }
+    JSValue v = JS_Eval(c, src, len, name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    if(JS_IsException(v)) return NULL;
+    JSModuleDef *m = JS_VALUE_GET_PTR(v);
+    JS_FreeValue(c, v);                          /* the runtime holds the module itself */
+    /* import.meta.url, which bundlers use to find their own chunk folder */
+    JSValue meta = JS_GetImportMeta(c, m);
+    if(JS_IsObject(meta)){
+        JS_SetPropertyStr(c, meta, "url", JS_NewString(c, name));
+        JS_FreeValue(c, meta);
+    }
+    return m;
+}
+
+static int run_js(const char *src, u32 len, const char *name){    /* JS_Eval needs a zero after the last byte. The page's scripts lie one after another in
      * one buffer, so without a copy the engine reads on into the next one. */
     char *own = js_malloc(ctx, (size_t)len + 1);
     if(!own) return -1;
@@ -1491,6 +1524,7 @@ void dom_run_scripts(void){
     if(g_heap_bytes) JS_SetMemoryLimit(rt, g_heap_bytes);
     ctx = JS_NewContext(rt);
     if(!ctx){ JS_FreeRuntime(rt); rt = NULL; return; }
+    JS_SetModuleLoaderFunc(rt, qjs_module_normalize, qjs_module_loader, NULL);
     register_classes();
     g_global = JS_GetGlobalObject(ctx);
     g_roots = JS_NewArray(ctx);
@@ -1562,7 +1596,9 @@ void dom_run_scripts(void){
             JS_SetPropertyStr(ctx, g_global, "__ytLen", JS_NewInt32(ctx, (int)sl));
             JS_SetPropertyStr(ctx, g_global, "__ytTail", JS_NewStringLen(ctx, sc + (sl > 60 ? sl - 60 : 0), sl > 60 ? 60 : sl));
         }
+        cur_script = web_script_node(i);               /* SvelteKit and friends read document.currentScript */
         if(run_js(sc, sl, "<script>") != 0){
+            cur_script = NULL;
             capture_error("script: ");                  /* run_js leaves the message in the pending exception */
             u32 k = 0; for(; js_err[k] && k + 1 < sizeof script_errs[i]; k++) script_errs[i][k] = js_err[k]; script_errs[i][k] = 0;
             /* the YouTube reader shows why its data script failed (nothing else displays script errors) */
@@ -1572,6 +1608,7 @@ void dom_run_scripts(void){
                 JS_FreeValue(ctx, prev);
             }
         }
+        cur_script = NULL;
     }
     if(yt_reader){
         JS_SetPropertyStr(ctx, g_global, "__ytRan", JS_NewInt32(ctx, yt_ran));

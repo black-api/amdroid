@@ -1223,7 +1223,11 @@ void ph_tick(void){
     if(phone_call_wants_screen()){
         static u64 last_call_frame = 0;
         u64 now = timer_ticks();
-        if(now - last_call_frame >= 10){ last_call_frame = now; gui_damage_all(); }
+        if(now - last_call_frame >= 10){
+            last_call_frame = now;
+            gui_damage(0, 0, (int)fb_width(), STATUS_H);      /* the bar clock */
+            phone_call_dyn_damage();                         /* and the call screen's clock and meters */
+        }
         if(osk_visible()) osk_show(0);           /* nothing on a call screen is typed into */
     }
     /* the app overview: time-based ease-out, so it looks the same at any refresh rate */

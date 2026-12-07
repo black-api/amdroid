@@ -26,6 +26,7 @@
 #include "amdroid/nlog.h"
 #include "amdroid/rtc.h"
 #include "amdroid/wifi.h"
+#include "amdroid/wifidrv.h"
 
 extern int browser_adblock, browser_sort_downloads;     /* apps/browser.c */
 
@@ -564,6 +565,7 @@ static int  wf_show;                         /* show the password */
 static int  wf_pending;                      /* 1: switch the radio on at the next tick (it takes seconds), 2: off */
 static u64  wf_scan_at;
 static const char *wf_msg = "";
+static char wf_fw_msg[160];                  /* how fetching the Wi-Fi chip's firmware went */
 
 static int wf_bars(int rssi){ return rssi >= -55 ? 4 : rssi >= -65 ? 3 : rssi >= -75 ? 2 : 1; }
 
@@ -577,16 +579,36 @@ static void wf_join(const char *ssid, const char *pass){
 
 static void page_wifi(ctx_t *c){
     int st = wifi_state();
-    if(st == WS_NONE) return;
+    if(st == WS_NONE && !wifidrv_count()) return;
     heading(c, "WI-FI");
+    note(c, wifidrv_summary());                                      /* the chip found and whether a driver runs it */
+    if(st == WS_NONE) return;
     int on = st != WS_OFF;
+    if(wf_pending == 3){ note(c, "Downloading the firmware (about 450 KB)..."); return; }
+    if(!on && wifi_missing()){                                       /* the chip needs a file it does not have: where to get it */
+        if(net_up()){
+            note(c, "The network is up, so the file can be downloaded now:");
+            if(button(c, "Download the firmware", c->pane.w - 4 < 280 ? c->pane.w - 4 : 280)){ wf_pending = 3; wf_fw_msg[0] = 0; ui_redraw(); }
+        } else note(c, "Connect a network cable to download it here, or copy the file onto the SD card.");
+    }
+    if(!on && wf_fw_msg[0]) note(c, wf_fw_msg);                      /* how the download went (it stays after a good one: the block above is gone then) */
     if(toggle(c, wf_pending == 1 ? "Wi-Fi: starting..." : on ? "Wi-Fi: on" : "Wi-Fi: off", on || wf_pending == 1) && !wf_pending){
         wf_pending = on ? 2 : 1;
+        wf_fw_msg[0] = 0;
         ui_redraw();
     }
     if(wf_pending == 1){ note(c, "Starting the Wi-Fi card: loading its firmware, a few seconds."); return; }
-    if(!on){ note(c, "Switch it on to see the networks around you."); return; }
+    if(!on){
+        if(!ui_streq(wifi_text(), "Wi-Fi is off.")) note(c, wifi_text());   /* why it did not start, when it did not */
+        note(c, "Switch it on to see the networks around you.");
+        return;
+    }
     note(c, wifi_text());
+    if(wifi_store_name()[0]){
+        char sn[80] = "Networks you join are remembered on the ";
+        ui_cat(sn, wifi_store_name()); ui_cat(sn, " and joined again at start-up.");
+        note(c, sn);
+    } else note(c, "There is no disk to keep networks on: they are forgotten when you turn the computer off.");
 
     u32 w = c->pane.w - 4;
     if(st == WS_UP){
@@ -659,12 +681,25 @@ static void page_wifi(ctx_t *c){
 static void wf_tick(void){
     if(wf_pending){
         int p = wf_pending; wf_pending = 0;
+        if(p == 3){
+            const char *e = wifi_get_firmware();                     /* a download: the screen said so first */
+            if(e){ ui_copy(wf_fw_msg, "Not done: ", sizeof wf_fw_msg); ui_cat(wf_fw_msg, e); }
+            else { ui_copy(wf_fw_msg, "Done. The firmware is on the ", sizeof wf_fw_msg); ui_cat(wf_fw_msg, wifi_store_name()[0] ? wifi_store_name() : "disk"); ui_cat(wf_fw_msg, ": switch Wi-Fi on."); }
+            wf_scan_at = 0;
+            ui_redraw();
+            return;
+        }
         if(p == 1) wifi_start(); else wifi_stop();
         wf_scan_at = 0;
         ui_redraw();
     }
     if(page != P_NETWORK){ wf_scan_at = 0; return; }
     int st = wifi_state();
+    {   /* why a join did not work: copied, because the next scan overwrites the line wifi_text() gives */
+        static int prev; static char why[112];
+        if(prev == WS_JOINING && st == WS_READY){ ui_copy(why, wifi_text(), sizeof why); wf_msg = why; ui_redraw(); }
+        prev = st;
+    }
     if(st < WS_READY) return;
     u64 now = timer_ticks();
     if(st == WS_READY && now - wf_scan_at >= 1500){ wifi_scan(); wf_scan_at = now; }
