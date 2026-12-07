@@ -30,6 +30,9 @@
 #define SDCBL 0x08
 #define SDLVI 0x0C
 #define SDFMT 0x12
+/* stream format values: base 48 kHz (bit14=0, mult/div fields 0), bits[4:2]=001 is 16-bit, bits[1:0] is
+ * channels-1. 48 kHz/16-bit/stereo is 0x0005, mono 0x0004. (0x0011 would be 32-bit: feeding it 16-bit
+ * samples made every output pin flutter and garbled capture the same way.) */
 #define SDBDPL 0x18
 #define SDBDPU 0x1C
 
@@ -155,7 +158,7 @@ static void program_input(const hda_in_path_t *p){
 static void program_output(int dac, int pin){
     send(cmd12(dac, 0x705, 0));                                   /* powered up */
     send(cmd12(pin, 0x705, 0));
-    send(cmd4(dac, 0x2, 0x0011));                                 /* 48 kHz, 16-bit, 2 channels */
+    send(cmd4(dac, 0x2, 0x0005));                                 /* 48 kHz, 16-bit, 2 channels */
     u32 dwc = get_param(dac, 0x09), pwc = get_param(pin, 0x09);
     if(dwc == HDA_NO_ANSWER) dwc = 0;
     if(pwc == HDA_NO_ANSWER) pwc = 0;
@@ -306,8 +309,8 @@ int hda_capture_start(void){
     wr32(sd + SDBDPU, 0);
     wr32(sd + SDCBL, CRING * BUF_BYTES);
     wr16(sd + SDLVI, (u16)(CRING - 1));
-    wr16(sd + SDFMT, cap_mono ? 0x0010 : 0x0011);                       /* 48 kHz, 16-bit, 2 channels (1 for a mono converter) */
-    send(cmd4(adc_nid, 0x2, cap_mono ? 0x0010 : 0x0011));               /* the converter must use the same format */
+    wr16(sd + SDFMT, cap_mono ? 0x0004 : 0x0005);                       /* 48 kHz, 16-bit, 2 channels (1 for a mono converter) */
+    send(cmd4(adc_nid, 0x2, cap_mono ? 0x0004 : 0x0005));               /* the converter must use the same format */
     send(cmd12(adc_nid, 0x706, (2 << 4) | 0));    /* stream tag 2, channel 0 */
     wr8(sd + SDCTL + 2, (u8)(2 << 4));
     cap_pos = 0;
@@ -398,7 +401,7 @@ int hda_play_tone(int hz, int ms){
     wr32(sd + SDBDPU, 0);
     wr32(sd + SDCBL, (u32)(nb * BUF_BYTES));
     wr16(sd + SDLVI, (u16)(nb - 1));
-    wr16(sd + SDFMT, 0x0011);
+    wr16(sd + SDFMT, 0x0005);
     /* stream 1 on channel 0 for the DAC; the stream number sits in SDCTL bits 20-23 */
     send(cmd12(dac_nid, 0x706, (1 << 4) | 0));
     wr8(sd + SDCTL + 2, (u8)(1 << 4));          /* stream tag 1 (bits 20-23) */
@@ -464,7 +467,7 @@ int hda_stream_start(void){
     wr32(sd + SDBDPU, 0);
     wr32(sd + SDCBL, RING_BYTES);
     wr16(sd + SDLVI, RING_PAGES - 1);
-    wr16(sd + SDFMT, 0x0011);                       /* 48 kHz, 16-bit, stereo */
+    wr16(sd + SDFMT, 0x0005);                       /* 48 kHz, 16-bit, stereo */
     send(cmd12(dac_nid, 0x706, (1 << 4) | 0));
     wr8(sd + SDCTL + 2, (u8)(1 << 4));
     ring_w = 0; ring_written = 0;
