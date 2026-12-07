@@ -150,8 +150,11 @@ static int tone_active(void){ return tone.left || tone.pat; }
 /* ---- the jitter buffer: 8 kHz mono samples from the other side ---- */
 static i16 jit[JIT];
 static u32 jit_w = 0, jit_r = 0;
+static int jit_primed;             /* playout has started (two packets were buffered first) */
+static i16 jit_last[FRAME];        /* the last real samples, for concealment repeats */
+static int jit_plc;                /* consecutive concealed frames */
 static u32 jit_have(void){ return jit_w - jit_r; }
-static void jit_reset(void){ jit_w = jit_r = 0; }
+static void jit_reset(void){ jit_w = jit_r = 0; jit_primed = 0; jit_plc = 0; }
 
 /* ---- what we send ---- */
 static i16 tx_pend[FRAME * 4];
@@ -430,20 +433,36 @@ static void pump_mic(void){
     }
 }
 
-/* one 20 ms frame of what the speaker should play, at 8 kHz mono */
+/* one 20 ms frame of what the speaker should play, at 8 kHz mono.
+ * Playout waits for two packets before it starts, so a packet a few ms late does not
+ * underrun. When the buffer does run dry mid-call, the last frame is repeated with a
+ * fading gain (concealment): a steady tone stays continuous instead of being chopped
+ * into clicks and silences, and a real gap fades out in a fifth of a second. */
 static void build_frame(i16 *out){
     int voice_gain = call.speaker ? tel_prefs.speaker_gain : tel_prefs.earpiece_gain;
     int peak = 0;
+    if(!jit_primed && jit_have() >= 2 * FRAME) jit_primed = 1;
+    int heard = 0;
     for(int i = 0; i < FRAME; i++){
         int v = 0;
-        if(call.state == TEL_ACTIVE && !call.hold && jit_have()){
-            v = jit[jit_r++ % JIT] * voice_gain / 100;
+        if(call.state == TEL_ACTIVE && !call.hold && jit_primed){
+            if(jit_have()){
+                int s = jit[jit_r++ % JIT];
+                jit_last[i] = (i16)s;
+                heard = 1;
+                v = s * voice_gain / 100;
+            } else if(jit_plc < 10)                 /* repeat the last frame, fading */
+                v = jit_last[i] * voice_gain / 100 * (10 - jit_plc) / 10;
             if(v > peak) peak = v; else if(-v > peak) peak = -v;
         }
         if(tone_active()) v += tone_sample();
+        if(v > 30000) v = 30000 + (v - 30000) / 4;          /* soft knee, then the hard clamp */
+        else if(v < -30000) v = -30000 + (v + 30000) / 4;
         if(v > 32767) v = 32767; else if(v < -32768) v = -32768;
         out[i] = (i16)v;
     }
+    if(heard) jit_plc = 0;
+    else if(jit_primed && call.state == TEL_ACTIVE && !call.hold) jit_plc++;
     if(call.state == TEL_ACTIVE) lvl_rx = peak / 128;
 }
 
@@ -670,7 +689,7 @@ static void aud_in(u32 src, u16 sport, const u8 *d, u32 n){
     if(!media_ok){ media_ok = 1; call.media = 1; gui_damage_all(); }
     (void)first;
     if(type == AM_T_AUDIO && len == FRAME && !call.hold){
-        if(jit_have() > JIT - FRAME * 2) jit_r = jit_w - FRAME;
+        while(jit_have() > JIT - FRAME * 2) jit_r += FRAME;   /* drop the oldest packet(s), keep the rest in order */
         for(int i = 0; i < FRAME; i++) jit[jit_w++ % JIT] = am_ulaw_dec(pt[i]);
         call.rx_packets++;
     } else if(type == AM_T_PUNCH){
