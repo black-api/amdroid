@@ -42,7 +42,7 @@ START=$(sgdisk -i "$N" "$DEV" | awk '/First sector:/ {print $3}')
 END=$(sgdisk -i "$N" "$DEV" | awk '/Last sector:/ {print $3}')
 SECTORS=$((END - START + 1))
 # write the file system straight at the partition offset: no partition device node is needed
-mkfs.vfat -F 32 -n AMDROID-UPD --offset "$START" "$DEV" $((SECTORS / 2)) >/dev/null
+mkfs.vfat -I -F 32 -n AMDROID-UPD --offset "$START" "$DEV" $((SECTORS / 2)) >/dev/null
 IMG="$DEV@@$((START * 512))"
 mmd -i "$IMG" ::/boot 2>/dev/null || true
 mcopy -o -i "$IMG" "$KERNEL" ::/boot/amdroid.elf
