@@ -178,8 +178,8 @@ static void program_output(int dac, int pin){
     }
     send(cmd4(dac, 0x3, 0x8000u | 0x2000u | (u32)dg));            /* left */
     send(cmd4(pin, 0x3, 0x8000u | 0x2000u | (u32)pg));
-    send(cmd4(dac, 0x3, 0x8000u | 0x4000u | (u32)dg));            /* right */
-    send(cmd4(pin, 0x3, 0x8000u | 0x4000u | (u32)pg));
+    send(cmd4(dac, 0x3, 0x8000u | 0x1000u | (u32)dg));            /* right */
+    send(cmd4(pin, 0x3, 0x8000u | 0x1000u | (u32)pg));  /* right (0x1000=RIGHT, 0x2000=LEFT, 0x4000=INPUT) */
     /* Pin control: bit6 = OUT enable (0x40), bit7 = headphone amplifier (0x80).
      * Only the jack headphones get the HP bit; the internal BTL speaker must be OUT only (0x40),
      * else it is driven as a headphone output, which produces a thin squeaky/futtering tone.
@@ -204,8 +204,8 @@ int hda_out_gain_db(int db){
     }
     send(cmd4(dac_nid, 0x3, 0x8000u | 0x2000u | (u32)dg));            /* left */
     send(cmd4(pin_nid, 0x3, 0x8000u | 0x2000u | (u32)pg));
-    send(cmd4(dac_nid, 0x3, 0x8000u | 0x4000u | (u32)dg));            /* right */
-    send(cmd4(pin_nid, 0x3, 0x8000u | 0x4000u | (u32)pg));
+    send(cmd4(dac_nid, 0x3, 0x8000u | 0x1000u | (u32)dg));            /* right */
+    send(cmd4(pin_nid, 0x3, 0x8000u | 0x1000u | (u32)pg));
     return 0;
 }
 
