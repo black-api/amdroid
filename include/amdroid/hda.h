@@ -21,6 +21,8 @@ int hda_capture_start(void);
 u32 hda_capture_read(int16_t *out, u32 max_frames);  /* new frames since the last call */
 void hda_capture_stop(void);
 int hda_out_test(int pin, int hz, int ms);       /* plays a tone through an output pin (0: the one chosen), re-programming it first */
-int hda_out_gain_db(int db);                     /* sets both output amplifiers (DAC and pin) to a gain in dB: 0 on success */
+int hda_out_gain_db(int db);                     /* sets the DAC amplifier gain in dB (pin stays 0 dB) */
+int hda_output_count(void);                      /* how many output pins the codec reported */
+int hda_output_pin(int i);                       /* NID of output pin i (0-based) */
 void hda_dump(int widgets);                     /* prints how the codec and the microphone are wired (1: every widget too) */
 #endif

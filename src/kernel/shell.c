@@ -404,6 +404,7 @@ static void cmd_help(void){
     console_puts("  dictate [s]          - speak into the microphone, get the text\n");
     console_puts("  hda [all|level]      - how the sound card is wired; level: record 2 s and show how loud\n");
     console_puts("  hda out [PIN]        - play a 1 s tone through the speaker (or a pin); hda stop silences it\n");
+    console_puts("  hda gain DB          - DAC gain in dB (pin stays 0 dB); hda test runs the full audio check\n");
     console_puts("  scribe <FILE.WAV>    - speech to text from a WAV file\n");
     console_puts("  ask <words>          - what a voice command (Alt+Space) would do\n");
     console_puts("  usbdisk     - show a USB storage disk and its first sector\n");
@@ -553,7 +554,37 @@ static void cmd_hda(const char *argin){
         else if(peak < 300) console_puts("very quiet: the microphone may be muted, or the wrong input\n");
         else console_printf("working: %u of %u samples were loud\n", loud, got * 2);
         kfree(st);
-    } else if(!arg[0] || !strcmp(arg, "all")) hda_dump(arg[0] != 0);
+    } else if(!strcmp(arg, "test")){
+        /* One command for everything: pin map, DAC sweep, frequency sweep, every output pin, mic check.
+         * Each tone prints what to listen for before it plays. */
+        console_puts("=== hda test: listen for a clean steady tone (no flutter/buzz) ===\n");
+        hda_dump(0);
+        static const int gains[] = { -33, -24, -18, -12, 0 };
+        console_puts("--- DAC level sweep (440 Hz, speaker) ---\n");
+        for(unsigned i = 0; i < sizeof gains / sizeof gains[0]; i++){
+            hda_out_gain_db(gains[i]);
+            console_printf("playing 440 Hz at DAC %d dB - flutter or clean?\n", gains[i]);
+            if(hda_out_test(0, 440, 700) != 0) console_puts("  (no output converter)\n");
+        }
+        hda_out_gain_db(-24);
+        console_puts("--- frequency sweep at DAC -24 dB ---\n");
+        static const int hzs[] = { 100, 300, 440, 1000 };
+        for(unsigned i = 0; i < sizeof hzs / sizeof hzs[0]; i++){
+            console_printf("playing %d Hz - flutter at this pitch?\n", hzs[i]);
+            if(hda_out_test(0, hzs[i], 600) != 0) console_puts("  (no output converter)\n");
+        }
+        console_puts("--- every output pin at DAC -24 dB ---\n");
+        for(int i = 0, n = hda_output_count(); i < n; i++){
+            int pin = hda_output_pin(i);
+            console_printf("playing through output %d (pin %x) - clean?\n", i + 1, pin);
+            if(hda_out_test(pin, 440, 600) != 0) console_puts("  (that pin has no output converter)\n");
+        }
+        hda_out_gain_db(-24);
+        console_puts("--- microphone (speak now) ---\n");
+        cmd_hda("level");
+        console_puts("=== hda test done; tell me which tones were clean ===\n");
+    }
+    else if(!arg[0] || !strcmp(arg, "all")) hda_dump(arg[0] != 0);
     else if(!strcmp(arg, "stop")){
         hda_stream_stop();
         hda_stop_output();
@@ -565,9 +596,9 @@ static void cmd_hda(const char *argin){
         int v = 0, neg = 0, any = 0;
         if(*r == '-'){ neg = 1; r++; }
         for(; *r >= '0' && *r <= '9'; r++){ v = v * 10 + (*r - '0'); any = 1; }
-        if(!any) console_puts("usage: hda gain DECIBELS (e.g. hda gain -18), then beep or hda out\n");
+        if(!any) console_puts("usage: hda gain DECIBELS (e.g. hda gain -24), then beep or hda out\n");
         else if(hda_out_gain_db(neg ? -v : v) != 0) console_puts("hda: no sound card\n");
-        else console_printf("gain: output amplifiers set to %d dB each (clamped to the codec range); now try: beep\n", neg ? -v : v);
+        else console_printf("gain: DAC amplifier set to %d dB (pin stays 0 dB); now try: beep\n", neg ? -v : v);
     }
     else if(!strcmp(arg, "out")){
         /* the pin after the word, in hex (hda out 0b); none: the one the driver chose */
@@ -583,7 +614,7 @@ static void cmd_hda(const char *argin){
         if(hda_out_test(pin, 440, 1000) != 0) console_puts("hda: that pin has no output converter (hda lists them)\n");
         else console_puts("out: done - quiet means that pin is not the speaker\n");
     }
-    else console_printf("hda: I do not know \"%s\". Use:  hda   |   hda all   |   hda level   |   hda out [pin]   |   hda stop   |   hda gain DB\n", arg);
+    else console_printf("hda: I do not know \"%s\". Use:  hda   |   hda all   |   hda level   |   hda out [pin]   |   hda stop   |   hda gain DB   |   hda test\n", arg);
 }
 
 /* dictate [SECONDS]: records from the microphone and prints what was said */

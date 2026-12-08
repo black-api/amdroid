@@ -153,8 +153,14 @@ static void program_input(const hda_in_path_t *p){
     cap_mono = awc != HDA_NO_ANSWER && !(awc & 1);
 }
 
-/* Opens the way to an output pin: power, 48 kHz 16-bit stereo on the converter, every amplifier on the way
- * unmuted at 0 dB, and the pin as an output with EAPD on (a laptop's speaker amplifier stays off without it). */
+/* Default DAC attenuation in dB. Dell's 92HD93 integrates the Class-D speaker amp (BTL, up to +16.5 dB
+ * of internal gain) and Linux leaves the DAC amp at -20..-33 dB in working sessions; the old driver put
+ * both DAC and pin at 0 dB, overdriving the stage into a steady flutter. Keep the pin amp at 0 dB and
+ * put all the headroom in the DAC, as a working setup does. */
+static int dac_gain_db = -24;
+
+/* Opens the way to an output pin: power, 48 kHz 16-bit stereo on the converter, DAC amp at the safe
+ * default, the pin amp at 0 dB, and the pin as an output with EAPD on. */
 static void program_output(int dac, int pin){
     send(cmd12(dac, 0x705, 0));                                   /* powered up */
     send(cmd12(pin, 0x705, 0));
@@ -162,7 +168,7 @@ static void program_output(int dac, int pin){
     u32 dwc = get_param(dac, 0x09), pwc = get_param(pin, 0x09);
     if(dwc == HDA_NO_ANSWER) dwc = 0;
     if(pwc == HDA_NO_ANSWER) pwc = 0;
-    int dg = hda_amp_gain_for_db(amp_caps(dac, dwc, 1), 0);
+    int dg = hda_amp_gain_for_db(amp_caps(dac, dwc, 1), dac_gain_db);
     int pg = hda_amp_gain_for_db(amp_caps(pin, pwc, 1), 0);
     /* the payload has an index for codecs with several outputs and left/right bits for stereo ones: write
      * every form, so whichever way this codec is built the amplifier ends up unmuted at 0 dB */
@@ -177,18 +183,17 @@ static void program_output(int dac, int pin){
     send(cmd12(pin, 0x707, 0xC0));                                /* output enable + EAPD */
 }
 
-/* Sets both output amplifiers (DAC and pin) to a gain in decibels each, clamping to what the codec's
- * amplifier steps allow. For testing with the shell's `hda gain` whether speaker distortion is level
- * (amplifier driven too hot) or hardware. */
+/* Sets the DAC amplifier gain in dB (pin amp stays at 0 dB), for the shell's `hda gain` sweep. */
 int hda_out_gain_db(int db){
     if(!ready && hda_init() != 0) return -1;
-    if(db < -40) db = -40;
-    if(db > 12) db = 12;
+    if(db < -48) db = -48;
+    if(db > 0) db = 0;
+    dac_gain_db = db;
     u32 dwc = get_param(dac_nid, 0x09), pwc = get_param(pin_nid, 0x09);
     if(dwc == HDA_NO_ANSWER) dwc = 0;
     if(pwc == HDA_NO_ANSWER) pwc = 0;
     int dg = hda_amp_gain_for_db(amp_caps(dac_nid, dwc, 1), db);
-    int pg = hda_amp_gain_for_db(amp_caps(pin_nid, pwc, 1), db);
+    int pg = hda_amp_gain_for_db(amp_caps(pin_nid, pwc, 1), 0);
     for(int idx = 0; idx < 2; idx++){
         send(cmd4(dac_nid, 0x3, 0x8000u | ((u32)idx << 8) | (u32)dg));
         send(cmd4(pin_nid, 0x3, 0x8000u | ((u32)idx << 8) | (u32)pg));
@@ -419,6 +424,9 @@ void hda_stop_output(void){
     wr8(SD_BASE + (u32)stream_index * SD_SIZE + SDCTL, 0);   /* clear RUN (and RESET) */
 }
 
+int hda_output_count(void){ return out_found > 8 ? 8 : out_found; }
+int hda_output_pin(int i){ return i >= 0 && i < 8 ? out_all[i].nid : -1; }
+
 /* Plays a tone through one output pin, re-programming that way first, so a pin the driver did not choose can
  * be tried without a reboot. pin 0 means the one in use. Returns 0 on success. */
 int hda_out_test(int pin, int hz, int ms){
@@ -427,7 +435,7 @@ int hda_out_test(int pin, int hz, int ms){
     int dac = -1;
     for(int i = 0; i < out_found && i < 8; i++) if(out_all[i].nid == pin) dac = out_all[i].dac;
     if(dac < 0) return -1;
-    if(dac != dac_nid || pin != pin_nid){          /* switching path re-programs it (resetting gain to 0 dB) */
+    if(dac != dac_nid || pin != pin_nid){          /* switching path re-programs it (at the DAC default) */
         dac_nid = dac; pin_nid = pin;
         program_output(dac, pin);
     }                                              /* the same path keeps a gain set by hda gain */
