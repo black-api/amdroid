@@ -180,7 +180,11 @@ static void program_output(int dac, int pin){
     send(cmd4(pin, 0x3, 0x8000u | 0x2000u | (u32)pg));
     send(cmd4(dac, 0x3, 0x8000u | 0x4000u | (u32)dg));            /* right */
     send(cmd4(pin, 0x3, 0x8000u | 0x4000u | (u32)pg));
-    send(cmd12(pin, 0x707, 0xC0));                                /* output enable + EAPD */
+    /* Pin control: bit6 = OUT enable (0x40), bit7 = headphone amplifier (0x80).
+     * Only the jack headphones get the HP bit; the internal BTL speaker must be OUT only (0x40),
+     * else it is driven as a headphone output, which produces a thin squeaky/futtering tone.
+     * EAPD is a different verb (0x70c), not a pin-control bit. */
+    send(cmd12(pin, 0x707, out_best.dev == 2 ? 0xC0 : 0x40));
 }
 
 /* Sets the DAC amplifier gain in dB (pin amp stays at 0 dB), for the shell's `hda gain` sweep. */
@@ -365,30 +369,37 @@ int hda_record(int ms, int16_t *out, u32 *frames){
     return 0;
 }
 
-/* fills the buffers with a sine tone and starts the stream */
+/* fills the buffers with a sine tone, with a short fade in/out and two pages of trailing silence,
+ * then starts the stream. The fade and the silence keep the start/stop from making a click or pop. */
 int hda_play_tone(int hz, int ms){
     if(!ready && hda_init() != 0) return -1;
     if(streaming) return -1;                      /* a call owns the output stream; do not cut it off */
     int frames = RATE * ms / 1000;
     int total_bytes = frames * CHANNELS * 2;
     int nb = (total_bytes + BUF_BYTES - 1) / BUF_BYTES;
-    if(nb > 64) nb = 64;
+    if(nb > 62) nb = 62;
     if(nb <= 0) return -1;
-    for(int i = nbufs; i < nb; i++){
+    int total = nb + 2;                            /* two silent pages after the tone */
+    for(int i = nbufs; i < total; i++){
         bufs[i] = pmm_alloc_page();
         if(!bufs[i]) return -1;
     }
-    if(nb > nbufs) nbufs = nb;
-    /* sine samples: 18000 of 32767 (-5 dB), clearly audible next to call audio */
+    if(total > nbufs) nbufs = total;
+    /* sine samples: 18000 of 32767 (-5 dB), with a 10 ms fade at each end. */
+    int fade = RATE * 10 / 1000;
     int sample = 0;
-    for(int b = 0; b < nb; b++){
+    for(int b = 0; b < total; b++){
         int16_t *p = (int16_t*)bufs[b];
         for(int i = 0; i < BUF_BYTES / 2; i += 2){
-            double t = (double)sample / RATE;
-            int16_t v = (int16_t)(18000.0 * ksin(2.0 * 3.14159265358979 * hz * t));
-            p[i] = v; p[i+1] = v;
+            double v = 0.0;
+            if(sample < frames && b < nb){
+                double env = 1.0;
+                if(sample < fade) env = (double)sample / fade;
+                else if(sample >= frames - fade) env = (double)(frames - sample) / fade;
+                v = 18000.0 * env * ksin(2.0 * 3.14159265358979 * hz * (double)sample / RATE);
+            }
+            p[i] = (int16_t)v; p[i+1] = (int16_t)v;
             sample++;
-            if(sample >= frames) { for(; i < BUF_BYTES / 2; i++) p[i] = 0; break; }
         }
         bdl[b*4 + 0] = (u32)(unsigned long)bufs[b];
         bdl[b*4 + 1] = 0;
@@ -404,16 +415,16 @@ int hda_play_tone(int hz, int ms){
     for(int t = 0; t < 100000 && (rd8(sd + SDCTL) & 1); t++) ;
     wr32(sd + SDBDPL, (u32)(unsigned long)bdl);
     wr32(sd + SDBDPU, 0);
-    wr32(sd + SDCBL, (u32)(nb * BUF_BYTES));
-    wr16(sd + SDLVI, (u16)(nb - 1));
+    wr32(sd + SDCBL, (u32)(total * BUF_BYTES));
+    wr16(sd + SDLVI, (u16)(total - 1));
     wr16(sd + SDFMT, 0x0011);
     /* stream 1 on channel 0 for the DAC; the stream number sits in SDCTL bits 20-23 */
     send(cmd12(dac_nid, 0x706, (1 << 4) | 0));
     wr8(sd + SDCTL + 2, (u8)(1 << 4));          /* stream tag 1 (bits 20-23) */
     wr8(sd + SDCTL, 0x2);                       /* run */
-    /* The controller loops the descriptor list for as long as RUN stays set, so a tone that is
-     * "started" plays forever. Wait out the requested time, then stop it. */
-    if(ms > 0) timer_sleep((u32)ms);
+    /* The controller loops the descriptor list while RUN stays set. Stop shortly after the tone so
+     * the DMA is already in the trailing silence: cutting RUN mid-waveform is what makes the "spike". */
+    if(ms > 0) timer_sleep((u32)ms + 40);
     hda_stop_output();
     return 0;
 }
