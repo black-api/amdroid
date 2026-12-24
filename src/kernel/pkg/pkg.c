@@ -13,6 +13,7 @@
  * Installing writes each file to /APPS/<ID>/<NAME> and the header to
  * /APPS/<ID>/META so the app can be listed later. */
 #include "amdroid/pkg.h"
+#include "amdroid/version.h"
 #include "amdroid/heap.h"
 #include "amdroid/fat32.h"
 #include "amdroid/net.h"
@@ -50,6 +51,8 @@ static void set_field(pkg_meta_t *m, const char *k, const char *v, u32 vn){
     else if(!strcmp(k, "desc"))     field_copy(m->desc, sizeof m->desc, v, vn);
     else if(!strcmp(k, "perms"))    field_copy(m->perms, sizeof m->perms, v, vn);
     else if(!strcmp(k, "requires")) field_copy(m->requires, sizeof m->requires, v, vn);
+    else if(!strcmp(k, "devices") || !strcmp(k, "device"))
+                                      field_copy(m->devices, sizeof m->devices, v, vn);
     else if(!strcmp(k, "entry"))    field_copy(m->entry, sizeof m->entry, v, vn);
     else if(!strcmp(k, "icon")){
         int val = 0; const char *p = v; u32 i = 0;
@@ -153,11 +156,30 @@ static int version_ok(const char *req, char *why, u32 cap){
         const char *b = " (have ";
         while(*b && n < sizeof buf - 6) buf[n++] = *b++;
         buf[n++] = (char)('0' + AMD_VER_MAJOR); buf[n++] = '.';
-        buf[n++] = (char)('0' + AMD_VER_MINOR); buf[n++] = ')';
+        { int mi = AMD_VER_MINOR; char tmp[4]; int ti = 0;
+          if(mi <= 0) tmp[ti++] = '0';
+          while(mi > 0 && ti < 4){ tmp[ti++] = (char)('0' + mi % 10); mi /= 10; }
+          while(ti > 0 && n < sizeof buf - 1) buf[n++] = tmp[--ti]; }
+        const char *c = ", OS ";
+        while(*c && n < sizeof buf - 1) buf[n++] = *c++;
+        for(const char *v = AMDROID_VERSION; *v && n < sizeof buf - 1; v++) buf[n++] = *v;
+        if(n < sizeof buf - 1) buf[n++] = ')';
         buf[n] = 0;
         field_copy(why, cap, buf, n);
     } else if(cap) why[0] = 0;
     return ok;
+}
+
+/* This build's flavour: the machine version, beside the platform version
+ * above. Same mapping net/update.c uses for kernel asset names. */
+const char *pkg_flavour(void){
+#ifdef PHONE
+    return "touch";
+#elif FB_W == 1366
+    return "e6430";
+#else
+    return "generic";
+#endif
 }
 
 /* ---- security scan ----
@@ -165,7 +187,12 @@ static int version_ok(const char *req, char *why, u32 cap){
  * permission for (hidden capability), and access to sensitive system paths. */
 static int word_in(const char *hay, u32 n, const char *word){
     u32 wl = (u32)strlen(word);
+    if(!wl || wl > n) return 0;
+    /* first-char prefilter: calling strncmp at every byte made the scan of a
+     * 238 MB package take tens of minutes in emulation */
+    char c0 = word[0];
     for(u32 i = 0; i + wl <= n; i++){
+        if(hay[i] != c0) continue;
         if(strncmp(hay + i, word, wl) != 0) continue;
         char before = i ? hay[i-1] : ' ';
         char after  = hay[i+wl];
@@ -206,13 +233,29 @@ static void scan_body(pkg_report_t *rep, const pkg_meta_t *m, const char *body, 
             }
         }
     }
+    /* shell_run executes shell commands: only with the system permission */
+    if(word_in(body, n, "shell_run") && !has_sub(m->perms, "system")){
+        finding_add(rep, "uses shell_run without the system permission");
+        rep->blocking = 1;
+        rep->dangerous = 1;
+    }
+    /* aw_sysdialog raises an OS-drawn system prompt: only with the system permission */
+    if(word_in(body, n, "aw_sysdialog") && !has_sub(m->perms, "system")){
+        finding_add(rep, "uses aw_sysdialog without the system permission");
+        rep->blocking = 1;
+        rep->dangerous = 1;
+    }
     /* sensitive paths: other apps, the user database, raw devices */
     static const char *bad[] = { "USERS", "PASSWD", "SHADOW", "/APPS/", "BOOT" };
     static const char *badmsg[] = {
         "touches the USERS area", "touches PASSWD", "touches SHADOW",
         "writes into another app's folder", "touches BOOT files" };
     for(int i = 0; i < 5; i++){
-        if(word_in(body, n, bad[i]) || has_sub(body, bad[i])){
+        /* whole-word for the names (USERS.DB, BOOT/... still match: '.' and
+         * '/' are word boundaries), so prose like "a local shadow" or
+         * "reboot" in a comment does not block a safe package. Only the
+         * /APPS/ path prefix is matched as a substring. */
+        if(word_in(body, n, bad[i]) || (i == 3 && has_sub(body, bad[i]))){
             finding_add(rep, badmsg[i]);
             rep->blocking = 1;
             rep->dangerous = 1;
@@ -385,22 +428,187 @@ int pkg_install(const char *data, u32 len, pkg_meta_t *out, char *err, u32 errca
 #undef PKG_FAIL
 }
 
+/* ---- streaming install from a FAT file (packages bigger than the kernel
+ * heap: the whole-package kmalloc in pkg_install_file could never hold a
+ * 238 MB .adp (the heap pool is 96 MB). Pass A validates + security-scans +
+ * SHA-verifies section by section with one file buffered at a time; pass B
+ * writes the files. Single bundled files over the cap are refused with a
+ * clear error instead of an opaque out-of-memory. ---- */
+#define PKG_STREAM_MAXFILE (32u * 1024 * 1024)
+
+/* Reads one line (incl. the '\n' when present) at pos into line[]. */
+static int stream_read_line(fat32_file_t *f, u32 pos, char *line, u32 cap, u32 *linelen){
+    u32 want = cap - 1;
+    if(pos + want > f->size) want = f->size - pos;
+    int got = fat32_read_at(f, pos, line, want);
+    if(got <= 0) return -1;
+    for(u32 i = 0; i < (u32)got; i++){
+        if(line[i] == '\n'){ *linelen = i + 1; line[i + 1] = 0; return 0; }
+    }
+    if((u32)got < want){ line[got] = 0; *linelen = (u32)got; return 0; }  /* EOF */
+    return -1;
+}
+
+/* Parses a "%%FILE <NAME> <LEN> [<sha256>]" line (same rules as walk_files). */
+static int stream_parse_file_line(const char *line, u32 linelen,
+                                  char *name, u32 namesz, u32 *flen_out,
+                                  char *sha_out, int *sn_out){
+    u32 lend = linelen;
+    while(lend > 0 && (line[lend - 1] == '\n' || line[lend - 1] == '\r')) lend--;
+    const char *p = line + 7;                 /* past "%%FILE " */
+    const char *e = line + lend;
+    while(p < e && *p == ' ') p++;
+    u32 nn = 0;
+    while(p < e && *p != ' ' && nn < namesz - 1) name[nn++] = *p++;
+    name[nn] = 0;
+    while(p < e && *p == ' ') p++;
+    int have_len = (p < e && *p >= '0' && *p <= '9');
+    u32 flen = 0;
+    while(p < e && *p >= '0' && *p <= '9') flen = flen * 10 + (u32)(*p++ - '0');
+    if(!nn || !have_len) return -1;
+    while(p < e && *p == ' ') p++;
+    int sn = 0;
+    while(p < e && *p != ' ' && *p != '\r' && sn < 64) sha_out[sn++] = *p++;
+    sha_out[sn] = 0;
+    *flen_out = flen;
+    *sn_out = sn;
+    return 0;
+}
+
+static int pkg_install_stream(fat32_file_t *f, pkg_meta_t *out, char *err, u32 errcap){
+    u32 size = f->size;
+    char *hbuf = NULL;
+    pkg_meta_t m;
+    pkg_report_t rep;
+    memset(&rep, 0, sizeof rep);
+#define SFAIL(msg) do { if(err) field_copy(err, errcap, msg, (u32)strlen(msg)); kfree(hbuf); return -1; } while(0)
+
+    hbuf = kmalloc(256 * 1024);
+    if(!hbuf) SFAIL("out of memory");
+    u32 hn = size < 256 * 1024 ? size : 256 * 1024;
+    if(fat32_read_at(f, 0, hbuf, hn) != (int)hn) SFAIL("cannot read the package file");
+    if(pkg_parse_header(hbuf, hn, &m) != 0) SFAIL("not a valid .adp package (bad header)");
+    u32 hlen = files_offset(hbuf, hn);
+    if(hlen >= hn && size > hn) SFAIL("package header too large");
+
+    console_printf("[pkg] stream: header %u of %u bytes\n", hlen, size);
+    char why[64];
+    rep.version_ok = version_ok(m.requires, why, sizeof why);
+    if(!rep.version_ok) SFAIL(why);
+    if(has_sub(m.perms, "storage") || has_sub(m.perms, "network") || has_sub(m.perms, "system"))
+        rep.dangerous = 1;
+
+    char line[256];
+    char name[16];
+    char sha_expected[65];
+    /* pass A: validate structure, SHA-256, and the security scan */
+    int entry_seen = 0, saw_end = 0;
+    u32 nfiles = 0;
+    u32 pos = hlen;
+    while(pos < size){
+        u32 ll;
+        if(stream_read_line(f, pos, line, sizeof line, &ll) != 0)
+            SFAIL("corrupt package (bad file header)");
+        if(starts(line, "%%END")){ saw_end = 1; break; }
+        if(!starts(line, "%%FILE")){ pos += ll; continue; }
+        u32 flen; int sn;
+        if(stream_parse_file_line(line, ll, name, sizeof name, &flen, sha_expected, &sn) != 0)
+            SFAIL("corrupt package (bad file header)");
+        u32 body = pos + ll;
+        if(body > size || flen > size - body) SFAIL("package is truncated");
+        if(flen > PKG_STREAM_MAXFILE) SFAIL("a file in the package is too large to install");
+        if((nfiles & 127) == 0 && nfiles > 0)
+            console_printf("[pkg] passA file %u %s len %u at %u\n", nfiles, name, flen, body);
+        char *buf = kmalloc(flen + 1);
+        if(!buf) SFAIL("out of memory");
+        if(flen && fat32_read_at(f, body, buf, flen) != (int)flen){ kfree(buf); SFAIL("cannot read the package file"); }
+        buf[flen] = 0;
+        if(sn == 64){
+            u8 digest[32];
+            sha256(buf, flen, digest);
+            static const char hex[] = "0123456789abcdef";
+            int bad = 0;
+            for(int k = 0; k < 32; k++){
+                char c1 = sha_expected[2 * k], c2 = sha_expected[2 * k + 1];
+                if(c1 >= 'A' && c1 <= 'Z') c1 = (char)(c1 + 32);
+                if(c2 >= 'A' && c2 <= 'Z') c2 = (char)(c2 + 32);
+                if(c1 != hex[(digest[k] >> 4) & 0xF] || c2 != hex[digest[k] & 0xF]) bad = 1;
+            }
+            if(bad){ kfree(buf); SFAIL("corrupt package (SHA-256 mismatch)"); }
+        }
+        if(strcmp(name, m.entry) == 0) entry_seen = 1;
+        scan_body(&rep, &m, buf, flen);
+        kfree(buf);
+        nfiles++;
+        if((nfiles & 127) == 0) console_printf("[pkg] scan %u files, at %u/%u bytes\n", nfiles, pos, size);
+        pos = body + flen;
+        if(pos < size){
+            char c;
+            if(fat32_read_at(f, pos, &c, 1) == 1 && c == '\n') pos++;
+        }
+    }
+    if(!saw_end) SFAIL("package is incomplete (no end marker)");
+    if(!entry_seen) SFAIL("entry program is missing from the package");
+    if(rep.blocking) SFAIL(rep.error[0] ? rep.error : "package blocked by security scan");
+
+    console_printf("[pkg] stream: scan done (%u files), writing\n", nfiles);
+    if(!fat32_ready()) SFAIL("no disk to install to");
+    char dir[8 + PKG_ID_MAX];
+    path_join(dir, "APPS", m.id, 0);
+    fat32_mkdir("APPS");
+    fat32_mkdir(dir);
+
+    /* pass B: write each file out */
+    u32 nwritten = 0;
+    pos = hlen;
+    while(pos < size){
+        u32 ll;
+        if(stream_read_line(f, pos, line, sizeof line, &ll) != 0)
+            SFAIL("corrupt package (bad file header)");
+        if(starts(line, "%%END")) break;
+        if(!starts(line, "%%FILE")){ pos += ll; continue; }
+        u32 flen; int sn;
+        if(stream_parse_file_line(line, ll, name, sizeof name, &flen, sha_expected, &sn) != 0)
+            SFAIL("corrupt package (bad file header)");
+        u32 body = pos + ll;
+        if(body > size || flen > size - body) SFAIL("package is truncated");
+        char *buf = kmalloc(flen + 1);
+        if(!buf) SFAIL("out of memory");
+        if(flen && fat32_read_at(f, body, buf, flen) != (int)flen){ kfree(buf); SFAIL("cannot read the package file"); }
+        char fpath[8 + PKG_ID_MAX + 16];
+        path_join(fpath, "APPS", m.id, name);
+        int wrc = fat32_write_path(fpath, buf, flen);
+        kfree(buf);
+        if(wrc != 0) SFAIL("could not write to the disk");
+        nwritten++;
+        if((nwritten & 255) == 0) console_printf("[pkg] write %u files, at %u/%u bytes\n", nwritten, pos, size);
+        pos = body + flen;
+        if(pos < size){
+            char c;
+            if(fat32_read_at(f, pos, &c, 1) == 1 && c == '\n') pos++;
+        }
+    }
+
+    char meta_path[8 + PKG_ID_MAX + 8];
+    path_join(meta_path, "APPS", m.id, "META");
+    if(fat32_write_path(meta_path, hbuf, hlen) != 0) SFAIL("could not write to the disk");
+
+    kfree(hbuf);
+    if(out) *out = m;
+    g_changes++;
+    return 0;
+#undef SFAIL
+}
+
 int pkg_install_file(const char *fat_path, pkg_meta_t *out, char *err, u32 errcap){
     if(err && errcap) err[0] = 0;
-    u32 size = 0;
-    if(fat32_read_path(fat_path, 0, 0, &size) != 0){
+    fat32_file_t f;
+    if(fat32_open(fat_path, &f) != 0){
         if(err) field_copy(err, errcap, "cannot read the package file", 28);
         return -1;
     }
-    char *buf = kmalloc(size + 1);
-    if(!buf){ if(err) field_copy(err, errcap, "out of memory", 13); return -1; }
-    u32 got = 0;
-    int rc = -1;
-    if(fat32_read_path(fat_path, buf, size, &got) == 0){
-        buf[got] = 0;
-        rc = pkg_install(buf, got, out, err, errcap);
-    } else if(err) field_copy(err, errcap, "cannot read the package file", 28);
-    kfree(buf);
+    int rc = pkg_install_stream(&f, out, err, errcap);
+    fat32_close(&f);
     return rc;
 }
 

@@ -1,0 +1,1506 @@
+# TERM.FAS - VT102 terminal emulation widget (lib/parts).
+#
+# Ported from QTermWidget's Konsole-derived core (Vt102Emulation + Screen,
+# GPL): the DEC VT100/VT102 + xterm escape parser, character screen buffer
+# with scroll margins/tab stops/insert mode, alternate screen, DEC special
+# graphics charset, 256-color and truecolor SGR, and a scrollback history.
+# Converted with Porter (cpp_frontend) and hand-assembled into one widget.
+#
+# Usage:
+#   t = term_new(80, 24)
+#   term_feed_str(t, shell_run("ls"))       # or term_feed(t, bytes, n)
+#   term_draw(t, x, y, mx, my)              # 8x16 cells, clips itself
+#   esc = term_key_escape(t, poll_key())    # "" for ordinary keys
+#   reply = term_take_output(t)             # device-attribute answers
+#   term_resize(t, cols, rows)              # when the window size changes
+#   term_scroll(t, delta)                   # scrollback view (PgUp/PgDn)
+#
+# Known simplifications vs Konsole: width-1 cells everywhere (no wide-char
+# or combining handling), DEC graphics drawn with ASCII approximations the
+# Fuss font has, hyperlink OSC-8 parsed and ignored, line-property flags
+# (wrap-join) not tracked (scrollback rows stay separate).
+
+T_RE_BOLD = 1
+T_RE_BLINK = 2
+T_RE_UNDERLINE = 4
+T_RE_REVERSE = 8
+T_RE_ITALIC = 16
+T_RE_FAINT = 128
+T_RE_STRIKE = 256
+T_RE_CONCEAL = 512
+T_RE_OVERLINE = 1024
+
+T_SM_ORIGIN = 0
+T_SM_WRAP = 1
+T_SM_INSERT = 2
+T_SM_SCREEN = 3
+T_SM_CURSOR = 4
+T_SM_NEWLINE = 5
+
+T_EM_APP_SCREEN = 6
+T_EM_APP_CUKEYS = 7
+T_EM_APP_KEYPAD = 8
+T_EM_MOUSE1000 = 9
+T_EM_MOUSE1001 = 10
+T_EM_MOUSE1002 = 11
+T_EM_MOUSE1003 = 12
+T_EM_MOUSE1005 = 13
+T_EM_MOUSE1006 = 14
+T_EM_MOUSE1015 = 15
+T_EM_ANSI = 16
+T_EM_132 = 17
+T_EM_ALLOW132 = 18
+T_EM_BRACKETED = 19
+
+T_CTL = 1
+T_CHRCLS = 2
+T_CPN = 4
+T_DIG = 8
+T_SCS = 16
+T_GRP = 32
+T_CPS = 64
+
+T_CELL_W = 8
+T_CELL_H = 16
+
+struct TermCell { ch, fg, bg, rend }
+struct TermCharset { codes, cu, graphic, pound, sa_g, sa_p }
+struct TermSaved { x, y, fg, bg, rend }
+struct TermScreen { grid, cuX, cuY, topMargin, bottomMargin, smodes, savedModes, fg, bg, rend, tabs, saved }
+struct Term { cols, rows, scr, cur, tok, tokPos, argv, argc, prevCC, charClass, emodes, savedEmodes, charset, title, bell, hist, histCap, view, lastChar, out, outLen, focusRep }
+
+fn term_clamp(v, lo, hi) {
+  if v < lo { ret lo }
+  if v > hi { ret hi }
+  ret v
+}
+
+fn term_rgb(r, g, b) {
+  ret bor(bor(shl(r, 16), shl(g, 8)), b)
+}
+
+fn term_pal16(i) {
+  pal = [term_rgb(0, 0, 0), term_rgb(205, 0, 0), term_rgb(0, 205, 0), term_rgb(205, 205, 0),
+         term_rgb(0, 0, 238), term_rgb(205, 0, 205), term_rgb(0, 205, 205), term_rgb(229, 229, 229),
+         term_rgb(127, 127, 127), term_rgb(255, 0, 0), term_rgb(0, 255, 0), term_rgb(255, 255, 0),
+         term_rgb(92, 92, 255), term_rgb(255, 0, 255), term_rgb(0, 255, 255), term_rgb(255, 255, 255)]
+  ret pal[term_clamp(i, 0, 15)]
+}
+
+fn term_color256(n) {
+  if n < 16 { ret term_pal16(n) }
+  if n >= 232 {
+    v = 8 + (n - 232) * 10
+    ret term_rgb(v, v, v)
+  }
+  n = n - 16
+  lv = [0, 95, 135, 175, 215, 255]
+  ret term_rgb(lv[floor(n / 36)], lv[floor(n / 6) % 6], lv[n % 6])
+}
+
+fn term_resolve_col(code, is_fg, bold) {
+  if code == -1 {
+    if is_fg { ret term_rgb(216, 224, 238) }
+    ret term_rgb(13, 17, 23)
+  }
+  if code < 16 {
+    idx = code
+    if bold and is_fg and idx < 8 { idx = idx + 8 }
+    ret term_pal16(idx)
+  }
+  if code < 1000000 { ret term_color256(code - 100000) }
+  v = code - 1000000
+  ret term_rgb(floor(v / 65536), floor(v / 256) % 256, v % 256)
+}
+
+fn term_blank_row(t, scr) {
+  row = []
+  i = 0
+  while i < t.cols {
+    push(row, TermCell(32, scr.fg, scr.bg, scr.rend))
+    i++
+  }
+  ret row
+}
+
+fn term_new_screen(t, blank) {
+  grid = []
+  y = 0
+  sm = [false, false, false, false, false, false]
+  tabs = []
+  i = 0
+  while i < t.cols {
+    push(tabs, i % 8 == 0 and i != 0)
+    i++
+  }
+  scr = TermScreen(grid, 0, 0, 0, t.rows - 1, sm, [false, false, false, false, false, false],
+                   -1, -1, 0, tabs, TermSaved(0, 0, -1, -1, 0))
+  # blank=false leaves the grid empty (lazy alternate screen): rows are
+  # materialized by term_ensure_screen on first activation, so an unused
+  # alt screen costs no cell allocations in the kernel task arena.
+  if blank {
+    while y < t.rows {
+      push(scr.grid, term_blank_row(t, scr))
+      y++
+    }
+  }
+  ret scr
+}
+
+fn term_ensure_screen(t, idx) {
+  scr = t.scr[idx]
+  if len(scr.grid) == 0 {
+    y = 0
+    while y < t.rows {
+      push(scr.grid, term_blank_row(t, scr))
+      y++
+    }
+  }
+}
+
+fn term_new_charset() {
+  ret TermCharset([66, 66, 66, 66], 0, false, false, false, false)
+}
+
+fn term_new(cols, rows) {
+  tok = []
+  i = 0
+  while i < 4096 { push(tok, 0) i++ }
+  argv = []
+  i = 0
+  while i < 15 { push(argv, 0) i++ }
+  cc = []
+  i = 0
+  while i < 256 { push(cc, 0) i++ }
+  em = []
+  i = 0
+  while i < 20 { push(em, false) i++ }
+  t = Term(cols, rows, [], 0, tok, 0, argv, 0, 0, cc, em, [], [], "", 0, [], 500, 0, 32,
+           bytes(4096), 0, false)
+  i = 0
+  while i < 20 { push(t.savedEmodes, false) i++ }
+  push(t.scr, term_new_screen(t, true))
+  push(t.scr, term_new_screen(t, false))
+  push(t.charset, term_new_charset())
+  push(t.charset, term_new_charset())
+  term_init_tokenizer(t)
+  term_reset(t)
+  ret t
+}
+
+fn term_cur(t) { ret t.scr[t.cur] }
+
+fn term_init_tokenizer(t) {
+  i = 0
+  while i < 256 { t.charClass[i] = 0 i++ }
+  i = 0
+  while i < 32 { t.charClass[i] = bor(t.charClass[i], T_CTL) i++ }
+  i = 32
+  while i < 256 { t.charClass[i] = bor(t.charClass[i], T_CHRCLS) i++ }
+  s = "@ABCDEFGHILMPSTXZbcdfry"
+  i = 0
+  while i < len(s) { t.charClass[char_code_at(s, i)] = bor(t.charClass[char_code_at(s, i)], T_CPN) i++ }
+  t.charClass[char_code_at("t", 0)] = bor(t.charClass[char_code_at("t", 0)], T_CPS)
+  s = "0123456789"
+  i = 0
+  while i < len(s) { t.charClass[char_code_at(s, i)] = bor(t.charClass[char_code_at(s, i)], T_DIG) i++ }
+  s = "()+*%"
+  i = 0
+  while i < len(s) { t.charClass[char_code_at(s, i)] = bor(t.charClass[char_code_at(s, i)], T_SCS) i++ }
+  s = "()+*#[]%_^PX"
+  i = 0
+  while i < len(s) { t.charClass[char_code_at(s, i)] = bor(t.charClass[char_code_at(s, i)], T_GRP) i++ }
+  term_reset_tokenizer(t)
+}
+
+fn term_reset_tokenizer(t) {
+  t.tokPos = 0
+  t.argc = 0
+  t.argv[0] = 0
+  t.argv[1] = 0
+  t.prevCC = 0
+}
+
+fn term_screen_reset(t, scr) {
+  scr.smodes[T_SM_WRAP] = true
+  scr.smodes[T_SM_ORIGIN] = false
+  scr.smodes[T_SM_INSERT] = false
+  scr.smodes[T_SM_CURSOR] = true
+  scr.smodes[T_SM_SCREEN] = false
+  scr.smodes[T_SM_NEWLINE] = false
+  i = 0
+  while i < 6 { scr.savedModes[i] = scr.smodes[i] i++ }
+  scr.topMargin = 0
+  scr.bottomMargin = t.rows - 1
+  scr.fg = -1
+  scr.bg = -1
+  scr.rend = 0
+  scr.cuX = 0
+  scr.cuY = 0
+  scr.saved = TermSaved(0, 0, -1, -1, 0)
+  i = 0
+  while i < len(scr.tabs) {
+    scr.tabs[i] = i % 8 == 0 and i != 0
+    i++
+  }
+  y = 0
+  while y < len(scr.grid) {
+    scr.grid[y] = term_blank_row(t, scr)
+    y++
+  }
+}
+
+fn term_reset_charset(t, scrno) {
+  cs = t.charset[scrno]
+  cs.cu = 0
+  cs.codes = [66, 66, 66, 66]
+  cs.graphic = false
+  cs.pound = false
+  cs.sa_g = false
+  cs.sa_p = false
+}
+
+fn term_reset(t) {
+  term_reset_tokenizer(t)
+  i = 0
+  while i < 20 { t.emodes[i] = false i++ }
+  t.emodes[T_EM_ANSI] = true
+  i = 0
+  while i < 20 { t.savedEmodes[i] = t.emodes[i] i++ }
+  t.cur = 0
+  term_reset_charset(t, 0)
+  term_screen_reset(t, t.scr[0])
+  term_reset_charset(t, 1)
+  term_screen_reset(t, t.scr[1])
+  t.view = 0
+}
+
+fn term_resize(t, cols, rows) {
+  if cols == t.cols and rows == t.rows { ret }
+  if cols < 1 { cols = 1 }
+  if rows < 1 { rows = 1 }
+  # In-place resize: reuse the existing row arrays and TermCell objects,
+  # allocating only for growth and popping for shrink. (Rebuilding the
+  # whole grid used to churn the kernel task arena on every
+  # maximize/minimize until fz_alloc died: "out of memory (2048/4096
+  # bytes needed)" from the row-array growth in the old loop.)
+  si = 0
+  while si < 2 {
+    scr = t.scr[si]
+    if len(scr.grid) > 0 {
+      y = 0
+      while y < len(scr.grid) {
+        row = scr.grid[y]
+        while len(row) > cols { pop(row) }
+        while len(row) < cols { push(row, TermCell(32, scr.fg, scr.bg, scr.rend)) }
+        y++
+      }
+      while len(scr.grid) > rows { pop(scr.grid) }
+      while len(scr.grid) < rows {
+        row = []
+        x = 0
+        while x < cols {
+          push(row, TermCell(32, scr.fg, scr.bg, scr.rend))
+          x++
+        }
+        push(scr.grid, row)
+      }
+    }
+    if scr.bottomMargin > rows - 1 { scr.bottomMargin = rows - 1 }
+    if scr.topMargin > scr.bottomMargin { scr.topMargin = scr.bottomMargin }
+    scr.cuX = term_clamp(scr.cuX, 0, cols - 1)
+    scr.cuY = term_clamp(scr.cuY, 0, rows - 1)
+    ntabs = []
+    x = 0
+    while x < cols {
+      if x < len(scr.tabs) { push(ntabs, scr.tabs[x]) } else { push(ntabs, x % 8 == 0 and x != 0) }
+      x++
+    }
+    scr.tabs = ntabs
+    si++
+  }
+  t.cols = cols
+  t.rows = rows
+}
+
+# ---- screen operations (on the current screen) ----
+
+fn term_cell_copy(dst, src) {
+  dst.ch = src.ch
+  dst.fg = src.fg
+  dst.bg = src.bg
+  dst.rend = src.rend
+}
+
+fn term_blank_cell(t, scr) {
+  ret TermCell(32, scr.fg, scr.bg, scr.rend)
+}
+
+fn term_clear_range(t, scr, y1, x1, y2, x2) {
+  y = y1
+  while y <= y2 {
+    x = x1
+    while x <= x2 {
+      term_cell_copy(scr.grid[y][x], term_blank_cell(t, scr))
+      x++
+    }
+    y++
+  }
+}
+
+fn term_push_hist(t, scr) {
+  push(t.hist, scr.grid[scr.topMargin])
+  while len(t.hist) > t.histCap {
+    nh = []
+    i = 1
+    while i < len(t.hist) { push(nh, t.hist[i]) i++ }
+    t.hist = nh
+  }
+}
+
+fn term_scroll_up_region(t, scr, from, n) {
+  if n <= 0 { ret }
+  if from > scr.bottomMargin { ret }
+  if from + n > scr.bottomMargin { n = scr.bottomMargin + 1 - from }
+  if n <= 0 { ret }
+  y = from
+  while y + n <= scr.bottomMargin {
+    scr.grid[y] = scr.grid[y + n]
+    y++
+  }
+  y = scr.bottomMargin - n + 1
+  while y <= scr.bottomMargin {
+    scr.grid[y] = term_blank_row(t, scr)
+    y++
+  }
+}
+
+fn term_scroll_down_region(t, scr, from, n) {
+  if n <= 0 { ret }
+  if from > scr.bottomMargin { ret }
+  if from + n > scr.bottomMargin { n = scr.bottomMargin - from }
+  if n <= 0 { ret }
+  y = scr.bottomMargin
+  while y - n >= from {
+    scr.grid[y] = scr.grid[y - n]
+    y--
+  }
+  y = from
+  while y < from + n {
+    scr.grid[y] = term_blank_row(t, scr)
+    y++
+  }
+}
+
+fn term_scroll_up(t, n) {
+  scr = term_cur(t)
+  if n == 0 { n = 1 }
+  if scr.topMargin == 0 { term_push_hist(t, scr) }
+  term_scroll_up_region(t, scr, scr.topMargin, n)
+}
+
+fn term_scroll_down(t, n) {
+  scr = term_cur(t)
+  if n == 0 { n = 1 }
+  term_scroll_down_region(t, scr, scr.topMargin, n)
+}
+
+fn term_index(t) {
+  scr = term_cur(t)
+  if scr.cuY == scr.bottomMargin {
+    term_scroll_up(t, 1)
+  } else if scr.cuY < t.rows - 1 {
+    scr.cuY++
+  }
+}
+
+fn term_reverse_index(t) {
+  scr = term_cur(t)
+  if scr.cuY == scr.topMargin {
+    term_scroll_down_region(t, scr, scr.topMargin, 1)
+  } else if scr.cuY > 0 {
+    scr.cuY--
+  }
+}
+
+fn term_next_line(t) {
+  scr = term_cur(t)
+  scr.cuX = 0
+  term_index(t)
+}
+
+fn term_new_line(t) {
+  scr = term_cur(t)
+  if scr.smodes[T_SM_NEWLINE] { scr.cuX = 0 }
+  term_index(t)
+}
+
+fn term_backspace(t) {
+  scr = term_cur(t)
+  scr.cuX = term_clamp(scr.cuX, 0, t.cols - 1)
+  scr.cuX = scr.cuX - 1
+  if scr.cuX < 0 { scr.cuX = 0 }
+}
+
+fn term_tab(t, n) {
+  scr = term_cur(t)
+  if n == 0 { n = 1 }
+  while n > 0 and scr.cuX < t.cols - 1 {
+    scr.cuX++
+    while scr.cuX < t.cols - 1 and not scr.tabs[scr.cuX] { scr.cuX++ }
+    n--
+  }
+}
+
+fn term_backtab(t, n) {
+  scr = term_cur(t)
+  if n == 0 { n = 1 }
+  while n > 0 and scr.cuX > 0 {
+    scr.cuX--
+    while scr.cuX > 0 and not scr.tabs[scr.cuX] { scr.cuX-- }
+    n--
+  }
+}
+
+fn term_cursor_up(t, n) {
+  scr = term_cur(t)
+  if n == 0 { n = 1 }
+  stop = scr.topMargin
+  if scr.cuY < scr.topMargin { stop = 0 }
+  scr.cuY = scr.cuY - n
+  if scr.cuY < stop { scr.cuY = stop }
+}
+
+fn term_cursor_down(t, n) {
+  scr = term_cur(t)
+  if n == 0 { n = 1 }
+  stop = scr.bottomMargin
+  if scr.cuY > scr.bottomMargin { stop = t.rows - 1 }
+  scr.cuY = scr.cuY + n
+  if scr.cuY > stop { scr.cuY = stop }
+}
+
+fn term_cursor_right(t, n) {
+  scr = term_cur(t)
+  if n == 0 { n = 1 }
+  scr.cuX = term_clamp(scr.cuX + n, 0, t.cols - 1)
+}
+
+fn term_cursor_left(t, n) {
+  scr = term_cur(t)
+  if n == 0 { n = 1 }
+  scr.cuX = term_clamp(scr.cuX - n, 0, t.cols - 1)
+}
+
+fn term_cursor_next_line(t, n) {
+  scr = term_cur(t)
+  scr.cuX = 0
+  term_cursor_down(t, n)
+}
+
+fn term_cursor_prev_line(t, n) {
+  scr = term_cur(t)
+  scr.cuX = 0
+  term_cursor_up(t, n)
+}
+
+fn term_set_cursor_x(t, x) {
+  scr = term_cur(t)
+  if x == 0 { x = 1 }
+  scr.cuX = term_clamp(x - 1, 0, t.cols - 1)
+}
+
+fn term_set_cursor_y(t, y) {
+  scr = term_cur(t)
+  if y == 0 { y = 1 }
+  y2 = y - 1
+  if scr.smodes[T_SM_ORIGIN] { y2 = y2 + scr.topMargin }
+  scr.cuY = term_clamp(y2, 0, t.rows - 1)
+}
+
+fn term_set_cursor_yx(t, y, x) {
+  term_set_cursor_y(t, y)
+  term_set_cursor_x(t, x)
+}
+
+fn term_set_margins(t, top, bot) {
+  scr = term_cur(t)
+  if top == 0 { top = 1 }
+  if bot == 0 { bot = t.rows }
+  top = top - 1
+  bot = bot - 1
+  if not (top >= 0 and top < bot and bot < t.rows) { ret }
+  scr.topMargin = top
+  scr.bottomMargin = bot
+  scr.cuX = 0
+  if scr.smodes[T_SM_ORIGIN] { scr.cuY = top } else { scr.cuY = 0 }
+}
+
+fn term_set_default_margins(t) {
+  si = 0
+  while si < 2 {
+    t.scr[si].topMargin = 0
+    t.scr[si].bottomMargin = t.rows - 1
+    si++
+  }
+}
+
+fn term_erase_chars(t, n) {
+  scr = term_cur(t)
+  if n == 0 { n = 1 }
+  p = term_clamp(scr.cuX + n - 1, 0, t.cols - 1)
+  x = scr.cuX
+  while x <= p {
+    term_cell_copy(scr.grid[scr.cuY][x], term_blank_cell(t, scr))
+    x++
+  }
+}
+
+fn term_delete_chars(t, n) {
+  scr = term_cur(t)
+  if n == 0 { n = 1 }
+  row = scr.grid[scr.cuY]
+  if scr.cuX >= t.cols { ret }
+  if scr.cuX + n > t.cols { n = t.cols - scr.cuX }
+  x = scr.cuX
+  while x + n < t.cols {
+    term_cell_copy(row[x], row[x + n])
+    x++
+  }
+  while x < t.cols {
+    term_cell_copy(row[x], term_blank_cell(t, scr))
+    x++
+  }
+}
+
+fn term_insert_chars(t, n) {
+  scr = term_cur(t)
+  if n == 0 { n = 1 }
+  row = scr.grid[scr.cuY]
+  x = t.cols - 1
+  while x - n >= scr.cuX {
+    term_cell_copy(row[x], row[x - n])
+    x--
+  }
+  x = scr.cuX
+  while x < scr.cuX + n and x < t.cols {
+    term_cell_copy(row[x], term_blank_cell(t, scr))
+    x++
+  }
+}
+
+fn term_delete_lines(t, n) {
+  scr = term_cur(t)
+  if n == 0 { n = 1 }
+  term_scroll_up_region(t, scr, scr.cuY, n)
+}
+
+fn term_insert_lines(t, n) {
+  scr = term_cur(t)
+  if n == 0 { n = 1 }
+  term_scroll_down_region(t, scr, scr.cuY, n)
+}
+
+fn term_repeat_chars(t, count) {
+  if count == 0 { count = 1 }
+  i = 0
+  while i < count {
+    term_display(t, t.lastChar)
+    i++
+  }
+}
+
+fn term_clear_to_eol(t) {
+  scr = term_cur(t)
+  term_clear_range(t, scr, scr.cuY, scr.cuX, scr.cuY, t.cols - 1)
+}
+
+fn term_clear_to_bol(t) {
+  scr = term_cur(t)
+  term_clear_range(t, scr, scr.cuY, 0, scr.cuY, scr.cuX)
+}
+
+fn term_clear_entire_line(t) {
+  scr = term_cur(t)
+  term_clear_range(t, scr, scr.cuY, 0, scr.cuY, t.cols - 1)
+}
+
+fn term_clear_to_eos(t) {
+  scr = term_cur(t)
+  term_clear_range(t, scr, scr.cuY, scr.cuX, scr.cuY, t.cols - 1)
+  term_clear_range(t, scr, scr.cuY + 1, 0, t.rows - 1, t.cols - 1)
+}
+
+fn term_clear_to_bos(t) {
+  scr = term_cur(t)
+  term_clear_range(t, scr, 0, 0, scr.cuY - 1, t.cols - 1)
+  term_clear_range(t, scr, scr.cuY, 0, scr.cuY, scr.cuX)
+}
+
+fn term_clear_entire_screen(t) {
+  scr = term_cur(t)
+  term_clear_range(t, scr, 0, 0, t.rows - 1, t.cols - 1)
+}
+
+fn term_help_align(t) {
+  scr = term_cur(t)
+  y = 0
+  while y < t.rows {
+    x = 0
+    while x < t.cols {
+      scr.grid[y][x].ch = 69
+      x++
+    }
+    y++
+  }
+}
+
+fn term_display(t, c) {
+  scr = term_cur(t)
+  if c < 32 or c == 127 { ret }
+  if c >= 0x300 and c <= 0x36F { ret }
+  if scr.cuX + 1 > t.cols {
+    if scr.smodes[T_SM_WRAP] {
+      term_next_line(t)
+    } else {
+      scr.cuX = t.cols - 1
+    }
+  }
+  if scr.smodes[T_SM_INSERT] { term_insert_chars(t, 1) }
+  cell = scr.grid[scr.cuY][scr.cuX]
+  cell.ch = c
+  cell.fg = scr.fg
+  cell.bg = scr.bg
+  cell.rend = scr.rend
+  t.lastChar = c
+  scr.cuX++
+}
+
+# ---- modes ----
+
+fn term_get_mode(t, m) {
+  if m < 6 { ret term_cur(t).smodes[m] }
+  ret t.emodes[m]
+}
+
+fn term_set_smode(t, m, on) {
+  term_cur(t).smodes[m] = on
+}
+
+fn term_set_emode(t, m, on) {
+  t.emodes[m] = on
+  if m == T_EM_APP_SCREEN {
+    if on {
+      term_ensure_screen(t, 1)
+      t.cur = 1
+    } else { t.cur = 0 }
+  }
+}
+
+fn term_save_mode(t, m) {
+  if m < 6 {
+    scr = term_cur(t)
+    scr.savedModes[m] = scr.smodes[m]
+  } else {
+    t.savedEmodes[m] = t.emodes[m]
+  }
+}
+
+fn term_restore_mode(t, m) {
+  if m < 6 {
+    scr = term_cur(t)
+    scr.smodes[m] = scr.savedModes[m]
+  } else {
+    t.savedEmodes[m] = t.savedEmodes[m]
+    t.emodes[m] = t.savedEmodes[m]
+    if m == T_EM_APP_SCREEN {
+      if t.emodes[m] {
+        term_ensure_screen(t, 1)
+        t.cur = 1
+      } else { t.cur = 0 }
+    }
+  }
+}
+
+fn term_save_cursor(t) {
+  scr = term_cur(t)
+  cs = t.charset[t.cur]
+  cs.sa_g = cs.graphic
+  cs.sa_p = cs.pound
+  scr.saved = TermSaved(scr.cuX, scr.cuY, scr.fg, scr.bg, scr.rend)
+}
+
+fn term_restore_cursor(t) {
+  scr = term_cur(t)
+  cs = t.charset[t.cur]
+  cs.graphic = cs.sa_g
+  cs.pound = cs.sa_p
+  scr.cuX = term_clamp(scr.saved.x, 0, t.cols - 1)
+  scr.cuY = term_clamp(scr.saved.y, 0, t.rows - 1)
+  scr.fg = scr.saved.fg
+  scr.bg = scr.saved.bg
+  scr.rend = scr.saved.rend
+}
+
+fn term_set_fg(t, space, val) {
+  scr = term_cur(t)
+  if space == 1 { scr.fg = -1 }
+  if space == 2 { scr.fg = val }
+  if space == 3 { scr.fg = 100000 + val }
+  if space == 4 { scr.fg = 1000000 + val }
+}
+
+fn term_set_bg(t, space, val) {
+  scr = term_cur(t)
+  if space == 1 { scr.bg = -1 }
+  if space == 2 { scr.bg = val }
+  if space == 3 { scr.bg = 100000 + val }
+  if space == 4 { scr.bg = 1000000 + val }
+}
+
+fn term_default_rendition(t) {
+  scr = term_cur(t)
+  scr.fg = -1
+  scr.bg = -1
+  scr.rend = 0
+}
+
+# ---- charsets ----
+
+fn term_dec_graphics(c) {
+  m = [32, 35, 35, 32, 32, 32, 32, 111, 43, 94, 32, 43, 43, 43, 43, 43,
+       95, 95, 45, 95, 95, 43, 43, 43, 43, 124, 60, 62, 80, 33, 36, 46]
+  ret m[c - 95]
+}
+
+fn term_apply_charset(t, c) {
+  cs = t.charset[t.cur]
+  if cs.graphic and c >= 95 and c <= 126 { ret term_dec_graphics(c) }
+  if cs.pound and c == 35 { ret 36 }
+  ret c
+}
+
+fn term_use_charset(t, n) {
+  cs = t.charset[t.cur]
+  cs.cu = n % 4
+  if cs.cu < 0 { cs.cu = cs.cu + 4 }
+  cs.graphic = cs.codes[cs.cu] == 48
+  cs.pound = cs.codes[cs.cu] == 65
+}
+
+fn term_set_charset(t, n, cs_code) {
+  si = 0
+  while si < 2 {
+    t.charset[si].codes[n % 4] = cs_code
+    si++
+  }
+  term_use_charset(t, t.charset[t.cur].cu)
+}
+
+fn term_set_and_use_charset(t, n, cs_code) {
+  cs = t.charset[t.cur]
+  cs.codes[n % 4] = cs_code
+  term_use_charset(t, n % 4)
+}
+
+# ---- output (device reports) ----
+
+fn term_out_byte(t, c) {
+  if t.outLen < 4095 {
+    pack_u8(t.out, t.outLen, c)
+    t.outLen++
+  }
+}
+
+fn term_out_str(t, s) {
+  t.outLen = pack_str(t.out, t.outLen, s)
+}
+
+fn term_take_output(t) {
+  s = unpack_str(t.out, 0, t.outLen)[0]
+  t.outLen = 0
+  ret s
+}
+
+fn term_report_cursor(t) {
+  scr = term_cur(t)
+  term_out_byte(t, 27)
+  term_out_str(t, "[" + str(scr.cuY + 1) + ";" + str(scr.cuX + 1) + "R")
+}
+
+# ---- tokenizer (from Vt102Emulation::receiveChar) ----
+
+fn term_add_digit(t, digit) {
+  if t.argv[t.argc] < 4096 { t.argv[t.argc] = 10 * t.argv[t.argc] + digit }
+}
+
+fn term_add_argument(t) {
+  t.argc = term_clamp(t.argc + 1, 0, 14)
+  t.argv[t.argc] = 0
+}
+
+fn term_add_to_token(t, cc) {
+  t.tok[t.tokPos] = cc
+  t.tokPos = term_clamp(t.tokPos + 1, 0, 4095)
+}
+
+fn term_is_cse(t) {
+  if t.tokPos < 2 { ret false }
+  b = t.tok[1]
+  ret b == 93 or b == 80 or b == 95 or b == 94 or b == 88
+}
+
+fn term_receive(t, cc) {
+  if cc == 127 { ret }
+  cse = term_is_cse(t)
+  cte = cse and ((t.tok[1] == 93 and cc == 7) or (t.prevCC == 27 and cc == 92))
+  ces_ctl = cc < 256 and band(t.charClass[cc], T_CTL) == T_CTL and not cte
+  if ces_ctl {
+    if cse {
+      if cc == 24 or cc == 26 {
+        term_reset_tokenizer(t)
+        ret
+      }
+      t.prevCC = cc
+      ret
+    }
+    if cc == 24 or cc == 26 or cc == 27 {
+      term_reset_tokenizer(t)
+    }
+    if cc != 27 {
+      term_token(t, 1, cc + 64, 0, 0, 0)
+      ret
+    }
+  }
+  if cse and t.prevCC == 27 and cc == 99 {
+    term_reset(t)
+    ret
+  }
+  term_add_to_token(t, cc)
+  s = t.tok
+  p = t.tokPos
+  if term_get_mode(t, T_EM_ANSI) {
+    if p == 1 and s[0] == 27 { ret }
+    if p == 1 and s[0] == 155 { s[0] = 27 term_receive(t, 91) ret }
+    if p == 2 and s[1] < 256 and band(t.charClass[s[1]], T_GRP) == T_GRP { ret }
+    if cte {
+      if t.tokPos >= 2 and t.tok[1] == 93 { term_osc(t) }
+      term_reset_tokenizer(t)
+      ret
+    }
+    if cse {
+      if t.tokPos >= 4095 { term_reset_tokenizer(t) ret }
+      t.prevCC = cc
+      ret
+    }
+    if p == 3 and (s[2] == 63 or s[2] == 62 or s[2] == 33 or s[2] == 60 or s[2] == 61) { ret }
+    if p == 1 and cc >= 32 {
+      term_token(t, 0, 0, 0, term_apply_charset(t, cc), 0)
+      term_reset_tokenizer(t)
+      ret
+    }
+    if p == 2 and s[0] == 27 {
+      term_token(t, 2, s[1], 0, 0, 0)
+      term_reset_tokenizer(t)
+      ret
+    }
+    if p == 3 and s[1] < 256 and band(t.charClass[s[1]], T_SCS) == T_SCS {
+      term_token(t, 3, s[1], s[2], 0, 0)
+      term_reset_tokenizer(t)
+      ret
+    }
+    if p == 3 and s[1] == 35 {
+      term_token(t, 4, s[2], 0, 0, 0)
+      term_reset_tokenizer(t)
+      ret
+    }
+    if p >= 3 and s[2] != 63 and s[2] != 33 and s[2] != 60 and s[2] != 61 and s[2] != 62 and cc < 256 and band(t.charClass[cc], T_CPN) == T_CPN {
+      term_token(t, 6, cc, 0, t.argv[0], t.argv[1])
+      term_reset_tokenizer(t)
+      ret
+    }
+    if p == 4 and s[3] == 32 { ret }
+    if p >= 3 and cc == 36 { ret }
+    if p >= 3 and s[2] == 60 {
+      if cc >= 64 and cc <= 126 {
+        term_token(t, 13, cc, 0, 0, 0)
+        term_reset_tokenizer(t)
+        ret
+      }
+      if cc < 256 and band(t.charClass[cc], T_DIG) == T_DIG { term_add_digit(t, cc - 48) ret }
+      if cc == 59 or cc == 58 { term_add_argument(t) ret }
+      ret
+    }
+    if p >= 3 and s[2] == 61 {
+      if cc >= 64 and cc <= 126 {
+        term_token(t, 12, cc, 0, 0, 0)
+        term_reset_tokenizer(t)
+        ret
+      }
+      if cc < 256 and band(t.charClass[cc], T_DIG) == T_DIG { term_add_digit(t, cc - 48) ret }
+      if cc == 59 or cc == 58 { term_add_argument(t) ret }
+      ret
+    }
+    if p >= 3 and s[2] != 63 and s[2] != 33 and s[2] != 60 and s[2] != 61 and s[2] != 62 and cc < 256 and band(t.charClass[cc], T_CPS) == T_CPS {
+      term_token(t, 5, cc, t.argv[0], t.argv[1], t.argv[2])
+      term_reset_tokenizer(t)
+      ret
+    }
+    if p >= 3 and s[2] == 33 {
+      term_token(t, 10, cc, 0, 0, 0)
+      term_reset_tokenizer(t)
+      ret
+    }
+    if p >= 3 and cc < 256 and band(t.charClass[cc], T_DIG) == T_DIG { term_add_digit(t, cc - 48) ret }
+    if p >= 3 and (cc == 59 or cc == 58) { term_add_argument(t) ret }
+    if p >= 4 and cc >= 60 and cc <= 63 { ret }
+    i = 0
+    while i <= t.argc {
+      if p >= 3 and s[2] == 63 {
+        term_token(t, 7, cc, t.argv[i], 0, 0)
+      } else if p >= 3 and s[2] == 62 {
+        term_token(t, 9, cc, 0, 0, 0)
+      } else if cc == 109 and t.argc - i >= 4 and (t.argv[i] == 38 or t.argv[i] == 48) and t.argv[i + 1] == 2 {
+        i = i + 2
+        term_token(t, 5, cc, t.argv[i - 2], 4, bor(bor(shl(t.argv[i], 16), shl(t.argv[i + 1], 8)), t.argv[i + 2]))
+        i = i + 2
+      } else if cc == 109 and t.argc - i >= 2 and (t.argv[i] == 38 or t.argv[i] == 48) and t.argv[i + 1] == 5 {
+        i = i + 2
+        term_token(t, 5, cc, t.argv[i - 2], 3, t.argv[i])
+      } else {
+        term_token(t, 5, cc, t.argv[i], 0, 0)
+      }
+      i++
+    }
+    term_reset_tokenizer(t)
+  } else {
+    if p == 1 and s[0] == 27 { ret }
+    if p == 1 and s[0] < 256 and band(t.charClass[s[0]], T_CHRCLS) == T_CHRCLS {
+      term_token(t, 0, 0, 0, s[0], 0)
+      term_reset_tokenizer(t)
+      ret
+    }
+    if p == 2 and s[1] == 89 { ret }
+    if p == 3 and s[1] == 89 { ret }
+    if p < 4 {
+      term_token(t, 8, s[1], 0, 0, 0)
+      term_reset_tokenizer(t)
+      ret
+    }
+    term_token(t, 8, s[1], 0, s[2], s[3])
+    term_reset_tokenizer(t)
+    ret
+  }
+}
+
+fn term_osc(t) {
+  i = 2
+  attr = 0
+  while i < t.tokPos and t.tok[i] >= 48 and t.tok[i] <= 57 {
+    attr = 10 * attr + (t.tok[i] - 48)
+    i++
+  }
+  if i >= t.tokPos or t.tok[i] != 59 { ret }
+  b = bytes(1024)
+  n = 0
+  j = i + 1
+  while j < t.tokPos - 1 and n < 1020 {
+    c = t.tok[j]
+    if c < 32 { c = 32 }
+    if c > 126 { c = 63 }
+    pack_u8(b, n, c)
+    n++
+    j++
+  }
+  if attr == 0 or attr == 1 or attr == 2 {
+    t.title = unpack_str(b, 0, n)[0]
+  }
+}
+
+# ---- token interpretation (from Vt102Emulation::processToken) ----
+
+fn term_token(t, typ, a, n, p, q) {
+  scr = term_cur(t)
+  if typ == 0 {
+    term_display(t, p)
+    ret
+  }
+  if typ == 1 {
+    if a == 71 { t.bell++ }
+    if a == 72 { term_backspace(t) }
+    if a == 73 { term_tab(t, 1) }
+    if a == 74 or a == 75 or a == 76 { term_new_line(t) }
+    if a == 77 { scr.cuX = 0 }
+    if a == 78 { term_use_charset(t, 1) }
+    if a == 79 { term_use_charset(t, 0) }
+    if a == 88 or a == 90 { term_display(t, 35) }
+    ret
+  }
+  if typ == 2 {
+    if a == 68 { term_index(t) }
+    if a == 69 { term_next_line(t) }
+    if a == 72 { if scr.cuX < t.cols { scr.tabs[scr.cuX] = true } }
+    if a == 77 { term_reverse_index(t) }
+    if a == 90 { term_out_byte(t, 27) term_out_str(t, "[?1;2c") }
+    if a == 99 { term_reset(t) }
+    if a == 110 { term_use_charset(t, 2) }
+    if a == 111 { term_use_charset(t, 3) }
+    if a == 55 { term_save_cursor(t) }
+    if a == 56 { term_restore_cursor(t) }
+    if a == 61 { term_set_emode(t, T_EM_APP_KEYPAD, true) }
+    if a == 62 { term_set_emode(t, T_EM_APP_KEYPAD, false) }
+    if a == 60 { term_set_emode(t, T_EM_ANSI, true) }
+    ret
+  }
+  if typ == 3 {
+    if a >= 40 and a <= 43 {
+      slot = a - 40
+      if n == 48 or n == 65 or n == 66 { term_set_charset(t, slot, n) }
+    }
+    ret
+  }
+  if typ == 4 {
+    if a == 56 { term_help_align(t) }
+    ret
+  }
+  if typ == 8 {
+    if a == 65 { term_cursor_up(t, 1) }
+    if a == 66 { term_cursor_down(t, 1) }
+    if a == 67 { term_cursor_right(t, 1) }
+    if a == 68 { term_cursor_left(t, 1) }
+    if a == 70 { term_set_and_use_charset(t, 0, 48) }
+    if a == 71 { term_set_and_use_charset(t, 0, 66) }
+    if a == 72 { term_set_cursor_yx(t, 1, 1) }
+    if a == 73 { term_reverse_index(t) }
+    if a == 74 { term_clear_to_eos(t) }
+    if a == 75 { term_clear_to_eol(t) }
+    if a == 89 { term_set_cursor_yx(t, p - 31, q - 31) }
+    if a == 90 { term_out_byte(t, 27) term_out_str(t, "[?1;2c") }
+    if a == 60 { term_set_emode(t, T_EM_ANSI, true) }
+    if a == 61 { term_set_emode(t, T_EM_APP_KEYPAD, true) }
+    if a == 62 { term_set_emode(t, T_EM_APP_KEYPAD, false) }
+    ret
+  }
+  if typ == 9 {
+    if a == 99 { term_out_byte(t, 27) term_out_str(t, "[>0;115;0c") }
+    ret
+  }
+  if typ == 10 {
+    if a == 112 { term_default_rendition(t) }
+    ret
+  }
+  if typ == 11 or typ == 12 or typ == 13 { ret }
+  if typ == 6 {
+    if a == 64 { term_insert_chars(t, p) }
+    if a == 65 { term_cursor_up(t, p) }
+    if a == 66 { term_cursor_down(t, p) }
+    if a == 67 { term_cursor_right(t, p) }
+    if a == 68 { term_cursor_left(t, p) }
+    if a == 69 { term_cursor_next_line(t, p) }
+    if a == 70 { term_cursor_prev_line(t, p) }
+    if a == 71 { term_set_cursor_x(t, p) }
+    if a == 72 or a == 102 { term_set_cursor_yx(t, p, q) }
+    if a == 73 { term_tab(t, p) }
+    if a == 76 { term_insert_lines(t, p) }
+    if a == 77 { term_delete_lines(t, p) }
+    if a == 80 { term_delete_chars(t, p) }
+    if a == 83 { term_scroll_up(t, p) }
+    if a == 84 { term_scroll_down(t, p) }
+    if a == 88 { term_erase_chars(t, p) }
+    if a == 90 { term_backtab(t, p) }
+    if a == 98 { term_repeat_chars(t, p) }
+    if a == 99 { term_out_byte(t, 27) term_out_str(t, "[?1;2c") }
+    if a == 100 { term_set_cursor_y(t, p) }
+    if a == 114 { term_set_margins(t, p, q) }
+    ret
+  }
+  if typ == 7 {
+    term_token_private(t, a, n)
+    ret
+  }
+  if typ == 5 {
+    term_token_csi_ps(t, a, n, p, q)
+    ret
+  }
+}
+
+fn term_token_private(t, a, n) {
+  scr = term_cur(t)
+  if a == 104 or a == 108 {
+    on = a == 104
+    if n == 1 { term_set_emode(t, T_EM_APP_CUKEYS, on) ret }
+    if n == 2 { term_set_emode(t, T_EM_ANSI, not on) ret }
+    if n == 3 { term_set_emode(t, T_EM_132, on) ret }
+    if n == 5 { scr.smodes[T_SM_SCREEN] = on ret }
+    if n == 6 { scr.smodes[T_SM_ORIGIN] = on ret }
+    if n == 7 { scr.smodes[T_SM_WRAP] = on ret }
+    if n == 25 { scr.smodes[T_SM_CURSOR] = on ret }
+    if n == 40 { term_set_emode(t, T_EM_ALLOW132, on) ret }
+    if n == 47 { term_set_emode(t, T_EM_APP_SCREEN, on) ret }
+    if n == 1000 { term_set_emode(t, T_EM_MOUSE1000, on) ret }
+    if n == 1002 { term_set_emode(t, T_EM_MOUSE1002, on) ret }
+    if n == 1003 { term_set_emode(t, T_EM_MOUSE1003, on) ret }
+    if n == 1004 { t.focusRep = on ret }
+    if n == 1005 { term_set_emode(t, T_EM_MOUSE1005, on) ret }
+    if n == 1006 { term_set_emode(t, T_EM_MOUSE1006, on) ret }
+    if n == 1015 { term_set_emode(t, T_EM_MOUSE1015, on) ret }
+    if n == 1047 {
+      if on { term_set_emode(t, T_EM_APP_SCREEN, true) } else {
+        term_clear_entire_screen_of(t, 1)
+        term_set_emode(t, T_EM_APP_SCREEN, false)
+      }
+      ret
+    }
+    if n == 1048 {
+      if on { term_save_cursor(t) } else { term_restore_cursor(t) }
+      ret
+    }
+    if n == 1049 {
+      if on {
+        term_save_cursor(t)
+        term_clear_entire_screen_of(t, 1)
+        term_set_emode(t, T_EM_APP_SCREEN, true)
+      } else {
+        term_set_emode(t, T_EM_APP_SCREEN, false)
+        term_restore_cursor(t)
+      }
+      ret
+    }
+    if n == 2004 { term_set_emode(t, T_EM_BRACKETED, on) ret }
+    ret
+  }
+  if a == 115 or a == 114 {
+    on = a == 115
+    if n == 1 or n == 3 or n == 40 or n == 47 or n == 1000 or n == 1002 or n == 1003 or n == 1005 or n == 1006 or n == 1015 or n == 1047 or n == 2004 {
+      term_save_mode(t, term_mode_index(n))
+    }
+    if n == 5 { scr.savedModes[T_SM_SCREEN] = scr.smodes[T_SM_SCREEN] }
+    if n == 6 { scr.savedModes[T_SM_ORIGIN] = scr.smodes[T_SM_ORIGIN] }
+    if n == 7 { scr.savedModes[T_SM_WRAP] = scr.smodes[T_SM_WRAP] }
+    if n == 25 { scr.savedModes[T_SM_CURSOR] = scr.smodes[T_SM_CURSOR] }
+    if on == false and (n == 1 or n == 3 or n == 40 or n == 47 or n == 1000 or n == 1002 or n == 1003 or n == 1005 or n == 1006 or n == 1015 or n == 1047 or n == 2004) {
+      term_restore_mode(t, term_mode_index(n))
+    }
+    if on == false and n == 5 { scr.smodes[T_SM_SCREEN] = scr.savedModes[T_SM_SCREEN] }
+    if on == false and n == 6 { scr.smodes[T_SM_ORIGIN] = scr.smodes[T_SM_ORIGIN] }
+    if on == false and n == 7 { scr.smodes[T_SM_WRAP] = scr.savedModes[T_SM_WRAP] }
+    if on == false and n == 25 { scr.smodes[T_SM_CURSOR] = scr.savedModes[T_SM_CURSOR] }
+    ret
+  }
+  if a == 112 {
+    term_report_dec_mode(t, n)
+    ret
+  }
+}
+
+fn term_mode_index(n) {
+  if n == 1 { ret T_EM_APP_CUKEYS }
+  if n == 3 { ret T_EM_132 }
+  if n == 40 { ret T_EM_ALLOW132 }
+  if n == 47 { ret T_EM_APP_SCREEN }
+  if n == 1000 { ret T_EM_MOUSE1000 }
+  if n == 1002 { ret T_EM_MOUSE1002 }
+  if n == 1003 { ret T_EM_MOUSE1003 }
+  if n == 1005 { ret T_EM_MOUSE1005 }
+  if n == 1006 { ret T_EM_MOUSE1006 }
+  if n == 1015 { ret T_EM_MOUSE1015 }
+  if n == 1047 { ret T_EM_APP_SCREEN }
+  if n == 2004 { ret T_EM_BRACKETED }
+  ret T_EM_ANSI
+}
+
+fn term_report_dec_mode(t, n) {
+  term_out_byte(t, 27)
+  term_out_str(t, "[?" + str(n) + ";2$y")
+}
+
+fn term_clear_entire_screen_of(t, idx) {
+  scr = t.scr[idx]
+  if len(scr.grid) == 0 { ret }
+  saved_cur = t.cur
+  t.cur = idx
+  term_clear_entire_screen(t)
+  t.cur = saved_cur
+}
+
+fn term_token_csi_ps(t, a, n, p, q) {
+  scr = term_cur(t)
+  if a == 75 {
+    if n == 0 { term_clear_to_eol(t) }
+    if n == 1 { term_clear_to_bol(t) }
+    if n == 2 { term_clear_entire_line(t) }
+    ret
+  }
+  if a == 74 {
+    if n == 0 { term_clear_to_eos(t) }
+    if n == 1 { term_clear_to_bos(t) }
+    if n == 2 { term_clear_entire_screen(t) }
+    if n == 3 { t.hist = [] }
+    ret
+  }
+  if a == 103 {
+    if n == 0 { if scr.cuX < t.cols { scr.tabs[scr.cuX] = false } }
+    if n == 3 {
+      i = 0
+      while i < len(scr.tabs) { scr.tabs[i] = false i++ }
+    }
+    ret
+  }
+  if a == 104 {
+    if n == 4 { scr.smodes[T_SM_INSERT] = true }
+    if n == 20 { scr.smodes[T_SM_NEWLINE] = true }
+    ret
+  }
+  if a == 108 {
+    if n == 4 { scr.smodes[T_SM_INSERT] = false }
+    if n == 20 { scr.smodes[T_SM_NEWLINE] = false }
+    ret
+  }
+  if a == 115 { if n == 0 { term_save_cursor(t) } ret }
+  if a == 117 { if n == 0 { term_restore_cursor(t) } ret }
+  if a == 110 {
+    if n == 5 { term_out_byte(t, 27) term_out_str(t, "[0n") }
+    if n == 6 { term_report_cursor(t) }
+    ret
+  }
+  if a == 120 {
+    if n == 0 or n == 1 {
+      term_out_byte(t, 27)
+      term_out_str(t, "[" + str(n + 2) + ";1;1;112;112;1;0x")
+    }
+    ret
+  }
+  if a == 116 {
+    if n == 8 { term_resize(t, q, p) }
+    if n == 18 {
+      term_out_byte(t, 27)
+      term_out_str(t, "[8;" + str(t.rows) + ";" + str(t.cols) + "t")
+    }
+    ret
+  }
+  if a == 109 {
+    term_sgr(t, n, p, q)
+    ret
+  }
+}
+
+fn term_sgr(t, n, p, q) {
+  scr = term_cur(t)
+  if n == 0 { term_default_rendition(t) }
+  if n == 1 { scr.rend = bor(scr.rend, T_RE_BOLD) }
+  if n == 2 { scr.rend = bor(scr.rend, T_RE_FAINT) }
+  if n == 3 { scr.rend = bor(scr.rend, T_RE_ITALIC) }
+  if n == 4 { scr.rend = bor(scr.rend, T_RE_UNDERLINE) }
+  if n == 5 { scr.rend = bor(scr.rend, T_RE_BLINK) }
+  if n == 7 { scr.rend = bor(scr.rend, T_RE_REVERSE) }
+  if n == 8 { scr.rend = bor(scr.rend, T_RE_CONCEAL) }
+  if n == 9 { scr.rend = bor(scr.rend, T_RE_STRIKE) }
+  if n == 53 { scr.rend = bor(scr.rend, T_RE_OVERLINE) }
+  if n == 21 { scr.rend = band(scr.rend, bxor(-1, T_RE_BOLD)) }
+  if n == 22 { scr.rend = band(scr.rend, bxor(-1, bor(T_RE_BOLD, T_RE_FAINT))) }
+  if n == 23 { scr.rend = band(scr.rend, bxor(-1, T_RE_ITALIC)) }
+  if n == 24 { scr.rend = band(scr.rend, bxor(-1, T_RE_UNDERLINE)) }
+  if n == 25 { scr.rend = band(scr.rend, bxor(-1, T_RE_BLINK)) }
+  if n == 27 { scr.rend = band(scr.rend, bxor(-1, T_RE_REVERSE)) }
+  if n == 28 { scr.rend = band(scr.rend, bxor(-1, T_RE_CONCEAL)) }
+  if n == 29 { scr.rend = band(scr.rend, bxor(-1, T_RE_STRIKE)) }
+  if n == 55 { scr.rend = band(scr.rend, bxor(-1, T_RE_OVERLINE)) }
+  if n >= 30 and n <= 37 { term_set_fg(t, 2, n - 30) }
+  if n == 38 { term_set_fg(t, p, q) }
+  if n == 39 { term_set_fg(t, 1, 0) }
+  if n >= 40 and n <= 47 { term_set_bg(t, 2, n - 40) }
+  if n == 48 { term_set_bg(t, p, q) }
+  if n == 49 { term_set_bg(t, 1, 0) }
+  if n >= 90 and n <= 97 { term_set_fg(t, 2, 8 + n - 90) }
+  if n >= 100 and n <= 107 { term_set_bg(t, 2, 8 + n - 100) }
+}
+
+# ---- input ----
+
+fn term_feed(t, b, nbytes) {
+  i = 0
+  while i < nbytes {
+    c = unpack_u8(b, i)[0]
+    cp = c
+    adv = 1
+    if c >= 0xF0 and i + 3 < nbytes {
+      cp = band(c, 7)
+      k = 1
+      while k < 4 and i + k < nbytes and band(unpack_u8(b, i + k)[0], 192) == 128 {
+        cp = bor(shl(cp, 6), band(unpack_u8(b, i + k)[0], 63))
+        k++
+      }
+      adv = k
+    } else if c >= 0xE0 and i + 2 < nbytes {
+      cp = band(c, 15)
+      k = 1
+      while k < 3 and i + k < nbytes and band(unpack_u8(b, i + k)[0], 128 + 64) == 128 {
+        cp = bor(shl(cp, 6), band(unpack_u8(b, i + k)[0], 63))
+        k++
+      }
+      adv = k
+    } else if c >= 0xC0 and i + 1 < nbytes {
+      cp = band(c, 31)
+      k = 1
+      while k < 2 and i + k < nbytes and band(unpack_u8(b, i + k)[0], 192) == 128 {
+        cp = bor(shl(cp, 6), band(unpack_u8(b, i + k)[0], 63))
+        k++
+      }
+      adv = k
+    }
+    if adv == 1 and c >= 128 { cp = 63 }
+    term_receive(t, cp)
+    i = i + adv
+  }
+  t.view = 0
+}
+
+fn term_feed_str(t, s) {
+  b = bytes(16384)
+  n = pack_str(b, 0, s)
+  term_feed(t, b, n)
+}
+
+fn term_key_escape(t, k) {
+  if k == 129 {
+    if t.emodes[T_EM_APP_CUKEYS] { ret "\x1bOA" }
+    ret "\x1b[A"
+  }
+  if k == 130 {
+    if t.emodes[T_EM_APP_CUKEYS] { ret "\x1bOB" }
+    ret "\x1b[B"
+  }
+  if k == 131 {
+    if t.emodes[T_EM_APP_CUKEYS] { ret "\x1bOD" }
+    ret "\x1b[D"
+  }
+  if k == 132 {
+    if t.emodes[T_EM_APP_CUKEYS] { ret "\x1bOC" }
+    ret "\x1b[C"
+  }
+  if k == 133 {
+    if t.emodes[T_EM_APP_CUKEYS] { ret "\x1bOH" }
+    ret "\x1b[H"
+  }
+  if k == 134 {
+    if t.emodes[T_EM_APP_CUKEYS] { ret "\x1bOF" }
+    ret "\x1b[F"
+  }
+  if k == 135 { ret "\x1b[3~" }
+  if k == 136 { ret "\x1b[5~" }
+  if k == 137 { ret "\x1b[6~" }
+  ret ""
+}
+
+fn term_scroll(t, delta) {
+  maxv = len(t.hist)
+  t.view = term_clamp(t.view + delta, 0, maxv)
+}
+
+# ---- drawing ----
+
+fn term_draw_char_byte(b, pos, cp) {
+  if cp < 32 { cp = 32 }
+  if cp >= 0x2500 and cp <= 0x257F {
+    if cp == 0x2500 or cp == 0x2501 or cp == 0x2550 { cp = 45 }
+    else if cp == 0x2502 or cp == 0x2551 { cp = 124 }
+    else { cp = 43 }
+  }
+  if cp >= 128 { cp = 63 }
+  pack_u8(b, pos, cp)
+  ret pos + 1
+}
+
+fn term_draw(t, x, y, mx, my) {
+  scr = term_cur(t)
+  bg_def = term_rgb(13, 17, 23)
+  fg_def = term_rgb(216, 224, 238)
+  if scr.smodes[T_SM_SCREEN] {
+    tmpc = fg_def fg_def = bg_def bg_def = tmpc
+  }
+  fb_rect(x, y, t.cols * T_CELL_W, t.rows * T_CELL_H, bg_def)
+  nhist = len(t.hist)
+  top = nhist - t.view
+  rb = bytes(1024)
+  r = 0
+  while r < t.rows {
+    idx = top + r
+    if idx < nhist {
+      row = t.hist[idx]
+    } else {
+      row = scr.grid[idx - nhist]
+    }
+    cy = y + r * T_CELL_H
+    runx = 0
+    runlen = 0
+    runfg = 0
+    runbg = 0
+    runrend = -1
+    cx = 0
+    while cx <= t.cols {
+      if cx < t.cols {
+        cell = row[cx]
+        cc = cell.ch
+        if band(cell.rend, T_RE_CONCEAL) != 0 { cc = 32 }
+        cfg = term_resolve_col(cell.fg, true, band(cell.rend, T_RE_BOLD) != 0)
+        if cell.fg == -1 and scr.smodes[T_SM_SCREEN] { cfg = bg_def }
+        cbg = term_resolve_col(cell.bg, false, false)
+        if cell.bg == -1 and scr.smodes[T_SM_SCREEN] { cbg = fg_def }
+        if band(cell.rend, T_RE_REVERSE) != 0 {
+          tc = cfg cfg = cbg cbg = tc
+        }
+        if cc == 32 and cfg == fg_def and cbg == bg_def and runlen == 0 {
+          cx++
+          continue
+        }
+      } else {
+        cc = 32
+        cfg = fg_def
+        cbg = bg_def
+      }
+      if runlen == 0 {
+        runx = cx
+        runfg = cfg
+        runbg = cbg
+        runrend = cell.rend
+        runlen = 0
+      }
+      if (cx >= t.cols and runlen > 0) or (cx < t.cols and (cfg != runfg or cbg != runbg or band(cell.rend, T_RE_UNDERLINE) != band(runrend, T_RE_UNDERLINE) or band(cell.rend, T_RE_STRIKE) != band(runrend, T_RE_STRIKE))) {
+        pos = 0
+        i = runx
+        while i < cx {
+          pos = term_draw_char_byte(rb, pos, row[i].ch)
+          i++
+        }
+        fb_text(x + runx * T_CELL_W, cy, unpack_str(rb, 0, pos)[0], runfg, runbg)
+        if band(runrend, T_RE_UNDERLINE) != 0 {
+          fb_rect(x + runx * T_CELL_W, cy + 14, (cx - runx) * T_CELL_W, 1, runfg)
+        }
+        if band(runrend, T_RE_STRIKE) != 0 {
+          fb_rect(x + runx * T_CELL_W, cy + 7, (cx - runx) * T_CELL_W, 1, runfg)
+        }
+        runx = cx
+        runfg = cfg
+        runbg = cbg
+        runrend = cell.rend
+        runlen = 0
+      }
+      runlen++
+      cx++
+    }
+    r++
+  }
+  if t.view == 0 and scr.smodes[T_SM_CURSOR] {
+    ccx = scr.cuX
+    if ccx > t.cols - 1 { ccx = t.cols - 1 }
+    cell = scr.grid[scr.cuY][ccx]
+    cfg = term_resolve_col(cell.fg, true, band(cell.rend, T_RE_BOLD) != 0)
+    cbg = term_resolve_col(cell.bg, false, false)
+    if band(cell.rend, T_RE_REVERSE) != 0 {
+      tc = cfg cfg = cbg cbg = tc
+    }
+    pos = term_draw_char_byte(rb, 0, cell.ch)
+    fb_rect(x + ccx * T_CELL_W, y + scr.cuY * T_CELL_H, T_CELL_W, T_CELL_H, cfg)
+    fb_text(x + ccx * T_CELL_W, y + scr.cuY * T_CELL_H, unpack_str(rb, 0, pos)[0], cbg, cfg)
+  }
+}

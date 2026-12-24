@@ -3,13 +3,13 @@
 #include "amdroid/amd.h"
 #include "amdroid/bootguard.h"
 #include "amdroid/cpuboost.h"
+#include "amdroid/sbb.h"
 #include "amdroid/mouse.h"
 #include "amdroid/fb.h"
 #include "amdroid/ui.h"
 #include "amdroid/wifidrv.h"
 #include "amdroid/wifi.h"
 #include "amdroid/vmm.h"
-#include "amdroid/scribe.h"
 #include "amdroid/heap.h"
 #include "amdroid/vga.h"
 #include "amdroid/vfs.h"
@@ -31,6 +31,7 @@ int userdemo_run(void);
 #include "amdroid/auth.h"
 #include "amdroid/ext2.h"
 #include "amdroid/usb.h"
+#include "amdroid/uvc.h"
 #include "amdroid/hda.h"
 #include "amdroid/pci.h"
 #include "amdroid/hda.h"
@@ -66,7 +67,7 @@ static int hist_idx = 0;       /* while browsing: index into hist, hist_n = the 
 
 static const char *cmd_names[] = {
     "help", "ls", "cat", "echo", "pwd", "free", "uptime", "clear", "uname", "reboot", "shutdown",
-    "diskls", "diskcat", "fuss", "gui", "userdemo", "run", "ps", "kill", "date", "hussertest", "pkg", "tpm", "ident", "amtel", "amd", "lockreset", "hw", "dmesg", "dhcp", "ifconfig", "wifi", 0
+    "diskls", "diskcat", "grep", "fcc", "fuss", "apps", "open", "gui", "userdemo", "run", "runlinux", "ps", "kill", "date", "hussertest", "pkg", "tpm", "ident", "amtel", "amd", "lockreset", "hw", "dmesg", "dhcp", "ifconfig", "wifi", "tmp", "update", "cam", "sbb", 0
 };
 
 /* Redraws the input line after the cursor's old place. Backspace moves the
@@ -369,6 +370,14 @@ static void cmd_screen(const char *arg){
     netscreen_run(arg);
 }
 
+/* The security layer's state: was SBB built in, did the code check pass. */
+static void cmd_sbb(const char *arg){
+    (void)arg;
+    char st[256];
+    sbb_status(st, sizeof st);
+    console_puts(st);
+}
+
 static void cmd_help(void){
     console_puts("Commands:\n");
     console_puts("  help        - show this help\n");
@@ -387,26 +396,29 @@ static void cmd_help(void){
     console_puts("  uname       - OS info\n");
     console_puts("  diskls      - list FAT32 root\n");
     console_puts("  diskcat <f> - read FAT32 file\n");
+    console_puts("  grep [-i] <pattern> [file] - print lines containing pattern (all root files without <file>)\n");
     console_puts("  gui         - launch graphical UI\n");
     console_puts("  screen [<ip>[:port]] - another computer's desktop, full screen (Esc to leave)\n");
     console_puts("  fuss <file> - run a Fuss program (.fas) from the disk\n");
+    console_puts("  apps        - list installed apps (in /APPS)\n");
+    console_puts("  open <id>   - run an installed app by id (same as its desktop icon)\n");
+    console_puts("  runlinux <file> [args...] - run a Linux ELF through the Linux ABI\n");
+    console_puts("  fcc <file.c> [-o out]   - compile C with the FUSS C Compiler (TinyCC in /FCC, static output)\n");
     console_puts("  userdemo    - run a built-in ring 3 program\n");
     console_puts("  run <file>  - run a static ELF program from the disk\n");
     console_puts("  ps          - list processes\n");
     console_puts("  kill [-N] <pid> - send a signal (default: terminate)\n");
     console_puts("  date [sync] - show the BIOS clock; sync asks a time server for the real time\n");
     console_puts("  tpm         - show the TPM (1.2 or 2.0) and its vendor ID\n");
+    console_puts("  sbb         - the security layer: built in or not, and the kernel code check\n");
     console_puts("  ident [sign <text>|recovery|recover <code>|forget] - this device's identity\n");
     console_puts("  amtel selftest - check the AMTEL/2 cryptography against fixed vectors\n");
     console_puts("  lockreset   - forget the phone lock and run the first-boot setup again\n");
     console_puts("  whoami      - show the current user\n");
     console_puts("  record <s> <FILE.WAV> - record from the sound card input (root)\n");
-    console_puts("  dictate [s]          - speak into the microphone, get the text\n");
     console_puts("  hda [all|level]      - how the sound card is wired; level: record 2 s and show how loud\n");
     console_puts("  hda out [PIN]        - play a 1 s tone through the speaker (or a pin); hda stop silences it\n");
     console_puts("  hda gain DB          - DAC gain in dB (pin stays 0 dB); hda test runs the full audio check\n");
-    console_puts("  scribe <FILE.WAV>    - speech to text from a WAV file\n");
-    console_puts("  ask <words>          - what a voice command (Alt+Space) would do\n");
     console_puts("  usbdisk     - show a USB storage disk and its first sector\n");
     console_puts("  usbmount    - use the FAT32 file system on the USB disk\n");
     console_puts("  fsck        - free clusters that no file uses (after a crash)\n");
@@ -431,6 +443,65 @@ static void cmd_help(void){
     console_puts("  adduser <n> - add an account (root)\n");
     console_puts("  passwd [n]  - change a password\n");
     console_puts("  chmod <m> <f> - change a file mode (octal)\n");
+    console_puts("  cam [capture] - USB camera (UVC) status; capture one gray frame to CAM1.PGM\n");
+}
+
+/* cam [capture]: UVC camera status, or grab one grayscale frame. */
+static void cmd_cam(const char *arg){
+    if(!uvc_present()){
+        console_puts("cam: no UVC camera found (no USB video device was enumerated)\n");
+        return;
+    }
+    uvc_info_t info;
+    uvc_info_copy(&info);
+    if(arg && !strcmp(arg, "capture")){
+        u8 *gray = NULL;
+        u32 w = 0, h = 0;
+        int rc = uvc_capture_gray(&gray, &w, &h);
+        if(rc != 0 || !gray){
+            console_printf("cam: capture failed (%d%s)\n", rc, rc == -2 ? ", no frame streamed" : rc == -3 ? ", decode failed" : "");
+            return;
+        }
+        u32 sum = 0;
+        for(u32 i = 0; i < w * h; i++) sum += gray[i];
+        /* binary PGM (P5) so the frame is viewable/QR-decodable off-device */
+        char hdr[40];
+        int hl = 0;
+        const char *magic = "P5\n";
+        while(magic[hl]){ hdr[hl] = magic[hl]; hl++; }
+        u32 dims[2] = { w, h };
+        for(int di = 0; di < 2; di++){              /* decimal, no sprintf in kernel */
+            char num[12]; int nn = 0;
+            u32 v = dims[di];
+            if(!v) num[nn++] = '0';
+            char rev[12]; int rn = 0;
+            while(v){ rev[rn++] = (char)('0' + v % 10); v /= 10; }
+            while(rn) num[nn++] = rev[--rn];
+            for(int k = 0; k < nn; k++) hdr[hl++] = num[k];
+            hdr[hl++] = di ? '\n' : ' ';
+        }
+        const char *tail = "255\n";
+        for(int k = 0; tail[k]; k++) hdr[hl++] = tail[k];
+        u8 *pgm = kmalloc((usize)hl + w * h);
+        if(pgm){
+            memcpy(pgm, hdr, hl);
+            memcpy(pgm + hl, gray, w * h);
+            int wr = fat32_write_file("CAM1.PGM", pgm, hl + w * h);
+            kfree(pgm);
+            console_printf("cam: %ux%u gray, checksum %u, saved CAM1.PGM (%s)\n", w, h, sum,
+                           wr == 0 ? "ok" : "write failed");
+        } else {
+            console_printf("cam: %ux%u gray, checksum %u (no memory to save)\n", w, h, sum);
+        }
+        kfree(gray);
+        return;
+    }
+    console_printf("cam: UVC camera %04x:%04x at xHCI slot %d\n", info.vid, info.pid, uvc_slot());
+    for(int i = 0; i < info.n_frames; i++){
+        const uvc_frame_desc_t *f = &info.frames[i];
+        console_printf("  fmt %u frame %u: %ux%u\n", f->format_index, f->frame_index, f->w, f->h);
+    }
+    console_puts("cam capture - grab one frame\n");
 }
 
 static void cmd_ls(const char *arg){
@@ -462,6 +533,87 @@ static void cmd_diskcat(const char *arg){
     if(sz>0 && buf[sz-1]!='\n') console_putc('\n');
 }
 
+/* grep [-i] <pattern> [file]: print lines containing pattern. With no file,
+   search every text file in the FAT32 root (.ADP packages skipped). */
+static char grep_pat[64];
+static int grep_plen, grep_ci, grep_hits, grep_files;
+static int grep_match(const char *line, int len){
+    if(grep_plen==0) return 0;
+    for(int i=0;i+grep_plen<=len;i++){
+        int ok=1;
+        for(int j=0;j<grep_plen;j++){
+            char a=line[i+j], b=grep_pat[j];
+            if(grep_ci){ if(a>='a'&&a<='z') a-=32; if(b>='a'&&b<='z') b-=32; }
+            if(a!=b){ ok=0; break; }
+        }
+        if(ok) return 1;
+    }
+    return 0;
+}
+static void grep_buf(const char *name, const char *buf, u32 sz, int show_name){
+    static char line[512];
+    u32 pos=0; u32 lno=0;
+    while(pos<=sz){
+        u32 start=pos;
+        while(pos<sz && buf[pos]!='\n') pos++;
+        u32 len=pos-start;
+        if(len>0 && buf[start+len-1]=='\r') len--;
+        lno++;
+        if(grep_match(buf+start,(int)len)){
+            u32 cp=len<510?len:510; int k=0;
+            for(;k<(int)cp;k++) line[k]=buf[start+k];
+            line[k]=0;
+            if(show_name) console_printf("%s:%u:%s\n", name, lno, line);
+            else console_printf("%u:%s\n", lno, line);
+            grep_hits++;
+        }
+        if(pos>=sz) break;
+        pos++; /* skip \n */
+    }
+}
+static void grep_file_cb(const char *name, int is_dir, u32 size){
+    (void)size;
+    if(is_dir) return;
+    int nl=0; while(name[nl]) nl++;
+    if(nl>=4 && name[nl-4]=='.' && upper((unsigned char)name[nl-3])=='A' && upper((unsigned char)name[nl-2])=='D' && upper((unsigned char)name[nl-1])=='P') return;
+    static char buf[65536];
+    u32 sz=0;
+    if(fat32_read_file(name, buf, sizeof(buf)-1, &sz)!=0) return;
+    grep_files++;
+    grep_buf(name, buf, sz, 1);
+}
+static void cmd_grep(const char *arg){
+    const char *a = arg ? arg : "";
+    while(*a==' ') a++;
+    grep_ci=0;
+    if(a[0]=='-' && a[1]=='i' && (a[2]==' '||a[2]=='\t')){ grep_ci=1; a+=2; while(*a==' ') a++; }
+    int plen=0;
+    while(a[plen] && a[plen]!=' ' && a[plen]!='\t' && plen<63){ grep_pat[plen]=a[plen]; plen++; }
+    grep_pat[plen]=0; grep_plen=plen;
+    if(plen==0){ console_puts("usage: grep [-i] <pattern> [file]\n"); return; }
+    const char *f=a+plen;
+    while(*f==' '||*f=='\t') f++;
+    grep_hits=0; grep_files=0;
+    if(*f){
+        /* one file, like diskcat: FAT names are upper-case 8.3 */
+        char fn[16]; int fl=0;
+        while(f[fl] && f[fl]!=' ' && f[fl]!='\t' && fl<15){ fn[fl]=f[fl]; fl++; }
+        fn[fl]=0;
+        char up[16]; int k=0;
+        while(fn[k] && k<15){ char c=fn[k]; up[k]=(c>='a'&&c<='z')?(char)(c-32):c; k++; }
+        up[k]=0;
+        if(!auth_may(up, 0)){ console_puts("permission denied\n"); return; }
+        static char buf[65536];
+        u32 sz=0;
+        if(fat32_read_file(up, buf, sizeof(buf)-1, &sz)!=0){ console_puts("not found\n"); return; }
+        grep_files=1;
+        grep_buf(up, buf, sz, 0);
+    } else {
+        if(fat32_list_root(grep_file_cb)!=0){ console_puts("no FAT32 disk mounted\n"); return; }
+    }
+    console_printf("(%d match(es) in %d file(s))\n", grep_hits, grep_files);
+}
+
 static void cmd_cat(const char *arg){
     if(!arg || !*arg){ console_puts("usage: cat <file>\n"); return; }
     vfs_node_t *n = vfs_lookup(arg);
@@ -476,55 +628,6 @@ static void cmd_cat(const char *arg){
         console_puts(buf);
         off += r;
     }
-}
-
-static void cmd_scribe(const char *arg){
-    if(!arg || !*arg){ console_puts("usage: scribe <file.wav>   (speech to text)\n"); return; }
-    u64 off = 0;
-    u8 *buf;
-    vfs_node_t *n = vfs_lookup(arg);
-    if(n && !n->is_dir){
-        if(n->size > 16u * 1024 * 1024){ console_puts("file too big\n"); return; }
-        buf = kmalloc(n->size + 1);
-        if(!buf){ console_puts("out of memory\n"); return; }
-        while(off < n->size){ int r = vfs_read(n, off, n->size - off, buf + off); if(r <= 0) break; off += r; }
-    } else {                                     /* a file on the FAT disk: "LS0.WAV", "DIR/A.WAV" */
-        char up[64]; int k = 0;
-        while(arg[k] && k < 63){ char c = arg[k]; up[k] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c; k++; }
-        up[k] = 0;
-        if(!auth_may(up, 0)){ console_puts("permission denied\n"); return; }
-        u32 cap = 16u * 1024 * 1024, sz = 0;
-        buf = kmalloc(cap);
-        if(!buf){ console_puts("out of memory\n"); return; }
-        if(fat32_read_path(up, buf, cap, &sz) != 0){ kfree(buf); console_puts("not found\n"); return; }
-        off = sz;
-    }
-    static char text[4096];
-    console_puts("transcribing...\n");
-    u64 t0 = timer_ticks();
-    int r = scribe_transcribe_wav(buf, (u32)off, text, sizeof text);
-    kfree(buf);
-    if(r < 0){ console_printf("scribe: %s\n", text); return; }
-    const volatile scribe_hdr_t *h = scribe_header();
-    console_printf("%s\n[%u frames, %u tokens, mel %u ms, encoder %u ms, decoder %u ms, total %llu ms]\n", text,
-        h->enc_frames, h->tokens, h->mel_us / 1000, h->enc_us / 1000, h->dec_us / 1000, (unsigned long long)(timer_ticks() - t0) * 10);
-}
-
-/* ask TEXT: what a voice command would do with these words (Needle in Scribe; nothing runs) */
-static void cmd_ask(const char *arg){
-    if(!arg || !*arg){ console_puts("usage: ask <words>   e.g. ask open notes\n"); return; }
-    static char why[160];
-    console_puts("thinking...\n");
-    u64 t0 = timer_ticks();
-    if(scribe_submit_ask(arg, why, sizeof why) != 0){ console_printf("ask: %s\n", why); return; }
-    int r;
-    while((r = scribe_poll(why, sizeof why)) == -2) proc_yield();
-    static scribe_cmd_t c;
-    scribe_command_result(&c);
-    if(c.withheld < 0){ console_puts("ask: the model did not load\n"); return; }
-    console_printf("calls: %s\nreasoning: %s\nconfidence %u%%, withheld %d, needle %u ms (load %u ms), total %llu ms\n",
-        c.calls[0] ? c.calls : "[]", c.reasoning, (u32)(c.confidence * 100), c.withheld, c.needle_ms, c.load_ms,
-        (unsigned long long)(timer_ticks() - t0) * 10);
 }
 
 /* hda [all|level]: how the sound card's codec is wired; "level" records 2 seconds and prints how loud it was */
@@ -616,47 +719,6 @@ static void cmd_hda(const char *argin){
     }
     else console_printf("hda: I do not know \"%s\". Use:  hda   |   hda all   |   hda level   |   hda out [pin]   |   hda stop   |   hda gain DB   |   hda test\n", arg);
 }
-
-/* dictate [SECONDS]: records from the microphone and prints what was said */
-static void cmd_dictate(const char *arg){
-    int secs = 0;
-    for(const char *c = arg ? arg : ""; *c >= '0' && *c <= '9'; c++) secs = secs * 10 + (*c - '0');
-    if(!secs) secs = 5;
-    if(secs > 30){ console_puts("usage: dictate [1-30 seconds]\n"); return; }
-    if(!hda_mic_present()){ console_puts("dictate: no microphone (no sound card with an input)\n"); return; }
-    u32 want = (u32)secs * 48000u;
-    int16_t *st = kmalloc((u64)want * 4);
-    float *mono = kmalloc((u64)want / 3 * 4 + 16);
-    if(!st || !mono){ console_puts("dictate: out of memory\n"); if(st) kfree(st); if(mono) kfree(mono); return; }
-    if(hda_capture_start() != 0){ console_puts("dictate: the microphone did not start\n"); kfree(st); kfree(mono); return; }
-    console_printf("listening for %d s... (any key stops early)\n", secs);
-    u32 n = 0; u64 until = timer_ticks() + (u64)secs * 100 + 100; int last_sec = -1;
-    while(n < want && timer_ticks() < until){
-        n += hda_capture_read(st + n * 2, want - n);
-        if(keyboard_getchar() != -1) break;
-        int sec = (int)(n / 48000);
-        if(sec != last_sec){ last_sec = sec; console_putc('.'); }
-        timer_sleep(10);
-    }
-    hda_capture_stop();
-    console_putc('\n');
-    /* 48 kHz stereo -> 16 kHz mono: average each 3 frames (a box low-pass, enough for speech) */
-    u32 m = n / 3; int peak = 0;
-    for(u32 i = 0; i < m; i++){
-        int acc = 0;
-        for(int k = 0; k < 3; k++){ int l = st[(i*3+k)*2], r = st[(i*3+k)*2+1]; acc += l + r; int a = l < 0 ? -l : l; if(a > peak) peak = a; }
-        mono[i] = (float)acc / (6.0f * 32768.0f);
-    }
-    kfree(st);
-    console_printf("heard %u.%u s, peak level %d of 32767\n", n / 48000, n % 48000 / 4800, peak);
-    if(peak < 300){ console_puts("only silence: is the microphone connected and unmuted?\n"); kfree(mono); return; }
-    static char text[4096];
-    int r = scribe_transcribe(mono, m, text, sizeof text);
-    kfree(mono);
-    if(r < 0){ console_printf("dictate: %s\n", text); return; }
-    console_printf("> %s\n", r ? text : "(no speech)");
-}
-
 
 /* ---- wifi: the Wi-Fi card from the shell ---- */
 /* splits "word", "two words" and word into up to max pieces, in place */
@@ -803,6 +865,33 @@ static void cmd_wifi(char *arg){
 
 /* Runs the text shell until a VT switch is requested. Returns that VT (1..9). */
 /* Runs one command line (the shell's own loop, and the debug bridge, use it). The line is edited in place. */
+/* Foreground wait that keeps the shell responsive while a child runs:
+ * Ctrl+C signals it (SIGINT, then SIGKILL), and Ctrl+Alt+N detaches it
+ * and switches VT (shell_run consumes fg_vt_switch and returns the VT
+ * to the main loop; the child keeps running and is reaped on exit).
+ * Returns the exit code, or -2 when detached for a VT switch. */
+static int fg_vt_switch;
+static int wait_fg(int pid){
+    int nint = 0;
+    for(;;){
+        int code = proc_try_wait(pid);
+        if(code != -1) return code;          /* >= 0 exit code, -2 gone */
+        if(keyboard_peek_requested_vt() != -1){
+            proc_detach(pid);
+            fg_vt_switch = 1;
+            console_printf("\n[fg %d detached, still running]\n", pid);
+            return -2;
+        }
+        if(keyboard_peek_char() == 3){       /* Ctrl+C queued by the driver */
+            (void)keyboard_getchar();
+            nint++;
+            proc_signal(pid, nint > 1 ? SIGKILL : SIGINT);
+            console_puts("^C\n");
+        }
+        proc_yield();
+    }
+}
+
 void shell_exec(char *line){
     char *cmd = line;
     while(*cmd==' ') cmd++;
@@ -815,11 +904,9 @@ void shell_exec(char *line){
         if(strcmp(cmd,"help")==0) cmd_help();
         else if(strcmp(cmd,"ls")==0) cmd_ls(arg);
         else if(strcmp(cmd,"cat")==0) cmd_cat(arg);
-        else if(strcmp(cmd,"scribe")==0) cmd_scribe(arg);
-        else if(strcmp(cmd,"dictate")==0) cmd_dictate(arg);
         else if(strcmp(cmd,"hda")==0) cmd_hda(arg);
-        else if(strcmp(cmd,"ask")==0) cmd_ask(arg);
         else if(strcmp(cmd,"screen")==0) cmd_screen(arg);
+        else if(strcmp(cmd,"sbb")==0) cmd_sbb(arg);
         else if(strcmp(cmd,"echo")==0) console_printf("%s\n", arg);
         else if(strcmp(cmd,"pwd")==0) console_puts("/\n");
         else if(strcmp(cmd,"cpus")==0){
@@ -870,6 +957,11 @@ void shell_exec(char *line){
         }
         else if(strcmp(cmd,"free")==0) console_printf("total pages: %llu free: %llu\n",
             (unsigned long long)pmm_total_pages(), (unsigned long long)pmm_free_pages());
+        else if(strcmp(cmd,"tmp")==0){ u64 q=0,u=0; vfs_tmp_stats(&q,&u);
+            console_printf("/tmp: %llu MB used of %llu MB (a quarter of the detected RAM, in memory only)\n",
+                (unsigned long long)(u/1048576), (unsigned long long)(q/1048576)); }
+        else if(strcmp(cmd,"update")==0){ extern int update_cmd(const char *a); update_cmd(arg); }
+        else if(strcmp(cmd,"cam")==0) cmd_cam(arg);
         else if(strcmp(cmd,"hw")==0){
             /* the boot guard: which hardware started, which was left out, and why */
             if(strcmp(arg,"retry")==0){
@@ -901,6 +993,7 @@ void shell_exec(char *line){
         else if(strcmp(cmd,"uname")==0) console_puts("am-droid " AMDROID_VERSION " x86_64\n");
         else if(strcmp(cmd,"diskls")==0) cmd_diskls(arg);
         else if(strcmp(cmd,"diskcat")==0) cmd_diskcat(arg);
+        else if(strcmp(cmd,"grep")==0) cmd_grep(arg);
         else if(strcmp(cmd,"ext2ls")==0){
             if(!ext2_mounted()) console_puts("no ext2 disk (attach one as the secondary IDE drive)\n");
             else if(ext2_list(arg && *arg ? arg : "/", show_ext2) != 0) console_puts("not a directory\n");
@@ -1417,6 +1510,16 @@ void shell_exec(char *line){
                     if(clock_sync() != 0) console_printf("date: no answer: %s\n", clock_why());
                 }
             }
+            if(strcmp(sub, "tz") == 0){
+                char w[12]; take_word(&q, w, sizeof w);
+                int sign = 1; const char *p = w;
+                if(*p == '-'){ sign = -1; p++; } else if(*p == '+') p++;
+                int h = 0, m = 0;
+                while(*p >= '0' && *p <= '9'){ h = h * 10 + (*p++ - '0'); }
+                if(*p == ':'){ p++; while(*p >= '0' && *p <= '9'){ m = m * 10 + (*p++ - '0'); } }
+                if(h <= 14 && m <= 59){ clock_set_tz(sign * (h * 3600 + m * 60)); console_printf("time zone set to UTC%+d:%02d\n", sign * h, m); }
+                else console_puts("usage: date tz +2 (or -5:30)\n");
+            }
             rtc_time_t t; rtc_read(&t);
             console_printf("%u-%02u-%02u %02u:%02u:%02u UTC (the BIOS clock)\n", t.year, t.month, t.day, t.hour, t.min, t.sec);
             if(clock_synced()){
@@ -1425,6 +1528,10 @@ void shell_exec(char *line){
                 char off[48];
                 clock_off_text(off, sizeof off);
                 console_printf("%04d-%02d-%02d %02d:%02d:%02d UTC the real time (%s)\n", y, mo, d, h, mi, sc, clock_server());
+                { rtc_time_t dt; clock_display_time(&dt);
+                  int tz = clock_tz_seconds(); int atz = tz < 0 ? -tz : tz;
+                  console_printf("%04d-%02d-%02d %02d:%02d:%02d shown on the desktop clock (UTC%c%d:%02d, TZ.CFG)\n",
+                      dt.year, dt.month, dt.day, dt.hour, dt.min, dt.sec, tz < 0 ? '-' : '+', atz / 3600, (atz % 3600) / 60); }
                 console_printf("the BIOS clock is %s\n", off);
             }
             else if(strcmp(sub, "sync") != 0) console_puts("(date sync asks a time server for the real time)\n");
@@ -1473,6 +1580,137 @@ void shell_exec(char *line){
                 }
             }
         }
+        else if(strcmp(cmd,"runlinux")==0){
+            /* runlinux FILE [args...] : run a static Linux x86-64 ELF through
+             * the Linux syscall ABI (src/kernel/linux_abi.c) */
+            static char lbuf[256];
+            static char *largv[9];
+            int largc = 0, background = 0;
+            if(!arg || !*arg){ console_puts("usage: runlinux <file> [args...] [&]\n"); }
+            else {
+                int n = 0;
+                while(arg[n] && n < 255){ lbuf[n] = arg[n]; n++; }
+                lbuf[n] = 0;
+                char *q = lbuf;
+                while(*q){
+                    while(*q == ' ') *q++ = 0;
+                    if(!*q) break;
+                    if(*q == '&' && q[1] == 0){ background = 1; *q = 0; break; }
+                    if(largc < 8) largv[largc++] = q;
+                    while(*q && *q != ' ') q++;
+                }
+                if(largc == 0) console_puts("usage: runlinux <file> [args...] [&]\n");
+                else {
+                    largv[largc] = 0;
+                    /* multicall binaries (busybox): runlinux F.ELF <applet>...
+                     * dispatches argv[0]=<applet> */
+                    int pid;
+                    if(largc >= 2 && strstr(largv[0], "BUSYBOX")){
+                        static char applet[32];
+                        int an = 0;
+                        while(largv[1][an] && an < 31){ applet[an] = largv[1][an]; an++; }
+                        applet[an] = 0;
+                        char *a2[16];
+                        int na = 0;
+                        a2[na++] = applet;
+                        for(int i = 2; i < largc && na < 15; i++) a2[na++] = largv[i];
+                        pid = elf_spawn_linux(largv[0], na, a2);
+                    } else {
+                        pid = elf_spawn_linux(largv[0], largc, largv);
+                    }
+                    if(pid < 0) console_puts("runlinux: could not start\n");
+                    else if(background){ proc_detach(pid); console_printf("[%d] started %s (linux)\n", pid, largv[0]); }
+                    else {
+                        int code = wait_fg(pid);
+                        if(code == -2) console_printf("[elf] %s detached\n", largv[0]);
+                        else console_printf("[elf] %s exited with %d\n", largv[0], code);
+                    }
+                }
+            }
+        }
+        else if(strcmp(cmd,"fcc")==0){
+            /* fcc [args...]: the FUSS C Compiler — TinyCC (/FCC/TCC) against the
+             * on-disk sysroot in /FCC. -x c is forced because FAT names are
+             * upper-case (TCC would read .C as C++); -static because there is
+             * no dynamic loader. Paths have no leading slash (FAT 8.3 rules). */
+            static char lbuf[512];
+            static char *largv[28];
+            int largc = 0;
+            largv[largc++] = "FCC/TCC";
+            largv[largc++] = "-IFCC/INC";
+            largv[largc++] = "-BFCC/LIB";
+            largv[largc++] = "-LFCC/LIB";
+            largv[largc++] = "-static";
+            largv[largc++] = "-x";
+            largv[largc++] = "c";
+            if(!arg || !*arg){ console_puts("usage: fcc <file.c> [-o out] [flags...]\n"); }
+            else {
+                int n = 0;
+                while(arg[n] && n < 511){ lbuf[n] = arg[n]; n++; }
+                lbuf[n] = 0;
+                char *q = lbuf;
+                while(*q){
+                    while(*q == ' ') *q++ = 0;
+                    if(!*q) break;
+                    if(largc < 27) largv[largc++] = q;
+                    while(*q && *q != ' ') q++;
+                }
+                largv[largc] = 0;
+                int pid = elf_spawn_linux("FCC/TCC", largc, largv);
+                if(pid < 0) console_puts("fcc: could not start FCC/TCC (sysroot installed in /FCC?)\n");
+                else {
+                    int code = wait_fg(pid);
+                    if(code == -2) console_puts("[fcc] detached (still running)\n");
+                    else console_printf("[fcc] exited with %d\n", code);
+                    if(code == 0){
+                        /* -o OUT rule: OUT (no extension) is the main binary;
+                           an OUT.ELF copy sits next to it. Existing ".ELF"
+                           suffix needs no copy; any other extension is
+                           replaced by .ELF for the copy. */
+                        const char *outname = 0;
+                        for(int i = 1; i < largc; i++){
+                            if(strcmp(largv[i], "-o") == 0 && i + 1 < largc) outname = largv[i + 1];
+                            else if(largv[i][0] == '-' && largv[i][1] == 'o' && largv[i][2]) outname = largv[i] + 2;
+                        }
+                        if(outname && *outname){
+                            char up[96]; char elf[96];
+                            u32 m = 0;
+                            while(outname[m] && m < sizeof up - 1){
+                                char c = outname[m];
+                                up[m] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+                                m++;
+                            }
+                            up[m] = 0;
+                            const char *base = strrchr(up, '/');
+                            base = base ? base + 1 : up;
+                            const char *dot = strrchr(base, '.');
+                            u32 bl = dot ? (u32)(dot - up) : m;
+                            if(bl + 5 < sizeof elf){
+                                memcpy(elf, up, bl);
+                                strcpy(elf + bl, ".ELF");
+                                if(strcmp(elf, up) != 0){
+                                    u32 sz = 0;
+                                    if(fat32_read_path(up, NULL, 0, &sz) == 0 && sz > 0 && sz <= 64u * 1024 * 1024){
+                                        u8 *buf = kmalloc(sz);
+                                        if(buf && fat32_read_path(up, buf, sz, &sz) == 0 && fat32_write_path(elf, buf, sz) == 0)
+                                            console_printf("[fcc] wrote %s and %s\n", up, elf);
+                                        else
+                                            console_printf("[fcc] wrote %s (could not copy %s)\n", up, elf);
+                                        if(buf) kfree(buf);
+                                    } else {
+                                        console_printf("[fcc] wrote %s (could not copy %s)\n", up, elf);
+                                    }
+                                } else {
+                                    console_printf("[fcc] wrote %s\n", up);
+                                }
+                            } else {
+                                console_printf("[fcc] wrote %s\n", up);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         else if(strcmp(cmd,"userdemo")==0){
             userdemo_run();
         }
@@ -1499,6 +1737,30 @@ void shell_exec(char *line){
         else if(strcmp(cmd,"fuss")==0){
             if(!arg || !*arg) console_puts("usage: fuss <file.fas>\n");
             else fuss_run_file(arg);
+        }
+        else if(strcmp(cmd,"apps")==0){
+            /* installed Fuss apps live in /APPS/<ID>/MAIN.FAS; binaries too */
+            console_puts("installed apps in /APPS (launch one with: open <id>):\n");
+            if(fat32_list_path("APPS", diskls_cb) != 0) console_puts("(none / no /APPS directory)\n");
+        }
+        else if(strcmp(cmd,"open")==0){
+            /* same launch path as the desktop icon: APPS/<ID>/MAIN.FAS via fuss */
+            static char opath[80];
+            if(!arg || !*arg){ console_puts("usage: open <app-id>   (see: apps)\n"); }
+            else {
+                const char *pre = "APPS/";
+                const char *suf = "/MAIN.FAS";
+                size_t n = 0;
+                for(const char *p = pre; *p && n < sizeof opath - 1; p++) opath[n++] = *p;
+                for(const char *p = arg; *p && *p != ' ' && n < sizeof opath - 1; p++)
+                    opath[n++] = (*p >= 'a' && *p <= 'z') ? (char)(*p - 32) : *p;
+                for(const char *p = suf; *p && n < sizeof opath - 1; p++) opath[n++] = *p;
+                opath[n] = 0;
+                u32 sz = 0;
+                if(fat32_read_path(opath, NULL, 0, &sz) != 0)
+                    console_printf("open: no such app '%s' (try: apps)\n", arg);
+                else fuss_run_file(opath);
+            }
         }
         else if(strcmp(cmd,"gui")==0){
             int vt = gui_run();
@@ -1530,5 +1792,10 @@ int shell_run(void){
         int rv = keyboard_get_requested_vt();
         if(rv != -1) return rv;
         shell_exec(linebuf);
+        if(fg_vt_switch){                    /* fg child detached for a VT switch */
+            fg_vt_switch = 0;
+            int rv2 = keyboard_get_requested_vt();
+            if(rv2 != -1) return rv2;
+        }
     }
 }

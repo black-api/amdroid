@@ -14,6 +14,7 @@
  * rules that could match it. */
 #include "amdroid/web.h"
 #include "amdroid/heap.h"
+#include "amdroid/timer.h"
 #include "web_internal.h"
 #include "string.h"
 
@@ -53,6 +54,8 @@ static char *ar_str(arena_t *a, const char *s, u32 n){
 static arena_t rarena;          /* rules: selectors, declarations, copies of their text */
 static arena_t qarena;          /* css_matches: the selector being asked about */
 static arena_t parena;          /* strings styles point to during one styling pass (grid areas) */
+static int nkanims;               /* @keyframes registry count (defined with the registry below) */
+static int anim_any;              /* set by css_anim_apply while anything runs; cleared in css_prepare */
 static arena_t *cur_arena = &rarena;
 
 /* ================= small helpers ================= */
@@ -591,7 +594,10 @@ enum {
     PR_MARGIN_INLINE, PR_MARGIN_BLOCK, PR_PADDING_INLINE, PR_PADDING_BLOCK,
     PR_POSITION, PR_FLOAT, PR_OPACITY, PR_CLIP, PR_CLIPPATH, PR_TOP, PR_RIGHT, PR_BOTTOM, PR_LEFT, PR_INSET,
     PR_TRANSFORM, PR_CONTENT_VIS, PR_MASK, PR_GRIDROW, PR_GRIDAREAS, PR_GRIDCOLSTART, PR_GRIDCOLEND,
-    PR_BGPOS, PR_BGSIZE, PR_BGREPEAT, PR_CONTENT, PR_CLEAR, PR_ALIGNITEMS, PR_ALIGNSELF, PR_ORDER, PR_PLACEITEMS
+    PR_BGPOS, PR_BGSIZE, PR_BGREPEAT, PR_CONTENT, PR_CLEAR, PR_ALIGNITEMS, PR_ALIGNSELF, PR_ORDER, PR_PLACEITEMS,
+    PR_RADIUS, PR_SHADOW, PR_ASPECT, PR_OBJFIT,
+    PR_ZINDEX, PR_TRANSITION, PR_TRDUR, PR_TRPROP, PR_TRTIMING,
+    PR_ANIMATION, PR_ANIMNAME, PR_ANIMDUR, PR_ANIMDELAY, PR_ANIMITERS, PR_ANIMTIMING
 };
 static const struct { const char *name; u8 id; } props[] = {
     { "color", PR_COLOR }, { "background", PR_BG }, { "background-color", PR_BGCOLOR },
@@ -640,6 +646,14 @@ static const struct { const char *name; u8 id; } props[] = {
     { "content-visibility", PR_CONTENT_VIS }, { "content", PR_CONTENT }, { "clear", PR_CLEAR },
     { "align-items", PR_ALIGNITEMS }, { "align-self", PR_ALIGNSELF }, { "order", PR_ORDER }, { "place-items", PR_PLACEITEMS },
     { "place-self", PR_ALIGNSELF }, { "mask", PR_MASK }, { "mask-image", PR_MASK },
+    { "border-radius", PR_RADIUS }, { "box-shadow", PR_SHADOW },
+    { "aspect-ratio", PR_ASPECT }, { "object-fit", PR_OBJFIT },
+    { "z-index", PR_ZINDEX },
+    { "transition", PR_TRANSITION }, { "transition-duration", PR_TRDUR },
+    { "transition-property", PR_TRPROP }, { "transition-timing-function", PR_TRTIMING },
+    { "animation", PR_ANIMATION }, { "animation-name", PR_ANIMNAME },
+    { "animation-duration", PR_ANIMDUR }, { "animation-delay", PR_ANIMDELAY },
+    { "animation-iteration-count", PR_ANIMITERS }, { "animation-timing-function", PR_ANIMTIMING },
 };
 static u8 prop_id(const char *s, u32 n){
     char b[40];
@@ -732,6 +746,7 @@ void css_reset(void){
     bucket_start = bucket_rules = univ_rules = NULL; nuniv = 0;
     cur_media = 0;
     built_any = 0;
+    nkanims = 0; anim_any = 0;
 }
 
 static u32 rule_key(const compound_t *c, int *kind){
@@ -1099,6 +1114,316 @@ static void add_nested(const char *sel, u32 sn, const char *body, u32 bn, int de
     kfree(decls);
 }
 
+typedef struct { int px, pct, vw; int ok; } len_t;
+
+static int num_milli(const char *v, u32 n, u32 *i, int *out);
+static int parse_color(const char *v, u32 n, u32 *out, u32 under);
+static int eval_len(const char *v, u32 n, int base, len_t *out);
+static int words(const char *v, u32 n, const char **w, u32 *wl, int max);
+
+/* ================= @keyframes + the animation/transition runtime =================
+ * Keyframes are registered at sheet parse time (name -> frames, decls pointing into the
+ * sheet text). css_anim_apply (called after css_apply for every node) overrides the
+ * animatable subset of the style from the running animation, or from a transition when
+ * the computed target changed. Both backends tick through anim_tick(). */
+#define KF_MAX_ANIMS 48
+#define KF_MAX_FRAMES 20
+typedef struct { int pct10; const char *decls; u32 dlen; } kframe_t;
+typedef struct { char name[40]; kframe_t fr[KF_MAX_FRAMES]; int nfr; } kanim_t;
+static kanim_t kanims[KF_MAX_ANIMS];
+/* nkanims/anim_any are declared near the top of the file (css_reset is up there) */
+
+static kanim_t *kf_find(const char *name, int create){
+    for(int i = 0; i < nkanims; i++) if(strcmp(kanims[i].name, name) == 0) return &kanims[i];
+    if(!create || nkanims >= KF_MAX_ANIMS) return NULL;
+    kanim_t *a = &kanims[nkanims++];
+    memset(a, 0, sizeof *a);
+    int k = 0; while(name[k] && k < 39){ a->name[k] = name[k]; k++; }
+    a->name[k] = 0;
+    return a;
+}
+
+static void kf_parse(const char *prelude, u32 plen, const char *body, u32 blen){
+    char name[40]; int nk = 0;
+    u32 i = 0;
+    while(i < plen && prelude[i] != ' ') i++;
+    while(i < plen && prelude[i] == ' ') i++;
+    while(i < plen && prelude[i] != ' ' && nk < 39) name[nk++] = (char)c_lower(prelude[i++]);
+    name[nk] = 0;
+    if(!nk) return;
+    kanim_t *a = kf_find(name, 1);
+    if(!a) return;
+    u32 p = 0;
+    while(p < blen){
+        while(p < blen && (c_ws(body[p]) || body[p] == ';')) p++;
+        if(p >= blen) break;
+        u32 ss = p;
+        while(p < blen && body[p] != '{') p++;
+        if(p >= blen) break;
+        u32 se = p;
+        u32 close = skip_block(body, blen, p);
+        u32 ds = p + 1, de = close > ds ? close - 1 : ds;
+        p = close;
+        u32 q = ss;
+        while(q < se){
+            while(q < se && (c_ws(body[q]) || body[q] == ',')) q++;
+            u32 b = q;
+            while(q < se && body[q] != ',') q++;
+            u32 e = q; while(e > b && c_ws(body[e - 1])) e--; while(b < e && c_ws(body[b])) b++;
+            if(b >= e) continue;
+            int pct10 = -1;
+            if(e - b == 4 && starts_n(body + b, e - b, "from")) pct10 = 0;
+            else if(e - b == 2 && starts_n(body + b, e - b, "to")) pct10 = 1000;
+            else if(body[e - 1] == '%'){
+                u32 si = 0; int m;
+                if(num_milli(body + b, e - b - 1, &si, &m)) pct10 = m / 100;
+            }
+            if(pct10 >= 0 && pct10 <= 1000 && a->nfr < KF_MAX_FRAMES)
+                a->fr[a->nfr++] = (kframe_t){ pct10, body + ds, de - ds };
+        }
+    }
+    for(int x = 1; x < a->nfr; x++){
+        kframe_t tmp = a->fr[x]; int y = x - 1;
+        while(y >= 0 && a->fr[y].pct10 > tmp.pct10){ a->fr[y + 1] = a->fr[y]; y--; }
+        a->fr[y + 1] = tmp;
+    }
+}
+
+static u64 anim_now_ms(void){ return timer_ticks() * 10; }   /* the tick is 100 Hz */
+
+static int ease_px(u8 timing, int t){          /* t and result: 0..1000 */
+    if(t <= 0) return 0;
+    if(t >= 1000) return 1000;
+    switch(timing){
+        case 0: return t;
+        case 2: return t * t / 1000;
+        case 3: return 1000 - (1000 - t) * (1000 - t) / 1000;
+        case 4: return (t / 125) * 125;         /* 8 steps */
+        case 1: default: return (int)((long long)t * t * (3000 - 2 * t) / 1000000);
+    }
+}
+
+static int lerp_i(int a, int b, int t){ return a + (int)((long long)(b - a) * t / 1000); }
+static u32 lerp_c(u32 a, u32 b, int t){
+    int r = lerp_i((int)(a >> 16 & 255), (int)(b >> 16 & 255), t);
+    int g = lerp_i((int)(a >> 8 & 255), (int)(b >> 8 & 255), t);
+    int bl = lerp_i((int)(a & 255), (int)(b & 255), t);
+    return (u32)((r << 16) | (g << 8) | (u32)bl);
+}
+
+static void aval_from_style(const wstyle_t *st, aval_t *o){
+    memset(o, 0, sizeof *o);
+    if(st->bg_set){ o->bg = st->bg; o->has_bg = 1; }
+    o->color = st->color; o->has_color = 1;
+    if(st->width > 0 && st->width_pct == 0){ o->w = st->width; o->has_w = 1; }
+    if(st->height > 0){ o->h = st->height; o->has_h = 1; }
+    if(st->tx || st->ty){ o->tx = st->tx; o->ty = st->ty; o->has_t = 1; }
+    o->alpha = st->alpha; o->has_alpha = 1;
+}
+
+/* Parses one keyframe's declarations into the animatable subset (px lengths only for
+ * width/height/translate; colours via parse_color over white). */
+static void aval_from_decls(const char *d, u32 n, aval_t *o, int base){
+    memset(o, 0, sizeof *o);
+    decl_t ds[24];
+    int cnt = split_decls(d, n, ds, 24);
+    for(int k = 0; k < cnt; k++){
+        const char *v = ds[k].v; u32 vl = ds[k].vl;
+        switch(ds[k].id){
+            case PR_BGCOLOR: case PR_BG: {
+                const char *w[6]; u32 wl[6];
+                int wc = words(v, vl, w, wl, 6);
+                for(int q = 0; q < wc; q++){
+                    u32 c;
+                    if(parse_color(w[q], wl[q], &c, 0xFFFFFF) && c < 0x1000000){ o->bg = c; o->has_bg = 1; break; }
+                }
+                break; }
+            case PR_COLOR: {
+                u32 c;
+                if(parse_color(v, vl, &c, 0xFFFFFF) && c < 0x1000000){ o->color = c; o->has_color = 1; }
+                break; }
+            case PR_WIDTH: {
+                len_t l;
+                if(eval_len(v, vl, base, &l) && l.pct == 0 && l.vw == 0){ o->w = l.px; o->has_w = 1; }
+                break; }
+            case PR_HEIGHT: {
+                len_t l;
+                if(eval_len(v, vl, base, &l) && l.pct == 0 && l.vw == 0){ o->h = l.px; o->has_h = 1; }
+                break; }
+            case PR_OPACITY: {
+                u32 i = 0; int m;
+                if(num_milli(v, vl, &i, &m)){
+                    int pct = i < vl && v[i] == '%';
+                    long long a = pct ? (long long)m * 255 / 100000 : (long long)m * 255 / 1000;
+                    if(a < 0) a = 0; if(a > 255) a = 255;
+                    o->alpha = (int)a; o->has_alpha = 1;
+                }
+                break; }
+            case PR_TRANSFORM: {
+                char buf[160]; u32 bl = vl < sizeof buf - 1 ? vl : sizeof buf - 1;
+                for(u32 i2 = 0; i2 < bl; i2++) buf[i2] = (char)c_lower(v[i2]);
+                buf[bl] = 0;
+                const char *p = buf;
+                const char *hit;
+                while((hit = strstr(p, "translate")) != NULL){
+                    const char *q = hit + 9;
+                    int mode = 3;
+                    if(*q == 'x'){ mode = 0; q++; }
+                    else if(*q == 'y'){ mode = 1; q++; }
+                    while(*q && *q != '(') q++;
+                    if(!*q) break;
+                    q++;
+                    int vals[2] = {0, 0}, got[2] = {0, 0};
+                    for(int a2 = 0; a2 < 2; a2++){
+                        while(*q == ' ' || *q == ',') q++;
+                        const char *s0 = q;
+                        while(*q && *q != ',' && *q != ')' && *q != ' ') q++;
+                        len_t l;
+                        if(q > s0 && eval_len(s0, (u32)(q - s0), base, &l) && l.pct == 0 && l.vw == 0){ vals[a2] = l.px; got[a2] = 1; }
+                        if(*q != ',') break;
+                    }
+                    if(mode != 1 && got[0]){ o->tx += vals[0]; o->has_t = 1; }
+                    if(mode == 1 && got[0]){ o->ty += vals[0]; o->has_t = 1; }
+                    if(mode == 3 && got[1]){ o->ty += vals[1]; o->has_t = 1; }
+                    p = q;
+                }
+                break; }
+            default: break;
+        }
+    }
+}
+
+/* Fill each side's missing properties from the other side (hold, don't jump, at segment ends). */
+static void aval_hold_pair(aval_t *a, aval_t *b){
+    if(!a->has_bg && b->has_bg){ a->bg = b->bg; a->has_bg = 1; }
+    if(!b->has_bg && a->has_bg){ b->bg = a->bg; b->has_bg = 1; }
+    if(!a->has_color && b->has_color){ a->color = b->color; a->has_color = 1; }
+    if(!b->has_color && a->has_color){ b->color = a->color; b->has_color = 1; }
+    if(!a->has_w && b->has_w){ a->w = b->w; a->has_w = 1; }
+    if(!b->has_w && a->has_w){ b->w = a->w; b->has_w = 1; }
+    if(!a->has_h && b->has_h){ a->h = b->h; a->has_h = 1; }
+    if(!b->has_h && a->has_h){ b->h = a->h; b->has_h = 1; }
+    if(!a->has_t && b->has_t){ a->tx = b->tx; a->ty = b->ty; a->has_t = 1; }
+    if(!b->has_t && a->has_t){ b->tx = a->tx; b->ty = a->ty; b->has_t = 1; }
+    if(!a->has_alpha && b->has_alpha){ a->alpha = b->alpha; a->has_alpha = 1; }
+    if(!b->has_alpha && a->has_alpha){ b->alpha = a->alpha; b->has_alpha = 1; }
+}
+
+/* Writes the interpolation (from -> to at eased t) into the style. prop 0 = every
+ * animatable property; otherwise only the one that PR id names. */
+static void aval_apply2(wstyle_t *st, const aval_t *from, const aval_t *to, int t, u8 prop){
+    if((prop == 0 || prop == PR_BG || prop == PR_BGCOLOR) && to->has_bg){
+        st->bg = from->has_bg ? lerp_c(from->bg, to->bg, t) : to->bg;
+        st->bg_set = 1; st->bg_img = 0; st->bg_idx = 0; st->bg_stand = 0;
+    }
+    if((prop == 0 || prop == PR_COLOR) && to->has_color)
+        st->color = from->has_color ? lerp_c(from->color, to->color, t) : to->color;
+    if((prop == 0 || prop == PR_WIDTH) && to->has_w){
+        st->width = from->has_w ? lerp_i(from->w, to->w, t) : to->w;
+        st->width_pct = st->width_vw = 0;
+    }
+    if((prop == 0 || prop == PR_HEIGHT) && to->has_h){
+        st->height = from->has_h ? lerp_i(from->h, to->h, t) : to->h;
+    }
+    if((prop == 0 || prop == PR_TRANSFORM) && to->has_t){
+        st->tx = from->has_t ? lerp_i(from->tx, to->tx, t) : to->tx;
+        st->ty = from->has_t ? lerp_i(from->ty, to->ty, t) : to->ty;
+        st->tx_pct = st->ty_pct = 0;
+    }
+    if((prop == 0 || prop == PR_OPACITY) && to->has_alpha){
+        int av = from->has_alpha ? lerp_i(from->alpha, to->alpha, t) : to->alpha;
+        if(av < 0) av = 0; if(av > 255) av = 255;
+        st->alpha = (u8)av;
+        st->opacity0 = av == 0;
+    }
+}
+
+static int aval_differs(const aval_t *a, const aval_t *b, u8 prop){
+    int d_bg = a->has_bg != b->has_bg || (a->has_bg && a->bg != b->bg);
+    int d_color = a->has_color != b->has_color || (a->has_color && a->color != b->color);
+    int d_w = a->has_w != b->has_w || (a->has_w && a->w != b->w);
+    int d_h = a->has_h != b->has_h || (a->has_h && a->h != b->h);
+    int d_t = a->has_t != b->has_t || (a->has_t && (a->tx != b->tx || a->ty != b->ty));
+    int d_a = a->has_alpha != b->has_alpha || (a->has_alpha && a->alpha != b->alpha);
+    switch(prop){
+        case PR_BGCOLOR: case PR_BG: return d_bg;
+        case PR_COLOR: return d_color;
+        case PR_WIDTH: return d_w;
+        case PR_HEIGHT: return d_h;
+        case PR_TRANSFORM: return d_t;
+        case PR_OPACITY: return d_a;
+        default: return d_bg || d_color || d_w || d_h || d_t || d_a;
+    }
+}
+
+void css_anim_apply(wnode_t *n){
+    if(n->text) return;
+    wstyle_t *st = &n->st;
+    if(st->display == W_NONE) return;
+    u64 now = anim_now_ms();
+    int have_anim = 0, animated = 0;
+    if(st->anim_name && st->anim_dur > 0){
+        kanim_t *a = kf_find(st->anim_name, 0);
+        if(a && a->nfr){
+            have_anim = 1;
+            if(strcmp(n->anim_seen, st->anim_name) != 0){
+                int k = 0; while(st->anim_name[k] && k < 39){ n->anim_seen[k] = st->anim_name[k]; k++; }
+                n->anim_seen[k] = 0;
+                n->anim_start = now;
+            }
+            u64 start = n->anim_start + st->anim_delay;
+            u64 elapsed = now >= start ? now - start : 0;
+            int done = 0, phase;
+            if(now < start) phase = 0;
+            else if(st->anim_iters > 0 && elapsed >= (u64)st->anim_dur * (u32)st->anim_iters){ phase = 1000; done = 1; }
+            else phase = (int)(elapsed % st->anim_dur) * 1000 / (int)st->anim_dur;
+            int i0 = 0;
+            while(i0 + 1 < a->nfr && a->fr[i0 + 1].pct10 <= phase) i0++;
+            int i1 = i0 + 1 < a->nfr ? i0 + 1 : i0;
+            int p0 = a->fr[i0].pct10, p1 = a->fr[i1].pct10;
+            int lt = p1 > p0 ? (phase - p0) * 1000 / (p1 - p0) : 0;
+            if(lt < 0) lt = 0; if(lt > 1000) lt = 1000;
+            aval_t a0, a1;
+            aval_from_decls(a->fr[i0].decls, a->fr[i0].dlen, &a0, st->size);
+            aval_from_decls(a->fr[i1].decls, a->fr[i1].dlen, &a1, st->size);
+            aval_hold_pair(&a0, &a1);
+            aval_apply2(st, &a0, &a1, ease_px(st->anim_timing, lt), 0);
+            animated = !done || now < start;
+        }
+    }
+    if(have_anim){
+        aval_t cur; aval_from_style(st, &cur);
+        n->pv = cur; n->pv_set = 1; n->tr_active = 0;
+    } else {
+        aval_t cur;
+        aval_from_style(st, &cur);
+        if(!n->pv_set){
+            n->pv = cur; n->pv_set = 1;
+        } else if(st->trans_dur > 0){
+            if(!n->tr_active && aval_differs(&n->pv, &cur, st->trans_prop)){
+                n->tr_from = n->pv; n->tr_to = cur;
+                n->tr_start = now; n->tr_dur = st->trans_dur; n->tr_timing = st->trans_timing;
+                n->tr_active = 1;
+            }
+            if(n->tr_active){
+                u64 el = now - n->tr_start;
+                int t = n->tr_dur ? (int)(el * 1000 / n->tr_dur) : 1000;
+                if(t >= 1000){
+                    aval_apply2(st, &n->tr_from, &n->tr_to, 1000, st->trans_prop);
+                    n->tr_active = 0;
+                } else {
+                    aval_apply2(st, &n->tr_from, &n->tr_to, ease_px(n->tr_timing, t), st->trans_prop);
+                    animated = 1;
+                }
+            }
+        }
+        n->pv = cur;
+    }
+    if(animated) anim_any = 1;
+}
+
+int anim_tick(void){ return anim_any || web_gif_animating(); }
+
 void css_add_sheet(const char *t, u32 len){
     u32 i = 0;
     while(i < len){
@@ -1119,7 +1444,9 @@ void css_add_sheet(const char *t, u32 len){
             u32 open = i;
             u32 close = skip_block(t, len, i);
             const char *at = t + a; u32 al = open - a;
-            if(starts_n(at, al, "@media")){
+            if(starts_n(at, al, "@keyframes") || starts_n(at, al, "@-webkit-keyframes") || starts_n(at, al, "@-moz-keyframes")){
+                kf_parse(at, al, t + open + 1, close - open - 2);
+            } else if(starts_n(at, al, "@media")){
                 u16 saved = cur_media;
                 cur_media = add_media(at + 6, al - 6);
                 css_add_sheet(t + open + 1, close - open - 2);
@@ -1424,7 +1751,7 @@ static int parse_color(const char *v, u32 n, u32 *out, u32 under){
 
 /* Lengths. A value is px (device) + tenths of a percent of the container + of the viewport. */
 static int root_size = CSSPX(16);          /* the font size of <html>, for rem */
-typedef struct { int px, pct, vw; int ok; } len_t;
+/* (len_t is defined up with the @keyframes forward declarations) */
 
 static int unit_px(int milli, const char *u, u32 ul, int base, int *px, int *pct, int *vw){
     /* milli: the number in thousandths */
@@ -1923,6 +2250,29 @@ static void bg_layer(wstyle_t *st, const char *raw, const char *v, u32 vl, int s
 #define VBUF 1024
 
 /* Applies one declaration. ps is the parent's style (for inherit), psize its font size. */
+/* "2s" / "200ms" / ".5s" -> milliseconds. v is one lowercased token. */
+static int parse_time_ms(const char *v, u32 n, u32 *out){
+    u32 i = 0; int m;
+    while(i < n && c_ws(v[i])) i++;
+    if(!num_milli(v, n, &i, &m)) return 0;
+    long long ms = (i + 1 < n && v[i] == 'm' && v[i + 1] == 's') ? m / 1000 : m;
+    if(ms < 0) ms = 0;
+    if(ms > 3600000) ms = 3600000;
+    *out = (u32)ms;
+    return 1;
+}
+static u8 timing_id(const char *v, u32 n){
+    if(starts_n(v, n, "linear")) return 0;
+    if(starts_n(v, n, "ease-in-out")) return 1;
+    if(starts_n(v, n, "ease-in")) return 2;
+    if(starts_n(v, n, "ease-out")) return 3;
+    if(starts_n(v, n, "steps")) return 4;
+    return 1;                    /* ease, cubic-bezier(...) and anything else: smoothstep */
+}
+static int is_timing_word(const char *v, u32 n){
+    return starts_n(v, n, "ease") || starts_n(v, n, "linear") || starts_n(v, n, "steps") || starts_n(v, n, "cubic-bezier");
+}
+
 static void apply_decl(wstyle_t *st, const wstyle_t *ps, int psize, const decl_t *d){
     char sub[VBUF];
     const char *raw = d->v; u32 rn = d->vl;
@@ -2210,6 +2560,161 @@ static void apply_decl(wstyle_t *st, const wstyle_t *ps, int psize, const decl_t
         break; }
     case PR_ROWGAP: { int px; if(parse_len(v, vl, base, &px)) st->rgap = px; break; }
     case PR_COLGAP: { int px; if(parse_len(v, vl, base, &px)) st->gap = px; break; }
+    case PR_RADIUS: {
+        /* one radius for all corners (per-corner lists and the elliptical '/' form are
+           reduced to the first value for now); '%' resolves against the box in layout */
+        u32 e = vl; const char *sl = strchr(v, '/'); if(sl) e = (u32)(sl - v);
+        const char *w[1]; u32 wl[1];
+        if(words(v, e, w, wl, 1)){
+            if(wl[0] && w[0][wl[0] - 1] == '%'){
+                int milli = 0; u32 i = 0;
+                if(num_milli(w[0], wl[0] - 1, &i, &milli) && milli > 0){
+                    st->rad_pct = milli / 100; if(st->rad_pct > 500) st->rad_pct = 500; st->rad = 0;
+                }
+            } else { int px; if(parse_len(w[0], wl[0], 0, &px)){ st->rad = px < 0 ? 0 : px; st->rad_pct = 0; } }
+        }
+        break; }
+    case PR_SHADOW: {
+        /* "2px 4px 8px rgba(0,0,0,.25)": lengths in order, colour anywhere. inset is dropped. */
+        if(word_eq(v, "none")){ st->sh_set = 0; break; }
+        const char *w[8]; u32 wl[8];
+        int cnt = words(v, vl, w, wl, 8);
+        int lens[4] = {0, 0, 0, 0}; int nl = 0, inset = 0, have_color = 0;
+        u32 color = 0; u8 alpha = 255;
+        for(int k = 0; k < cnt; k++){
+            if(eq_n(w[k], wl[k], "inset")){ inset = 1; continue; }
+            int px;
+            if(parse_len(w[k], wl[k], 0, &px) && nl < 4){ lens[nl++] = px; continue; }
+            if(w[k][0] == '#'){
+                u32 d[8]; int nd = 0, bad = 0;
+                for(u32 i = 1; i < wl[k]; i++){ int h = hexv(w[k][i]); if(h < 0){ bad = 1; break; } if(nd < 8) d[nd++] = (u32)h; }
+                if(!bad && (nd == 3 || nd == 4 || nd == 6 || nd == 8)){
+                    u32 r, g, b; r = g = b = 0;
+                    if(nd <= 4){ r = d[0] * 17; g = d[1] * 17; b = d[2] * 17; if(nd == 4) alpha = (u8)(d[3] * 17); }
+                    else { r = d[0] * 16 + d[1]; g = d[2] * 16 + d[3]; b = d[4] * 16 + d[5]; if(nd == 8) alpha = (u8)(d[6] * 16 + d[7]); }
+                    color = (r << 16) | (g << 8) | b; have_color = 1; continue;
+                }
+            }
+            if(wl[k] >= 4 && c_lower(w[k][0]) == 'r' && c_lower(w[k][1]) == 'g' && c_lower(w[k][2]) == 'b'){
+                const char *p = w[k]; u32 nn = wl[k], i = 0;
+                while(i < nn && p[i] != '(') i++;
+                if(i < nn){
+                    i++;
+                    int comp[4] = {0, 0, 0, 0}, pcts[4] = {0, 0, 0, 0}, nc = 0;
+                    while(i < nn && nc < 4){
+                        while(i < nn && (c_ws(p[i]) || p[i] == ',' || p[i] == '/')) i++;
+                        if(i >= nn || p[i] == ')') break;
+                        int m;
+                        if(!num_milli(p, nn, &i, &m)){ while(i < nn && !c_ws(p[i]) && p[i] != ',' && p[i] != ')') i++; continue; }
+                        if(i < nn && p[i] == '%'){ pcts[nc] = 1; i++; }
+                        comp[nc++] = m;
+                    }
+                    if(nc >= 3){
+                        u32 rgb[3];
+                        for(int j = 0; j < 3; j++) rgb[j] = pcts[j] ? (comp[j] < 0 ? 0 : comp[j] > 100000 ? 255 : (u32)(comp[j] * 255 / 100000)) : (comp[j] < 0 ? 0 : comp[j] > 255000 ? 255 : (u32)(comp[j] / 1000));
+                        color = (rgb[0] << 16) | (rgb[1] << 8) | rgb[2]; have_color = 1;
+                        if(nc == 4) alpha = (u8)(pcts[3] ? comp[3] * 255 / 100000 : comp[3] * 255 / 1000);
+                        continue;
+                    }
+                }
+            }
+            u32 c;
+            if(parse_color(w[k], wl[k], &c, st->under)){
+                if(c == COL_CURRENT) c = st->color;
+                else if(c == COL_TRANSPARENT) c = st->under;
+                else if(c == COL_INHERIT) continue;
+                color = c & 0xFFFFFF; have_color = 1;
+            }
+        }
+        if(nl >= 2){
+            st->sh_set = 1; st->sh_inset = inset ? 1 : 0; st->sh_x = lens[0]; st->sh_y = lens[1];
+            st->sh_blur = lens[2] > 0 ? lens[2] : 0; st->sh_spread = lens[3];
+            st->sh_color = have_color ? color : 0; st->sh_alpha = alpha;
+        } else st->sh_set = 0;
+        break; }
+    case PR_ASPECT: {
+        /* "16 / 9" (a leading "auto" is tolerated); a bare number or plain "auto" resets */
+        int nums[2] = {0, 0}; int nn2 = 0;
+        u32 i = 0;
+        while(i < vl && nn2 < 2){
+            if(c_digit(v[i]) || ((v[i] == '.' || v[i] == '-') && i + 1 < vl && c_digit(v[i + 1]))){
+                int m;
+                if(num_milli(v, vl, &i, &m)){ if(m > 0) nums[nn2++] = m; if(i < vl && v[i] == '/') i++; continue; }
+            }
+            i++;
+        }
+        if(nn2 == 2 && strchr(v, '/')){ st->ar_w = nums[0] / 1000; st->ar_h = nums[1] / 1000; if(st->ar_w <= 0){ st->ar_w = 1; st->ar_h = 1; } }
+        else { st->ar_w = st->ar_h = 0; }
+        break; }
+    case PR_OBJFIT:
+        if(word_eq(v, "cover")) st->obj_fit = 1;
+        else if(word_eq(v, "contain") || word_eq(v, "scale-down")) st->obj_fit = 2;
+        else if(word_eq(v, "none")) st->obj_fit = 3;
+        else st->obj_fit = 0;
+        break;
+    case PR_ZINDEX: {
+        if(word_eq(v, "auto")) st->z = 0;
+        else { u32 i = 0; int m; if(num_milli(v, vl, &i, &m)) st->z = m / 1000; }
+        break; }
+    case PR_TRANSITION: {
+        if(word_eq(v, "none")){ st->trans_dur = 0; st->trans_prop = 0; break; }
+        /* [<property>] [<duration>] [<timing>] in any order (first of a comma list) */
+        st->trans_prop = 0;
+        const char *w[6]; u32 wl[6];
+        int cnt = words(v, vl, w, wl, 6);
+        int times = 0;
+        for(int k = 0; k < cnt; k++){
+            u32 ms;
+            if(parse_time_ms(w[k], wl[k], &ms)){
+                if(times == 0) st->trans_dur = ms;
+                times++;
+                continue;
+            }
+            if(is_timing_word(w[k], wl[k])){ st->trans_timing = timing_id(w[k], wl[k]); continue; }
+            if(eq_n(w[k], wl[k], "all")){ st->trans_prop = 0; continue; }
+            u8 pid = prop_id(w[k], wl[k]);
+            if(pid && pid != PR_TRANSITION) st->trans_prop = pid;
+        }
+        break; }
+    case PR_TRDUR: { u32 ms; if(parse_time_ms(v, vl, &ms)) st->trans_dur = ms; break; }
+    case PR_TRPROP: {
+        if(word_eq(v, "all") || word_eq(v, "none")) st->trans_prop = 0;
+        else { u8 pid = prop_id(v, vl); if(pid) st->trans_prop = pid; }
+        break; }
+    case PR_TRTIMING: st->trans_timing = timing_id(v, vl); break;
+    case PR_ANIMATION: {
+        st->anim_name = NULL; st->anim_dur = 0; st->anim_delay = 0; st->anim_iters = 1;
+        if(word_eq(v, "none")) break;
+        /* [<name>] [<duration>] [<timing>] [<iteration-count>] [<delay>] in any order,
+           except the two times are duration then delay (first animation of a list) */
+        const char *w[8]; u32 wl[8];
+        int cnt = words(v, vl, w, wl, 8);
+        int times = 0;
+        for(int k = 0; k < cnt; k++){
+            u32 ms;
+            if(parse_time_ms(w[k], wl[k], &ms)){
+                if(times == 0) st->anim_dur = ms; else if(times == 1) st->anim_delay = ms;
+                times++;
+                continue;
+            }
+            if(eq_n(w[k], wl[k], "infinite")){ st->anim_iters = -1; continue; }
+            if(is_timing_word(w[k], wl[k])){ st->anim_timing = timing_id(w[k], wl[k]); continue; }
+            { u32 i = 0; int m;
+              if(num_milli(w[k], wl[k], &i, &m) && i >= wl[k]){ st->anim_iters = m / 1000; continue; } }
+            if(!st->anim_name) st->anim_name = ar_str(&parena, w[k], wl[k]);
+        }
+        break; }
+    case PR_ANIMNAME:
+        if(word_eq(v, "none")) st->anim_name = NULL;
+        else st->anim_name = ar_str(&parena, v, vl);
+        break;
+    case PR_ANIMDUR: { u32 ms; if(parse_time_ms(v, vl, &ms)) st->anim_dur = ms; break; }
+    case PR_ANIMDELAY: { u32 ms; if(parse_time_ms(v, vl, &ms)) st->anim_delay = ms; break; }
+    case PR_ANIMITERS: {
+        if(word_eq(v, "infinite")) st->anim_iters = -1;
+        else { u32 i = 0; int m; if(num_milli(v, vl, &i, &m)) st->anim_iters = m / 1000; }
+        break; }
+    case PR_ANIMTIMING: st->anim_timing = timing_id(v, vl); break;
     case PR_GRIDCOLS: grid_columns(st, v, vl); break;
     case PR_GRIDTEMPLATE: {
         /* "rows / columns", maybe with area strings: "'a b' 1fr 'c d' auto / 200px 1fr" */
@@ -2278,7 +2783,13 @@ static void apply_decl(wstyle_t *st, const wstyle_t *ps, int psize, const decl_t
         break;
     case PR_OPACITY: {
         u32 i = 0; int m;
-        st->opacity0 = num_milli(v, vl, &i, &m) && m <= 10 && !(i < vl && v[i] == '%' && m > 1000);
+        if(num_milli(v, vl, &i, &m)){
+            int pct = i < vl && v[i] == '%';
+            long long a = pct ? (long long)m * 255 / 100000 : (long long)m * 255 / 1000;
+            if(a < 0) a = 0; if(a > 255) a = 255;
+            st->alpha = (u8)a;
+            st->opacity0 = a == 0;
+        }
         break; }
     case PR_CLIP:
         st->clipped = starts_n(v, vl, "rect(") && (strstr(v, "0 0 0 0") || strstr(v, "0,0,0,0") || strstr(v, "0, 0, 0, 0") ||
@@ -2311,16 +2822,38 @@ static void apply_decl(wstyle_t *st, const wstyle_t *ps, int psize, const decl_t
     case PR_MASK:
         st->masked = !word_eq(v, "none") && !initial;
         break;
-    case PR_TRANSFORM:
+    case PR_TRANSFORM: {
         st->scale0 = word_eq(v, "scale(0)") || word_eq(v, "scale(0, 0)") || word_eq(v, "scaley(0)") || word_eq(v, "scalex(0)");
-        if(strstr(v, "translate")){
-            /* translateX(-9999px), translate(-100vw): moved off the page */
-            const char *p = strstr(v, "translate");
-            while(*p && *p != '(') p++;
-            if(*p){ int px; const char *q = p + 1; u32 ql = 0; while(q[ql] && q[ql] != ',' && q[ql] != ')') ql++;
-                if(parse_len(q, ql, base, &px) && px <= CSSPX(-999)) st->offscreen = 1; }
+        /* translateX/translateY/translate: px go to tx/ty, % stay as tenths for layout
+           (of the element's own box). layout shifts the finished subtree, so siblings
+           are not moved. translate(-9999px) still hides the box offscreen. */
+        const char *p = v;
+        const char *hit;
+        while((hit = strstr(p, "translate")) != NULL){
+            const char *q = hit + 9;
+            int mode = 3;
+            if(*q == 'x'){ mode = 0; q++; }
+            else if(*q == 'y'){ mode = 1; q++; }
+            while(*q && *q != '(') q++;
+            if(!*q) break;
+            q++;
+            for(int a2 = 0; a2 < 2; a2++){
+                while(*q == ' ' || *q == ',') q++;
+                const char *s0 = q;
+                while(*q && *q != ',' && *q != ')' && *q != ' ') q++;
+                len_t l;
+                if(q > s0 && eval_len(s0, (u32)(q - s0), base, &l)){
+                    int *dst_px = (mode == 1 || a2 == 1) ? &st->ty : &st->tx;
+                    int *dst_pct = (mode == 1 || a2 == 1) ? &st->ty_pct : &st->tx_pct;
+                    *dst_px += l.px;
+                    *dst_pct += l.pct;
+                    if(l.pct == 0 && l.px <= CSSPX(-999)) st->offscreen = 1;
+                }
+                if(*q != ',') break;
+            }
+            p = q;
         }
-        break;
+        break; }
     case PR_CONTENT_VIS:
         if(word_eq(v, "hidden")) st->display = W_NONE;
         break;
@@ -2368,7 +2901,7 @@ static void defaults(wnode_t *n, const wstyle_t *ps){
     const char *t = n->tag;
     int psize = ps ? ps->size : CSSPX(16);
     static const char *const never_shown[] = { "head", "script", "style", "title", "meta", "link", "noscript", "template",
-        "base", "svg", "math", "iframe", "frame", "frameset", "audio", "canvas", "object", "embed", "map",
+        "base", "svg", "math", "iframe", "frame", "frameset", "audio", "object", "embed", "map",
         "area", "param", "source", "track", "datalist", "slot", "noembed", "noframes", "portal", "dialog", "head", 0 };
     if(n->hidden){ st->display = W_NONE; return; }
     if(is_tag(t, never_shown)){
@@ -2633,6 +3166,7 @@ void web_set_adblock(int on){ if(on != adblock_on){ adblock_on = on; web_css_gen
 static const char adblock_css[] = ".adsbygoogle,ins.adsbygoogle,amp-ad,amp-embed,[id^=\"google_ads_\"],[id^=\"div-gpt-ad\"],[id^=\"gpt-ad\"],[data-ad-slot],[data-ad-unit],[data-ad-client],[data-google-query-id],[data-adunit],[aria-label=\"Advertisement\"],.ad-slot,.ad-banner,.ad-container,.ad-wrapper,.ad-unit,.adunit,.advertisement,.advert,.adbox,.ads-container,.sponsored-ad,.dfp-ad,.gpt-ad,.taboola,[id^=\"taboola-\"],.trc_related_container,.OUTBRAIN,[id^=\"outbrain_widget\"],[class^=\"ad-slot\"],[id^=\"ad-slot\"],[id^=\"adslot\"],.top-ad,.leaderboard-ad,.sidebar-ad{display:none!important}";
 
 void css_prepare(int width){
+    anim_any = 0;
     view_width = width;
     if(!built_any || built_gen != web_css_gen){
         /* a new page (or new <style> text): start over */
@@ -2798,6 +3332,12 @@ void css_apply(wnode_t *n, wnode_t *parent){
         st->inline_block = 0; st->float_ = 0; st->clear = 0; st->pos = 0; st->trow = 0; st->tcell = 0; st->contents = 0;
         st->opacity0 = st->clipped = st->offscreen = st->scale0 = 0;
         st->masked = 0; st->off_set = 0;
+        st->rad = st->rad_pct = 0;
+        st->sh_x = st->sh_y = st->sh_blur = st->sh_spread = 0; st->sh_set = 0; st->sh_color = 0; st->sh_alpha = 255;
+        st->ar_w = st->ar_h = 0; st->obj_fit = 0;
+        st->z = 0; st->alpha = 255; st->tx = st->ty = st->tx_pct = st->ty_pct = 0; st->sh_inset = 0;
+        st->trans_dur = 0; st->trans_prop = 0; st->trans_timing = 1;
+        st->anim_name = NULL; st->anim_dur = st->anim_delay = 0; st->anim_iters = 1; st->anim_timing = 1;
         st->zero_h = st->ovf_hidden = 0; st->max_h0 = 0;
         st->border_color = st->color;
     } else {

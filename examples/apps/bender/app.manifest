@@ -1,0 +1,9 @@
+id=BENDER
+name=Bender
+version=1.1.0
+author=Am-Droid
+icon=10
+desc=3D creation suite: model, sculpt, animate, render. Loads .obj .glb/.gltf .fbx. v1.1 fills any window size (maximize it!), click-to-select, pan, auto-rotate, paged object list. Needs Am-Droid 1.6+ (OS 0.1.6)
+perms=framebuffer,input,storage
+requires=amdroid1.6+
+entry=MAIN.FAS

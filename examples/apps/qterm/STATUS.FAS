@@ -1,0 +1,24 @@
+# STATUS.FAS — GuiStatus: the bottom status bar (part of the Fuss GUI
+# parts; see THEME.FAS — the GtkStatusbar equivalent).
+
+import "THEME.FAS"
+
+struct GuiStatus { left, right }
+
+fn gui_status_new() { ret GuiStatus("", "") }
+
+fn gui_status_set(st, left, right) {
+  st.left = left
+  st.right = right
+}
+
+# bar of height 22 at (x, y); left text pinned left, right text pinned right
+fn gui_status_draw(st, x, y, w) {
+  fb_rect(x, y, w, 22, GK_BG)
+  fb_rect(x, y, w, 1, GK_BORDER)
+  fb_text(x + 8, y + 3, st.left, GK_FG, GK_BG)
+  fb_text(x + w - 8 - gui_textw(st.right), y + 3, st.right, GK_DIM, GK_BG)
+}
+
+# ---- Gtk compat shims ----
+fn gtk_statusbar_new() { ret gui_status_new() }

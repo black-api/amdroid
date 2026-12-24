@@ -1,0 +1,260 @@
+# QR Generator - makes a QR code from text (plain, a URL, or Wi-Fi login).
+# The encoder lives in QR.FAS (byte mode, ECC M, versions 1-16, auto mask).
+# Esc leaves. SAVE writes QRCODE.PPM (white quiet zone included).
+
+import "QR.FAS"
+
+fn rgb(r, g, b) { ret r * 65536 + g * 256 + b }
+
+bg     = rgb(16, 20, 24)
+bar    = rgb(28, 35, 40)
+panel  = rgb(24, 30, 36)
+accent = rgb(61, 220, 151)
+white  = rgb(242, 245, 247)
+paper  = rgb(250, 250, 250)
+ink    = rgb(10, 10, 10)
+muted  = rgb(154, 167, 176)
+dim    = rgb(110, 125, 135)
+
+fn qr_escape(s) {
+    out = ""
+    i = 0
+    while i < len(s) {
+        c = substr(s, i, 1)
+        if c == "\\" or c == ";" or c == "," or c == "\"" { out = out + "\\" }
+        out = out + c
+        i = i + 1
+    }
+    ret out
+}
+
+w = fb_width()
+h = fb_height()
+margin = 24
+phone = env("PHONE") == "1"
+if phone { margin = 16 }
+
+mode_names = ["TEXT", "WIFI", "URL"]
+mode = 0
+field_a = "Hello from Am-Droid"
+field_b = ""
+focus = 0
+status = "Tap GENERATE (or press Enter) to draw the code."
+qr_size = 0
+qr_mod = bytes(1)
+qr_ver = 0
+genreq = 1
+savereq = 0
+none = 0 - 1
+running = true
+
+mode_y = 60
+mode_h = 28
+mode_w = 110
+fa_y = 100
+fb_y = 140
+field_h = 30
+btn_y = 182
+btn_h = 30
+btn_w = 130
+
+while running {
+    # ---------- input ----------
+    k = poll_key()
+    while k != none {
+        if k == 27 { running = false }
+        if k == 10 or k == 13 { genreq = 1 }
+        if k == 8 {
+            if focus == 0 {
+                if len(field_a) > 0 { field_a = substr(field_a, 0, len(field_a) - 1) }
+            } else {
+                if len(field_b) > 0 { field_b = substr(field_b, 0, len(field_b) - 1) }
+            }
+        }
+        ch = ""
+        if k >= 97 and k <= 122 { ch = substr("abcdefghijklmnopqrstuvwxyz", k - 97, 1) }
+        if k >= 65 and k <= 90 { ch = substr("ABCDEFGHIJKLMNOPQRSTUVWXYZ", k - 65, 1) }
+        if k >= 48 and k <= 57 { ch = substr("0123456789", k - 48, 1) }
+        if k == 32 { ch = " " }
+        if k == 46 { ch = "." }
+        if k == 44 { ch = "," }
+        if k == 58 { ch = ":" }
+        if k == 59 { ch = ";" }
+        if k == 47 { ch = "/" }
+        if k == 64 { ch = "@" }
+        if k == 45 { ch = "-" }
+        if k == 43 { ch = "+" }
+        if k == 95 { ch = "_" }
+        if k == 63 { ch = "?" }
+        if k == 38 { ch = "&" }
+        if k == 61 { ch = "=" }
+        if k == 37 { ch = "%" }
+        if k == 35 { ch = "#" }
+        if ch != "" {
+            if focus == 0 {
+                if len(field_a) < 180 { field_a = field_a + ch }
+            } else {
+                if len(field_b) < 64 { field_b = field_b + ch }
+            }
+        }
+        k = poll_key()
+    }
+    if poll_click() == 1 {
+        cx = floor(num(env("CLICK_X")))
+        cy = floor(num(env("CLICK_Y")))
+        mi = 0
+        while mi < 3 {
+            mx0 = margin + mi * (mode_w + 10)
+            if cx >= mx0 and cx < mx0 + mode_w and cy >= mode_y and cy < mode_y + mode_h {
+                mode = mi
+                if mode == 0 { focus = 0 }
+                genreq = 1
+            }
+            mi = mi + 1
+        }
+        if cy >= fa_y and cy < fa_y + field_h { focus = 0 }
+        if mode == 1 and cy >= fb_y and cy < fb_y + field_h { focus = 1 }
+        if cx >= margin and cx < margin + btn_w and cy >= btn_y and cy < btn_y + btn_h { genreq = 1 }
+        if cx >= margin + btn_w + 12 and cx < margin + btn_w + 12 + btn_w and cy >= btn_y and cy < btn_y + btn_h { savereq = 1 }
+    }
+
+    # ---------- generate ----------
+    if genreq == 1 {
+        genreq = 0
+        payload = field_a
+        if mode == 1 {
+            payload = "WIFI:T:WPA;S:" + qr_escape(field_a) + ";P:" + qr_escape(field_b) + ";;"
+        }
+        if mode == 2 {
+            low4 = ""
+            if len(field_a) >= 4 { low4 = lower(substr(field_a, 0, 4)) }
+            if low4 != "http" { payload = "https://" + field_a }
+        }
+        if len(payload) == 0 {
+            status = "Type something first."
+            qr_size = 0
+        } else {
+            r = qr_encode(payload)
+            if len(r) == 0 {
+                status = "Too long: does not fit a version-16 QR code."
+                qr_size = 0
+            } else {
+                qr_size = r[0]
+                qr_mod = r[1]
+                qr_ver = (qr_size - 17) / 4
+                status = "Version " + str(qr_ver) + " - " + str(len(payload)) + " chars encoded (ECC M)."
+            }
+        }
+    }
+
+    # ---------- save as PPM ----------
+    if savereq == 1 {
+        savereq = 0
+        if qr_size == 0 {
+            status = "Generate a code first, then save."
+        } else {
+            scale = 6
+            quiet = 4
+            pw = (qr_size + quiet * 2) * scale
+            px = []
+            yy = 0
+            while yy < pw {
+                my = floor(yy / scale) - quiet
+                xx = 0
+                while xx < pw {
+                    mx = floor(xx / scale) - quiet
+                    dark = 0
+                    if mx >= 0 and mx < qr_size and my >= 0 and my < qr_size {
+                        if qr_mod[my * qr_size + mx] == 1 { dark = 1 }
+                    }
+                    if dark == 1 { push(px, 0) } else { push(px, 16777215) }
+                    xx = xx + 1
+                }
+                yy = yy + 1
+            }
+            write_ppm("QRCODE.PPM", pw, pw, px)
+            status = "Saved QRCODE.PPM (" + str(pw) + "x" + str(pw) + ")."
+        }
+    }
+
+    # ---------- draw ----------
+    fb_clear(bg)
+    fb_rect(0, 0, w, 48, bar)
+    fb_text(margin, 16, "QR Code Generator", muted, bar)
+
+    mi = 0
+    while mi < 3 {
+        mx0 = margin + mi * (mode_w + 10)
+        mc = panel
+        if mi == mode { mc = accent }
+        fb_rrect(mx0, mode_y, mode_w, mode_h, 6, mc)
+        label = mode_names[mi]
+        tc = white
+        if mi == mode { tc = bg }
+        fb_text(mx0 + 34, mode_y + 8, label, tc, mc)
+        mi = mi + 1
+    }
+
+    # fields (B only for WiFi)
+    lab_a = "Text:"
+    if mode == 1 { lab_a = "SSID (network name):" }
+    if mode == 2 { lab_a = "URL:" }
+    fb_text(margin, fa_y - 18, lab_a, muted, bg)
+    fc = panel
+    if focus == 0 { fc = rgb(34, 44, 52) }
+    fb_rrect(margin, fa_y, w - 2 * margin, field_h, 6, fc)
+    show_a = field_a
+    if show_a == "" { show_a = "type here..." }
+    fb_text(margin + 10, fa_y + 8, show_a, white, fc)
+    if focus == 0 { fb_rect(margin + 10 + len(field_a) * 8, fa_y + 22, 7, 2, accent) }
+
+    if mode == 1 {
+        fb_text(margin, fb_y - 18, "Wi-Fi password:", muted, bg)
+        fc2 = panel
+        if focus == 1 { fc2 = rgb(34, 44, 52) }
+        fb_rrect(margin, fb_y, w - 2 * margin, field_h, 6, fc2)
+        show_b = field_b
+        if show_b == "" { show_b = "password..." }
+        fb_text(margin + 10, fb_y + 8, show_b, white, fc2)
+        if focus == 1 { fb_rect(margin + 10 + len(field_b) * 8, fb_y + 22, 7, 2, accent) }
+    }
+
+    fb_rrect(margin, btn_y, btn_w, btn_h, 6, accent)
+    fb_text(margin + 24, btn_y + 8, "GENERATE", bg, accent)
+    fb_rrect(margin + btn_w + 12, btn_y, btn_w, btn_h, 6, panel)
+    fb_text(margin + btn_w + 44, btn_y + 8, "SAVE PPM", white, panel)
+
+    fb_text(margin, btn_y + btn_h + 12, status, muted, bg)
+
+    # the code itself
+    area_y = btn_y + btn_h + 44
+    area_h = h - area_y - 36
+    if qr_size > 0 {
+        side = area_h
+        if w - 2 * margin < side { side = w - 2 * margin }
+        cells = qr_size + 8
+        ms = floor(side / cells)
+        if ms < 1 { ms = 1 }
+        draw_sz = ms * cells
+        ox = floor((w - draw_sz) / 2)
+        oy = area_y + floor((area_h - draw_sz) / 2)
+        fb_rect(ox, oy, draw_sz, draw_sz, paper)
+        yy = 0
+        while yy < qr_size {
+            xx = 0
+            while xx < qr_size {
+                if qr_mod[yy * qr_size + xx] == 1 {
+                    fb_rect(ox + (xx + 4) * ms, oy + (yy + 4) * ms, ms, ms, ink)
+                }
+                xx = xx + 1
+            }
+            yy = yy + 1
+        }
+    } else {
+        fb_text(margin, area_y + 10, "No code yet - type, then GENERATE.", dim, bg)
+    }
+
+    fb_text(margin, h - 24, "Tap a field to type in it. Esc leaves.", dim, bg)
+    fb_present()
+    sleep_ms(16)
+}

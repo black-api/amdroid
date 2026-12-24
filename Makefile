@@ -11,6 +11,20 @@ LDFLAGS = -T linker.ld -nostdlib -z max-page-size=0x1000
 SVC_GEN = include/amdroid/services_gen.h
 $(shell sh tools/svc-gen.sh "$(AMTEL_SERVER)" "$(STORE_URL)" "$(STUN_SERVER)" $(SVC_GEN))
 
+# SBB (Shimba Bominater), the security layer: config/sbb.conf, which is not in git.
+# Without it SBB is off (config/sbb.example.conf is the template).
+-include config/sbb.conf
+SBB_GEN = include/amdroid/sbb_gen.h
+$(shell sh tools/sbb-gen.sh "$(SBB_ENABLE)" "$(SBB_STRICT)" "$(SBB_TAG)" $(SBB_GEN))
+
+# Auto-bump build number on every build (not clean). version.h includes buildver.h.
+BUILDVER = include/amdroid/buildver.h
+ifneq ($(filter clean,$(MAKECMDGOALS)),)
+# no bump on clean
+else
+$(shell sh tools/bump-build.sh $(BUILDVER) out/.buildnum)
+endif
+
 KERNEL = out/amdroid.elf
 ISO = out/amdroid.iso
 
@@ -52,8 +66,11 @@ CFLAGS += -DWIFI_MOCK_FW
 endif
 endif
 
-# GUI: the core in src/kernel/gui/, and every app in apps/.
-GUI_SRCS = $(wildcard src/kernel/gui/*.c) $(wildcard apps/*.c)
+# Am-Droid OS layer: the GUI core in src/os/gui/, and every app in apps/.
+# (src/kernel/ is the fuss kernel: boot, memory, drivers, scheduling, the
+# framebuffer primitives and the in-kernel Fuss interpreter it runs apps with.
+# See docs/architecture.md.)
+GUI_SRCS = $(wildcard src/os/gui/*.c) $(wildcard apps/*.c)
 
 # The Husser renderer: the web engine (HTML, CSS, layout, images) and the JavaScript
 # engine, built for ring 3 as a blob that the kernel embeds and starts as a process.
@@ -74,7 +91,7 @@ QJS_CFLAGS = -std=gnu11 -ffreestanding -O2 -fno-stack-protector -fno-pie -mno-re
              -Wno-error=implicit-function-declaration -Wno-error=implicit-int \
              -Isrc/user/husser/shim/qjs -Isrc/user/husser/shim -Iinclude -I$(QJS_DIR) -MMD -MP
 
-HUSSER_WEB = src/kernel/web/html.c src/kernel/web/css.c src/kernel/web/layout.c src/kernel/web/image.c src/kernel/web/svg.c src/kernel/web/webp.c
+HUSSER_WEB = src/kernel/web/html.c src/kernel/web/css.c src/kernel/web/layout.c src/kernel/web/image.c src/kernel/web/svg.c src/kernel/web/webp.c src/kernel/web/canvas.c
 
 ifeq ($(JS_ENGINE),legacy)
 HUSSER_ENGINE     = $(HUSSER_WEB) src/kernel/web/jsdom.c src/kernel/js/js.c src/kernel/js/regex.c
@@ -112,6 +129,7 @@ C_SRCS = \
  src/kernel/fs/fat32.c \
  src/kernel/pkg/pkg.c \
  src/kernel/syscall.c \
+ src/kernel/linux_abi.c \
  src/lib/console.c \
  src/lib/string.c \
  src/lib/klib.c \
@@ -126,6 +144,15 @@ C_SRCS = \
  src/kernel/fuss/r3d.c \
  src/kernel/fuss/snd.c \
  src/kernel/fuss/fnet.c \
+ src/kernel/fuss/ui.c \
+ src/kernel/fuss/quirc_glue.c \
+ src/kernel/fuss/quirc/quirc.c \
+ src/kernel/fuss/quirc/identify.c \
+ src/kernel/fuss/quirc/decode.c \
+ src/kernel/fuss/quirc/version_db.c \
+ src/kernel/fuss/m3d.c \
+ src/kernel/fuss/mesh.c \
+ src/kernel/fuss/aw.c \
  src/kernel/gdt.c \
  src/kernel/memory/vm.c \
  src/kernel/userdemo.c \
@@ -134,6 +161,7 @@ C_SRCS = \
  src/kernel/drivers/rtc.c \
  src/kernel/drivers/fbcon.c \
  src/kernel/auth.c \
+ src/kernel/sbb/sbb.c \
  src/kernel/fs/ext2.c \
  src/kernel/drivers/pci.c \
  src/kernel/drivers/hda.c \
@@ -153,6 +181,7 @@ C_SRCS = \
  src/kernel/drivers/tpm.c \
  src/kernel/drivers/sdhci.c \
  src/kernel/drivers/xhci.c \
+ src/kernel/drivers/uvc.c \
  src/kernel/net/nic.c \
  src/kernel/net/wireless.c \
  src/kernel/net/wifidrv.c \
@@ -166,6 +195,8 @@ C_SRCS = \
  src/kernel/net/netclock.c \
  src/kernel/net/ident.c \
  src/kernel/net/fetch.c \
+ src/kernel/net/update.c \
+ src/kernel/mp3/mp3.c \
  src/kernel/tel/tel.c \
  src/kernel/tel/micagc.c \
  src/kernel/tel/telstore.c \
@@ -177,18 +208,17 @@ C_SRCS = \
  src/kernel/web/image.c \
  src/kernel/web/svg.c \
  src/kernel/web/webp.c \
- src/kernel/reel_bridge.c \
- src/kernel/scribe_bridge.c
+ src/kernel/reel_bridge.c
 
 ASM_SRCS = \
+ src/boot/syscall_entry.asm \
  src/boot/boot.asm \
  src/boot/isr_stubs.asm \
  src/boot/ap.asm \
  src/user/hello.asm \
  src/user/busy.asm \
  src/user/husser/husser_blob.asm \
- src/user/reel/reel_blob.asm \
- src/user/scribe/scribe_blob.asm
+ src/user/reel/reel_blob.asm
 
 OBJS = $(C_SRCS:.c=.o) $(ASM_SRCS:.asm=.o)
 
@@ -309,33 +339,6 @@ out/user/reel_defs.inc: out/user/reel.elf
 
 src/user/reel/reel_blob.o: src/user/reel/reel_blob.asm out/user/reel.bin out/user/reel_defs.inc
 
-# Scribe, the speech-to-text process: the Thimble Whisper engine, built with Reel's musl
-# toolchain, and its model (ThimbleLM/models/whisper-tiny-en.thim) embedded beside it.
-SCRIBE_CFLAGS = -std=gnu11 -O3 -msse4.1 -fno-math-errno -fno-pie -fno-stack-protector \
- -fno-asynchronous-unwind-tables -w -Iinclude -IThimbleLM/engine/include
-SCRIBE_OBJS = out/scribe/scribe.o out/scribe/stt.o out/scribe/needle.o out/scribe/glue.o
-out/scribe/scribe.o: src/user/scribe/scribe.c include/amdroid/scribe_proto.h include/amdroid/voice_tools.h ThimbleLM/engine/include/thimble_needle.h $(CODECS_DONE)
-	@mkdir -p out/scribe
-	$(REEL_CC) $(SCRIBE_CFLAGS) -c $< -o $@
-out/scribe/stt.o: ThimbleLM/engine/src/stt.c ThimbleLM/engine/include/thimble_stt.h $(CODECS_DONE)
-	@mkdir -p out/scribe
-	$(REEL_CC) $(SCRIBE_CFLAGS) -c $< -o $@
-out/scribe/needle.o: ThimbleLM/engine/src/needle.c ThimbleLM/engine/include/thimble_needle.h $(CODECS_DONE)
-	@mkdir -p out/scribe
-	$(REEL_CC) $(SCRIBE_CFLAGS) -c $< -o $@
-out/scribe/glue.o: src/user/scribe/glue.c src/user/reel/glue.c $(CODECS_DONE)
-	@mkdir -p out/scribe
-	$(REEL_CC) $(SCRIBE_CFLAGS) -fno-builtin -ffreestanding -c $< -o $@
-out/user/scribe.elf: $(SCRIBE_OBJS) src/user/scribe/linker.ld
-	@mkdir -p out/user
-	$(LD) -T src/user/scribe/linker.ld -static -nostdlib --no-warn-rwx-segments -o $@ $(SCRIBE_OBJS) $(CODECS)/lib/libc-musl.a $(LIBGCC)
-out/user/scribe.bin: out/user/scribe.elf
-	objcopy -O binary $< $@
-out/user/scribe_defs.inc: out/user/scribe.elf
-	@nm $< | awk '$$NF=="__scribe_end"{print ".global scribe_bss_end\nscribe_bss_end = 0x" $$1 ";"} $$NF=="_start"{print ".global scribe_entry\nscribe_entry = 0x" $$1 ";"}' > $@
-	@grep -q scribe_entry $@ || { echo "scribe: _start not found"; exit 1; }
-src/user/scribe/scribe_blob.o: src/user/scribe/scribe_blob.asm out/user/scribe.bin out/user/scribe_defs.inc ThimbleLM/models/whisper-tiny-en.thim ThimbleLM/hf/needle3/needle3.cact
-
 # The media pipeline on the host, against real files: make mediatest; out/mtest/mediatest FILE
 mediatest: $(CODECS_DONE)
 	@mkdir -p out/mtest
@@ -375,6 +378,9 @@ src/kernel/net/tls.o: $(BEAR_DONE) src/kernel/net/tls_roots.inc
 
 $(KERNEL): $(OBJS) out/user/husser.bin out/user/husser_defs.inc out/user/reel.bin out/user/reel_defs.inc $(BEAR_LIB)
 	$(LD) $(LDFLAGS) $(OBJS) $(BEAR_LIB) -o $(KERNEL)
+ifeq ($(SBB_ENABLE),1)
+	python3 tools/sbb-stamp.py $(KERNEL)
+endif
 
 out/user/%.elf: src/user/c/%.c src/user/c/ulib.c src/user/c/ulib.h src/user/c/linker.ld
 	@mkdir -p out/user
@@ -388,8 +394,11 @@ out/user/%.elf: src/user/c/%.c src/user/c/ulib.c src/user/c/ulib.h src/user/c/li
 # The interpreter is hot code: build it optimised.
 src/kernel/fuss/%.o: CFLAGS += -O2
 
+# Vendored quirc (QR decoder): asserts off (no __assert_fail in the kernel).
+src/kernel/fuss/quirc/%.o: CFLAGS += -DNDEBUG -O2
+
 # Drawing code is hot too.
-src/kernel/gui/%.o: CFLAGS += -O2
+src/os/gui/%.o: CFLAGS += -O2
 apps/%.o: CFLAGS += -O2
 src/kernel/drivers/fb.o: CFLAGS += -O2
 # The video player's path: decoding frames, reading the disk, streaming sound.
@@ -442,6 +451,19 @@ amdroid-e6430.iso:
 	$(MAKE) out/amdroid.iso $(DELL_GFX)
 	cp out/amdroid.iso out/amdroid-e6430.iso
 
+# The per-flavour kernel ELFs the in-OS updater downloads (see src/kernel/net/update.c).
+# Built one flavour at a time on purpose: they share object files, so never in one make -j.
+# Attach these to the GitHub release (the updater finds them by name and checks SHA-256).
+release-elfs:
+	@mkdir -p out/upd
+	$(MAKE) out/amdroid.elf GFXMODE=800x600x32
+	cp out/amdroid.elf out/upd/amdroid-desktop.elf
+	$(MAKE) out/amdroid.elf GFXMODE=600x800x32 PHONE=1
+	cp out/amdroid.elf out/upd/amdroid-touch.elf
+	$(MAKE) out/amdroid.elf $(DELL_GFX)
+	cp out/amdroid.elf out/upd/amdroid-e6430.elf
+	@echo "kernels in out/upd/: attach amdroid-*.elf to the release"
+
 # The touch build with no first-boot setup and no lock (for testing). Build it on its own, never in the
 # same make -j as amdroid-touch.iso or amdroid-desktop.iso: they share out/amdroid.iso.
 amdroid-bypass.iso:
@@ -486,10 +508,12 @@ run-hd: $(KERNEL)
 # `make run-disk` boots the ISO with that disk attached (so the App Store sees them)
 PKG_OUT = out/pkg
 ADP_FILES = $(PKG_OUT)/HELLO.ADP $(PKG_OUT)/BARS.ADP $(PKG_OUT)/SKETCHY.ADP $(PKG_OUT)/MDVIEW.ADP \
-            $(PKG_OUT)/SNAKE.ADP $(PKG_OUT)/TILES.ADP $(PKG_OUT)/LIFE.ADP $(PKG_OUT)/STARS.ADP
+            $(PKG_OUT)/SNAKE.ADP $(PKG_OUT)/TILES.ADP $(PKG_OUT)/LIFE.ADP $(PKG_OUT)/STARS.ADP \
+            $(PKG_OUT)/GALLERY.ADP $(PKG_OUT)/MUSIC.ADP $(PKG_OUT)/MOUSEPAD.ADP \
+            $(PKG_OUT)/TIMER.ADP $(PKG_OUT)/DICE.ADP $(PKG_OUT)/ORBIT.ADP
 
 # the newer apps: examples/apps/<lowercase id> -> out/pkg/<ID>.ADP
-STORE_APPS = snake tiles life stars
+STORE_APPS = snake tiles life stars gallery music longshot bender remote mousepad widzoo qterm timer dice orbit
 $(foreach a,$(STORE_APPS),$(eval $(PKG_OUT)/$(shell echo $(a) | tr a-z A-Z).ADP: examples/apps/$(a)/app.manifest examples/apps/$(a)/MAIN.FAS $$(wildcard examples/apps/$(a)/ICON) tools/adp-build.py ; @mkdir -p $(PKG_OUT) && python3 tools/adp-build.py examples/apps/$(a) -o $$@))
 
 $(PKG_OUT)/HELLO.ADP: examples/apps/hello/app.manifest examples/apps/hello/MAIN.FAS examples/apps/hello/ICON tools/adp-build.py

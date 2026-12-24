@@ -1,0 +1,6 @@
+l 320 720 320 290 42 ffffff
+l 320 450 500 375 42 ffffff
+l 500 375 680 290 42 ffffff
+d 320 720 85 ffffff
+d 320 290 85 ffffff
+d 680 290 85 ffffff

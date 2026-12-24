@@ -1,0 +1,528 @@
+# QR.FAS — QR Code generator core (byte mode, ECC level M, versions 1-16).
+# Pure functions, no drawing: qr_encode(text) returns [size, modules] where
+# modules is a bytes buffer of size*size entries (0 light, 1 dark, row-major),
+# or [] when the text does not fit version 16. Algorithm follows the QR spec
+# (the same structure as Nayuki's public-domain-style reference generator):
+# bitstream -> Reed-Solomon blocks -> interleave -> matrix -> best mask.
+
+qr_tot   = [26, 44, 70, 100, 134, 172, 196, 242, 292, 346, 404, 466, 532, 581, 655, 733]
+qr_ecc_m = [10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 24]
+qr_blk_m = [1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10]
+qr_rem_b = [0, 7, 7, 7, 7, 7, 0, 0, 0, 0, 0, 0, 0, 3, 3, 3]
+gf_exp = []
+gf_log = []
+
+fn qr_mod(a, b) { ret a - floor(a / b) * b }
+
+fn qr_gf_init() {
+    if len(gf_exp) > 0 { ret 0 }
+    x = 1
+    push(gf_exp, 1)
+    i = 1
+    while i < 255 {
+        x = shl(x, 1)
+        if band(x, 256) != 0 { x = bxor(x, 285) }
+        push(gf_exp, x)
+        i = i + 1
+    }
+    j = 0
+    while j < 256 {
+        push(gf_log, 0)
+        j = j + 1
+    }
+    i = 0
+    while i < 255 {
+        gf_log[gf_exp[i]] = i
+        i = i + 1
+    }
+    i = 255
+    while i < 512 {
+        push(gf_exp, gf_exp[i - 255])
+        i = i + 1
+    }
+    ret 0
+}
+
+fn qr_gf_mul(x, y) {
+    if x == 0 or y == 0 { ret 0 }
+    ret gf_exp[gf_log[x] + gf_log[y]]
+}
+
+fn qr_rs_divisor(deg) {
+    res = []
+    j = 0
+    while j < deg {
+        push(res, 0)
+        j = j + 1
+    }
+    res[deg - 1] = 1
+    root = 1
+    i = 0
+    while i < deg {
+        j = 0
+        while j < deg {
+            res[j] = qr_gf_mul(res[j], root)
+            if j + 1 < deg { res[j] = bxor(res[j], res[j + 1]) }
+            j = j + 1
+        }
+        root = qr_gf_mul(root, 2)
+        i = i + 1
+    }
+    ret res
+}
+
+fn qr_rs_remainder(data, divisor) {
+    res = []
+    j = 0
+    while j < len(divisor) {
+        push(res, 0)
+        j = j + 1
+    }
+    i = 0
+    while i < len(data) {
+        factor = bxor(data[i], res[0])
+        j = 0
+        while j < len(res) - 1 {
+            res[j] = res[j + 1]
+            j = j + 1
+        }
+        res[len(res) - 1] = 0
+        j = 0
+        while j < len(res) {
+            res[j] = bxor(res[j], qr_gf_mul(divisor[j], factor))
+            j = j + 1
+        }
+        i = i + 1
+    }
+    ret res
+}
+
+fn qr_put_bits(bits, val, n) {
+    i = n - 1
+    while i >= 0 {
+        push(bits, band(shr(val, i), 1))
+        i = i - 1
+    }
+    ret 0
+}
+
+fn qr_data_cw(text, version) {
+    bits = []
+    qr_put_bits(bits, 4, 4)
+    if version <= 9 { qr_put_bits(bits, len(text), 8) }
+    if version > 9 { qr_put_bits(bits, len(text), 16) }
+    i = 0
+    while i < len(text) {
+        qr_put_bits(bits, char_code_at(text, i), 8)
+        i = i + 1
+    }
+    cap = (qr_tot[version - 1] - qr_ecc_m[version - 1] * qr_blk_m[version - 1]) * 8
+    term = cap - len(bits)
+    if term > 4 { term = 4 }
+    i = 0
+    while i < term {
+        push(bits, 0)
+        i = i + 1
+    }
+    while qr_mod(len(bits), 8) != 0 { push(bits, 0) }
+    pads = [236, 17]
+    k = 0
+    while len(bits) < cap {
+        qr_put_bits(bits, pads[qr_mod(k, 2)], 8)
+        k = k + 1
+    }
+    out = []
+    i = 0
+    while i < cap {
+        bval = 0
+        j = 0
+        while j < 8 {
+            bval = bor(shl(bval, 1), bits[i + j])
+            j = j + 1
+        }
+        push(out, bval)
+        i = i + 8
+    }
+    ret out
+}
+
+fn qr_interleave(data_cw, version) {
+    tot = qr_tot[version - 1]
+    ecc = qr_ecc_m[version - 1]
+    blk = qr_blk_m[version - 1]
+    short_len = floor(tot / blk)
+    long_count = qr_mod(tot, blk)
+    divisor = qr_rs_divisor(ecc)
+    blocks = []
+    k = 0
+    i = 0
+    while i < blk {
+        dat_len = short_len - ecc
+        if i >= blk - long_count { dat_len = dat_len + 1 }
+        one = []
+        j = 0
+        while j < dat_len {
+            push(one, data_cw[k])
+            k = k + 1
+            j = j + 1
+        }
+        ec = qr_rs_remainder(one, divisor)
+        j = 0
+        while j < len(ec) {
+            push(one, ec[j])
+            j = j + 1
+        }
+        push(blocks, one)
+        i = i + 1
+    }
+    result = []
+    i = 0
+    while i < short_len {
+        b = 0
+        while b < blk {
+            if i < len(blocks[b]) { push(result, blocks[b][i]) }
+            b = b + 1
+        }
+        i = i + 1
+    }
+    ret result
+}
+
+fn qr_bit(x, i) { ret band(shr(x, i), 1) }
+
+fn qr_format_bits(mask) {
+    rem = mask
+    i = 0
+    while i < 10 {
+        t = band(shr(rem, 9), 1)
+        rem = bxor(shl(rem, 1), t * 1335)
+        i = i + 1
+    }
+    ret bxor(bor(shl(mask, 10), rem), 21522)
+}
+
+fn qr_version_bits(v) {
+    rem = v
+    i = 0
+    while i < 12 {
+        t = band(shr(rem, 11), 1)
+        rem = bxor(shl(rem, 1), t * 7973)
+        i = i + 1
+    }
+    ret bor(shl(v, 12), rem)
+}
+
+fn qr_set(mod, func, size, x, y, v) {
+    if x >= 0 and x < size and y >= 0 and y < size {
+        mod[y * size + x] = v
+        func[y * size + x] = 1
+    }
+    ret 0
+}
+
+fn qr_draw_format(mod, func, size, mask) {
+    bits = qr_format_bits(mask)
+    i = 0
+    while i <= 5 {
+        qr_set(mod, func, size, 8, i, qr_bit(bits, i))
+        i = i + 1
+    }
+    qr_set(mod, func, size, 8, 7, qr_bit(bits, 6))
+    qr_set(mod, func, size, 8, 8, qr_bit(bits, 7))
+    qr_set(mod, func, size, 7, 8, qr_bit(bits, 8))
+    i = 9
+    while i < 15 {
+        qr_set(mod, func, size, 14 - i, 8, qr_bit(bits, i))
+        i = i + 1
+    }
+    i = 0
+    while i < 8 {
+        qr_set(mod, func, size, size - 1 - i, 8, qr_bit(bits, i))
+        i = i + 1
+    }
+    i = 8
+    while i < 15 {
+        qr_set(mod, func, size, 8, size - 15 + i, qr_bit(bits, i))
+        i = i + 1
+    }
+    qr_set(mod, func, size, 8, size - 8, 1)
+    ret 0
+}
+
+fn qr_finder(mod, func, size, cx, cy) {
+    dy = -4
+    while dy <= 4 {
+        dx = -4
+        while dx <= 4 {
+            ax = abs(dx)
+            ay = abs(dy)
+            d = ax
+            if ay > ax { d = ay }
+            v = 1
+            if d == 2 or d == 4 { v = 0 }
+            qr_set(mod, func, size, cx + dx, cy + dy, v)
+            dx = dx + 1
+        }
+        dy = dy + 1
+    }
+    ret 0
+}
+
+fn qr_align_positions(v) {
+    if v == 1 { ret [] }
+    if v == 2 { ret [6, 18] }
+    if v == 3 { ret [6, 22] }
+    if v == 4 { ret [6, 26] }
+    if v == 5 { ret [6, 30] }
+    if v == 6 { ret [6, 34] }
+    if v == 7 { ret [6, 22, 38] }
+    if v == 8 { ret [6, 24, 42] }
+    if v == 9 { ret [6, 26, 46] }
+    if v == 10 { ret [6, 28, 50] }
+    if v == 11 { ret [6, 30, 54] }
+    if v == 12 { ret [6, 32, 58] }
+    if v == 13 { ret [6, 34, 62] }
+    if v == 14 { ret [6, 26, 46, 66] }
+    if v == 15 { ret [6, 26, 48, 70] }
+    ret [6, 26, 50, 74]
+}
+
+fn qr_mask_cond(mask, x, y) {
+    if mask == 0 { ret qr_mod(y + x, 2) == 0 }
+    if mask == 1 { ret qr_mod(y, 2) == 0 }
+    if mask == 2 { ret qr_mod(x, 3) == 0 }
+    if mask == 3 { ret qr_mod(y + x, 3) == 0 }
+    if mask == 4 { ret qr_mod(floor(y / 2) + floor(x / 3), 2) == 0 }
+    if mask == 5 { ret qr_mod(y * x, 2) + qr_mod(y * x, 3) == 0 }
+    if mask == 6 { ret qr_mod(qr_mod(y * x, 2) + qr_mod(y * x, 3), 2) == 0 }
+    ret qr_mod(qr_mod(y + x, 2) + qr_mod(y * x, 3), 2) == 0
+}
+
+fn qr_cw_bit(cw, i) {
+    ret band(shr(cw[floor(i / 8)], 7 - qr_mod(i, 8)), 1)
+}
+
+fn qr_build(version, codewords, mask) {
+    size = version * 4 + 17
+    mod = bytes(size * size)
+    func = bytes(size * size)
+    # timing patterns
+    i = 0
+    while i < size {
+        v = 1
+        if qr_mod(i, 2) != 0 { v = 0 }
+        qr_set(mod, func, size, 6, i, v)
+        qr_set(mod, func, size, i, 6, v)
+        i = i + 1
+    }
+    # finder patterns (with separators)
+    qr_finder(mod, func, size, 3, 3)
+    qr_finder(mod, func, size, size - 4, 3)
+    qr_finder(mod, func, size, 3, size - 4)
+    # alignment patterns
+    align = qr_align_positions(version)
+    na = len(align)
+    ai = 0
+    while ai < na {
+        aj = 0
+        while aj < na {
+            skip = 0
+            if ai == 0 and aj == 0 { skip = 1 }
+            if ai == 0 and aj == na - 1 { skip = 1 }
+            if ai == na - 1 and aj == 0 { skip = 1 }
+            if skip == 0 {
+                cx = align[ai]
+                cy = align[aj]
+                dy = -2
+                while dy <= 2 {
+                    dx = -2
+                    while dx <= 2 {
+                        ax = abs(dx)
+                        ay = abs(dy)
+                        d = ax
+                        if ay > ax { d = ay }
+                        v = 1
+                        if d == 1 { v = 0 }
+                        qr_set(mod, func, size, cx + dx, cy + dy, v)
+                        dx = dx + 1
+                    }
+                    dy = dy + 1
+                }
+            }
+            aj = aj + 1
+        }
+        ai = ai + 1
+    }
+    # reserve format bits, then version info for v >= 7
+    qr_draw_format(mod, func, size, mask)
+    if version >= 7 {
+        vbits = qr_version_bits(version)
+        i = 0
+        while i < 18 {
+            bit = qr_bit(vbits, i)
+            qr_set(mod, func, size, size - 11 + qr_mod(i, 3), floor(i / 3), bit)
+            qr_set(mod, func, size, floor(i / 3), size - 11 + qr_mod(i, 3), bit)
+            i = i + 1
+        }
+    }
+    # place data bits (zigzag from bottom right), remainder bits are zeros
+    total_bits = len(codewords) * 8 + qr_rem_b[version - 1]
+    bitidx = 0
+    right = size - 1
+    while right >= 1 {
+        if right == 6 { right = 5 }
+        upward = band(right + 1, 2) == 0
+        vert = 0
+        while vert < size {
+            j = 0
+            while j < 2 {
+                x = right - j
+                y = vert
+                if upward == true { y = size - 1 - vert }
+                if func[y * size + x] == 0 and bitidx < total_bits {
+                    bit = 0
+                    if bitidx < len(codewords) * 8 { bit = qr_cw_bit(codewords, bitidx) }
+                    if qr_mask_cond(mask, x, y) { bit = 1 - bit }
+                    mod[y * size + x] = bit
+                    bitidx = bitidx + 1
+                }
+                j = j + 1
+            }
+            vert = vert + 1
+        }
+        right = right - 2
+    }
+    # format bits for real (over the reserved cells, same positions)
+    qr_draw_format(mod, func, size, mask)
+    ret [size, mod]
+}
+
+fn qr_pat11(mod, size, vert, line, start) {
+    # 1 when the 11 modules at (line, start..) match a finder-like pattern
+    p1 = [1, 0, 1, 1, 1, 0, 1, 0, 0, 0, 0]
+    p2 = [0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1]
+    ok1 = true
+    ok2 = true
+    i = 0
+    while i < 11 {
+        v = 0
+        if vert == true { v = mod[(start + i) * size + line] } else { v = mod[line * size + start + i] }
+        if v != p1[i] { ok1 = false }
+        if v != p2[i] { ok2 = false }
+        i = i + 1
+    }
+    if ok1 or ok2 { ret 1 }
+    ret 0
+}
+
+fn qr_penalty(mod, size) {
+    score = 0
+    # rule 1: long runs in rows and columns
+    y = 0
+    while y < size {
+        runv = mod[y * size + 0]
+        runx = 1
+        x = 1
+        while x < size {
+            if mod[y * size + x] == runv { runx = runx + 1 } else {
+                if runx >= 5 { score = score + 3 + runx - 5 }
+                runv = mod[y * size + x]
+                runx = 1
+            }
+            x = x + 1
+        }
+        if runx >= 5 { score = score + 3 + runx - 5 }
+        y = y + 1
+    }
+    x = 0
+    while x < size {
+        runv = mod[0 * size + x]
+        runy = 1
+        y = 1
+        while y < size {
+            if mod[y * size + x] == runv { runy = runy + 1 } else {
+                if runy >= 5 { score = score + 3 + runy - 5 }
+                runv = mod[y * size + x]
+                runy = 1
+            }
+            y = y + 1
+        }
+        if runy >= 5 { score = score + 3 + runy - 5 }
+        x = x + 1
+    }
+    # rule 2: 2x2 blocks of one colour
+    y = 0
+    while y < size - 1 {
+        x = 0
+        while x < size - 1 {
+            c0 = mod[y * size + x]
+            if mod[y * size + x + 1] == c0 and mod[(y + 1) * size + x] == c0 and mod[(y + 1) * size + x + 1] == c0 {
+                score = score + 3
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    # rule 3: finder-like patterns
+    y = 0
+    while y < size {
+        x = 0
+        while x <= size - 11 {
+            if qr_pat11(mod, size, false, y, x) == 1 { score = score + 40 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    x = 0
+    while x < size {
+        y = 0
+        while y <= size - 11 {
+            if qr_pat11(mod, size, true, x, y) == 1 { score = score + 40 }
+            y = y + 1
+        }
+        x = x + 1
+    }
+    # rule 4: dark/light balance
+    dark = 0
+    i = 0
+    total = size * size
+    while i < total {
+        if mod[i] == 1 { dark = dark + 1 }
+        i = i + 1
+    }
+    num = abs(dark * 20 - total * 10)
+    k = floor((num + total - 1) / total) - 1
+    if k < 0 { k = 0 }
+    score = score + k * 10
+    ret score
+}
+
+fn qr_encode(text) {
+    qr_gf_init()
+    n = len(text)
+    version = -1
+    v = 1
+    while v <= 16 {
+        cap = (qr_tot[v - 1] - qr_ecc_m[v - 1] * qr_blk_m[v - 1]) * 8
+        need = 4 + 8 + n * 8
+        if v > 9 { need = 4 + 16 + n * 8 }
+        if version < 0 and need <= cap { version = v }
+        v = v + 1
+    }
+    if version < 0 { ret [] }
+    data_cw = qr_data_cw(text, version)
+    final_cw = qr_interleave(data_cw, version)
+    best = []
+    best_score = -1
+    mask = 0
+    while mask < 8 {
+        built = qr_build(version, final_cw, mask)
+        sc = qr_penalty(built[1], built[0])
+        if best_score < 0 or sc < best_score {
+            best_score = sc
+            best = built
+        }
+        mask = mask + 1
+    }
+    ret best
+}

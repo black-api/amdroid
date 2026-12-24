@@ -1,0 +1,245 @@
+# AmRemote - remote access for Am-Droid, written in Fuss.
+# Connects over UDP to the AmRemote server on another machine
+# (tools/remote-server.py) and runs shell commands there, showing the output.
+# Click a box to type in it; Enter finishes editing a box. The back arrow
+# (or Esc outside a text box) leaves.
+
+LPORT = 48222
+
+# digits only, or 0 (num() is fatal on a non-number, so parse by hand)
+fn port_of(s) {
+    n = 0
+    i = 0
+    while i < len(s) {
+        c = char_code_at(s, i)
+        if c < 48 or c > 57 { ret 0 }
+        n = n * 10 + (c - 48)
+        i = i + 1
+    }
+    ret n
+}
+
+fn addlog(lines, s) {
+    push(lines, s)
+    if len(lines) > 240 {
+        kept = []
+        i = len(lines) - 120
+        while i < len(lines) {
+            push(kept, lines[i])
+            i = i + 1
+        }
+        ret kept
+    }
+    ret lines
+}
+
+fn has_prefix(s, p) {
+    if len(s) < len(p) { ret false }
+    ret substr(s, 0, len(p)) == p
+}
+
+hostip = "10.0.2.2"
+porttxt = "48221"
+code = ""
+cmd = ""
+last_sent = ""
+status = "Not connected"
+connected = 0
+bound = 0
+listening = 0
+sel = 0
+loglines = ["AmRemote ready.", "On the host PC run:  python3 tools/remote-server.py"]
+none = 0 - 1
+running = true
+
+while running {
+    ui_begin()
+    if ui_appbar("Remote Access") == 1 { running = false }
+
+    # anything that arrives lands in the log; in listen mode it is a command from the PC
+    m = net_recv()
+    while m != "" {
+        fromip = net_from_ip()
+        fromport = net_from_port()
+        if listening {
+            loglines = addlog(loglines, "< " + m)
+            if has_prefix(m, "HELLO") {
+                me2 = net_myip()
+                net_send(fromip, fromport, "WELCOME AmRemote listening on " + me2)
+            } else if m == "INFO" {
+                me2 = net_myip()
+                net_send(fromip, fromport, "L this Am-Droid: " + me2)
+                net_send(fromip, fromport, "L root files: " + str(len(files())) + " (FILES / READ name / WRITE name text / DELETE name)")
+                net_send(fromip, fromport, "END 0")
+            } else if m == "FILES" {
+                for f in files() { net_send(fromip, fromport, "L " + f) }
+                net_send(fromip, fromport, "END 0")
+            } else if has_prefix(m, "READ ") {
+                fname = substr(m, 5, len(m) - 5)
+                if not file_exists(fname) {
+                    net_send(fromip, fromport, "L (no such file: " + fname + ")")
+                } else {
+                    data = read_file(fname)
+                    ln_start = 0
+                    i = 0
+                    while i <= len(data) {
+                        if i == len(data) or char_code_at(data, i) == 10 {
+                            line = substr(data, ln_start, i - ln_start)
+                            if len(line) > 900 { line = substr(line, 0, 900) }
+                            net_send(fromip, fromport, "L " + line)
+                            ln_start = i + 1
+                        }
+                        i = i + 1
+                    }
+                }
+                net_send(fromip, fromport, "END 0")
+            } else if has_prefix(m, "WRITE ") {
+                rest = substr(m, 6, len(m) - 6)
+                sp = 0
+                while sp < len(rest) and char_code_at(rest, sp) != 32 { sp = sp + 1 }
+                wname = substr(rest, 0, sp)
+                wtext = ""
+                if sp < len(rest) { wtext = substr(rest, sp + 1, len(rest) - sp - 1) }
+                write_file(wname, wtext)
+                net_send(fromip, fromport, "END 0")
+            } else if has_prefix(m, "DELETE ") {
+                dname = substr(m, 7, len(m) - 7)
+                ok = delete_file(dname)
+                net_send(fromip, fromport, "L deleted " + dname + ": " + str(ok))
+                net_send(fromip, fromport, "END 0")
+            } else if m == "BYE" {
+                net_send(fromip, fromport, "BYE")
+            } else {
+                net_send(fromip, fromport, "L unknown command (try INFO, FILES, READ name, WRITE name text, DELETE name)")
+                net_send(fromip, fromport, "END 0")
+            }
+        } else if fromip == hostip {
+            if has_prefix(m, "WELCOME") {
+                connected = 1
+                status = "Connected to " + hostip
+            } else if has_prefix(m, "AUTHFAIL") {
+                status = "Server said: " + m
+            }
+            loglines = addlog(loglines, m)
+        }
+        m = net_recv()
+    }
+
+    ui_section("Connection")
+    me = net_myip()
+    if me == "" { me = "(no network)" }
+    ui_label("This device: " + me)
+    ui_label("Host computer")
+    hostip = ui_textfield("host", hostip)
+    ui_label("Port")
+    porttxt = ui_textfield("port", porttxt)
+    ui_label("Access code (blank if the server has none)")
+    code = ui_textfield("code", code)
+    ui_row()
+    if ui_button("Connect") {
+        p = port_of(porttxt)
+        if p < 1 or p > 65535 {
+            status = "Not a valid port"
+        } else if net_open(LPORT) == 0 {
+            status = "No network - check the cable or Wi-Fi"
+        } else {
+            bound = 1
+            listening = 0
+            connected = 0
+            status = "Contacting " + hostip + ":" + porttxt + "..."
+            hello = "HELLO"
+            if code != "" { hello = "HELLO " + code }
+            if net_send(hostip, p, hello) {
+                loglines = addlog(loglines, "> " + hello + "  ->  " + hostip + ":" + porttxt)
+            } else {
+                status = "Bad host address"
+            }
+        }
+    }
+    if ui_button("Disconnect", 1) {
+        if bound { net_send(hostip, port_of(porttxt), "BYE") }
+        net_close()
+        bound = 0
+        listening = 0
+        connected = 0
+        status = "Not connected"
+        loglines = addlog(loglines, "> disconnected")
+    }
+    ui_end()
+    ui_label(status)
+
+    ui_section("Listen on this device")
+    ui_label("Other machines can reach this Am-Droid (files/info). Stop when done.")
+    ui_row()
+    if ui_button("Start listening") {
+        p = port_of(porttxt)
+        if p < 1 or p > 65535 {
+            status = "Not a valid port"
+        } else if net_open(p) == 0 {
+            status = "No network - check the cable or Wi-Fi"
+        } else {
+            bound = 1
+            listening = 1
+            connected = 0
+            me2 = net_myip()
+            status = "Listening on " + me2 + ":" + porttxt
+            loglines = addlog(loglines, "> listening on " + me2 + ":" + porttxt)
+        }
+    }
+    if ui_button("Stop listening", 1) {
+        if listening {
+            listening = 0
+            net_close()
+            bound = 0
+            status = "Not listening"
+            loglines = addlog(loglines, "> stopped listening")
+        }
+    }
+    ui_end()
+
+    ui_section("Command")
+    cmd = ui_textfield("cmd", cmd)
+    ui_row()
+    if ui_button("Run command") {
+        if cmd == "" {
+            status = "Type a command first"
+        } else if not connected {
+            status = "Not connected - press Connect first"
+        } else if cmd == last_sent {
+            status = "That command was just sent - edit it to run it again"
+        } else if net_send(hostip, port_of(porttxt), "RUN " + cmd) {
+            loglines = addlog(loglines, "> " + cmd)
+            last_sent = cmd
+            status = "Running..."
+        } else {
+            status = "Send failed"
+        }
+    }
+    ui_end()
+
+    ui_section("Output")
+    if len(loglines) > 0 { sel = len(loglines) - 1 }
+    sel = ui_list("log", loglines, sel, 200)
+
+    ui_end()
+    fb_present()
+
+    # keys this frame: Esc leaves; Enter outside a text box runs the command
+    if not ui_editing() {
+        k = poll_key()
+        while k != none {
+            if k == 27 { running = false }
+            if (k == 10 or k == 13) and cmd != "" and cmd != last_sent and connected {
+                if net_send(hostip, port_of(porttxt), "RUN " + cmd) {
+                    loglines = addlog(loglines, "> " + cmd)
+                    last_sent = cmd
+                    status = "Running..."
+                    cmd = ""
+                }
+            }
+            k = poll_key()
+        }
+    }
+    sleep_ms(16)
+}
+net_close()

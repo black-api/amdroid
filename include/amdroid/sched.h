@@ -8,6 +8,7 @@
  * data structures are never switched out half-updated. */
 
 #define NSIG 32
+#define SIGINT 2
 #define SIGKILL 9
 #define SIGTERM 15
 
@@ -17,7 +18,18 @@ void proc_set_uid(int pid, int uid);
 void proc_set_args(int pid, u64 argc, u64 argv_va);   /* before the process first runs */
 void proc_idle(void);                                  /* sleep until something happens */
 int  proc_create_user(const char *name, u64 entry, u64 user_sp, u64 cr3, u64 arg); /* pid or -1; arg -> rdi */
+int  proc_clone_thread(u64 *frame, u64 child_stack, u64 tls, int has_tls, u64 ctid, int clear_sighand); /* Linux clone(CLONE_THREAD) */
+void proc_futex_wait_mark(u64 addr);   /* block current proc on a futex word */
+int  proc_futex_wake(u64 addr, int nr);
+void proc_set_linux(int pid, int on);
+void proc_set_exepath(int pid, const char *path);   /* canonical FAT path of the executable */
+const char *proc_exepath(int pid);                  /* "" when unset */
+/* proc_is_linux: 1 = syscalls arrive via the Linux ABI (syscall insn) */
+int  proc_is_linux(int pid);
+u64  proc_kstack_top(int pid);          /* kernel stack top (Linux ABI entry needs it) */
+u64  proc_cr3_of(int pid);               /* pid's address space (0 if none) */
 int  proc_wait(int pid);          /* kernel: blocks until pid exits, returns its exit code */
+int  proc_try_wait(int pid);      /* non-blocking: exit code, -1 still running, -2 gone */
 int  proc_current(void);
 void proc_yield(void);            /* kernel: give the CPU to other processes */
 u64 *sched_switch(u64 *frame);    /* from the interrupt path: pick the next process */

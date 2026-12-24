@@ -116,7 +116,8 @@ const char *net_fetch(const char *address, u8 **data, u32 *len, u32 max){
             }
             if(stream_closed(sock)) break;
             u64 now = timer_ticks();
-            if(now - last > IDLE_TICKS || now - started > ALL_TICKS){ bad = "the server stopped answering"; break; }
+            u64 all_limit = max > (8u << 20) ? 60000 : ALL_TICKS;   /* a whole-kernel download gets 10 minutes, not 60 s */
+            if(now - last > IDLE_TICKS || now - started > all_limit){ bad = "the server stopped answering"; break; }
             proc_yield();
         }
         stream_close(sock);

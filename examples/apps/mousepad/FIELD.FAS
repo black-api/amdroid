@@ -1,0 +1,79 @@
+# FIELD.FAS — GuiField: a single-line text entry (part of the Fuss GUI
+# parts; see THEME.FAS). Used directly by apps and by FIND/FILEDLG.
+# Keys are kernel poll_key codes (printable 32..126, arrows 129..132,
+# home 133, end 134, del 135, backspace 8/127, esc 27).
+
+import "THEME.FAS"
+
+struct GuiField { text, caret, focused, lx, lw, vstart }
+
+fn gui_field_new(text) {
+  c = 0
+  if text != "" { c = len(text) }
+  ret GuiField(text, c, false, 0, 0, 0)
+}
+
+fn gui_field_set(f, text) {
+  f.text = text
+  f.caret = len(text)
+  f.vstart = 0
+}
+
+fn gui_field_draw(f, x, y, w) {
+  f.lx = x
+  f.lw = w
+  border = GK_BORDER
+  if f.focused { border = GK_ACCENT }
+  fb_rrect(x, y, w, 24, 4, border)
+  fb_rrect(x + 1, y + 1, w - 2, 22, 3, GK_INPUT_BG)
+  vw = floor((w - 12) / GK_CELL_W)
+  if vw < 1 { vw = 1 }
+  if f.caret < f.vstart { f.vstart = f.caret }
+  if f.caret >= f.vstart + vw { f.vstart = f.caret - vw + 1 }
+  if f.vstart < 0 { f.vstart = 0 }
+  shown = substr(f.text, f.vstart, vw)
+  fb_text(x + 6, y + 4, shown, GK_INPUT_FG, GK_INPUT_BG)
+  if f.focused {
+    cx = x + 6 + (f.caret - f.vstart) * GK_CELL_W
+    fb_rect(cx, y + 3, 2, 18, GK_INPUT_FG)
+  }
+}
+
+fn gui_field_click(f, px, py, x, y, w) {
+  f.focused = gui_hit(x, y, w, 24, px, py)
+  if f.focused {
+    col = f.vstart + floor((px - (x + 6)) / GK_CELL_W)
+    if col < 0 { col = 0 }
+    if col > len(f.text) { col = len(f.text) }
+    f.caret = col
+  }
+  ret f.focused
+}
+
+fn gui_field_key(f, code) {
+  if code == 27 { f.focused = false ret 1 }
+  if code == 8 or code == 127 {
+    if f.caret > 0 {
+      f.text = substr(f.text, 0, f.caret - 1) + substr(f.text, f.caret)
+      f.caret = f.caret - 1
+    }
+    ret 1
+  }
+  if code == 135 {
+    if f.caret < len(f.text) {
+      f.text = substr(f.text, 0, f.caret) + substr(f.text, f.caret + 1)
+    }
+    ret 1
+  }
+  if code == 131 { if f.caret > 0 { f.caret = f.caret - 1 } ret 1 }
+  if code == 132 { if f.caret < len(f.text) { f.caret = f.caret + 1 } ret 1 }
+  if code == 133 { f.caret = 0 ret 1 }
+  if code == 134 { f.caret = len(f.text) ret 1 }
+  if code >= 32 and code <= 126 {
+    ch = substr(GK_PRINTABLE, code - 32, 1)
+    f.text = substr(f.text, 0, f.caret) + ch + substr(f.text, f.caret)
+    f.caret = f.caret + 1
+    ret 1
+  }
+  ret 0
+}

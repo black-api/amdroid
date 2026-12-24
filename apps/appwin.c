@@ -2,10 +2,16 @@
  *
  * Four window slots sit after the built-in apps in ui_apps (UI_FIRST_WIN ..). They are not
  * on the desktop or in the dock; a slot shows up on the taskbar while its app runs. Each
- * runs its program as a task (fuss/task.c) that draws into a canvas the size the window
- * had when it opened; the canvas is shown scaled to fit when the window is resized or
- * maximized. Keys and clicks go to the app while its window is in front. When the
- * program ends (Esc in most apps), the window closes; an error is shown as a notification. */
+ * runs its program as a task (fuss/task.c) that draws into a canvas. When the window
+ * changes size (maximize, restore, snap, grip resize, fullscreen) the canvas is
+ * reallocated at the new body size and the task retargeted (fuss_task_resize), so the
+ * program fills its window instead of being letterboxed; programs that ask
+ * fb_width()/fb_height() per frame (Mousepad does) adapt at once. Large jumps resize
+ * immediately; small grip-drag steps wait until the size settles for a few ticks so a
+ * drag does not churn the heap. Only if the new canvas cannot be allocated does the old
+ * scaled-to-fit drawing remain, as a fallback. Keys and clicks go to the app while its
+ * window is in front. When the program ends (Esc in most apps), the window closes; an
+ * error is shown as a notification. */
 #include "amdroid/ui.h"
 #include "amdroid/fuss.h"
 #include "amdroid/pkg.h"
@@ -24,12 +30,21 @@ typedef struct {
     char path[64];
     fz_task_t *task;
     u32 *canvas; u32 w, h;
+    int hide_cursor;                  /* the program called cursor_hide (see gui.c) */
     rect_t shown;                /* where the canvas was drawn last, for mapping clicks */
+    u32 pend_w, pend_h; u64 pend_at;    /* a small resize waiting for the size to settle */
 } slot_t;
 
 static slot_t slots[UI_NWIN];
 
 static int slot_index(int k){ return UI_FIRST_WIN + k; }
+
+/* 1 when window a is a Fuss-app slot whose program hid the cursor (gui.c). */
+int appwin_hide_cursor(int a){
+    int k = a - UI_FIRST_WIN;
+    if(k < 0 || k >= UI_NWIN) return 0;
+    return slots[k].task ? slots[k].hide_cursor : 0;
+}
 
 static void w_open(int k){
     slot_t *s = &slots[k];
@@ -38,6 +53,47 @@ static void w_open(int k){
     s->canvas = kcalloc((size_t)s->w * s->h, 4);     /* black until the first frame */
     s->task = s->canvas ? fuss_task_new(s->path, s->canvas, s->w, s->h) : 0;
     if(!s->task) ui_notify(-1, "Not enough memory", s->name);
+}
+
+/* The window body is now bw x bh. Reallocate the canvas at that size (keeping the
+ * overlapping pixels, so the picture does not blank for a frame) and point the task at
+ * it. Returns 1 when the canvas now matches bw x bh. */
+static int w_realloc_canvas(int k, u32 bw, u32 bh){
+    slot_t *s = &slots[k];
+    if(!bw || !bh) return 0;
+    if(s->canvas && s->w == bw && s->h == bh) return 1;
+    u32 *nc = kcalloc((size_t)bw * bh, 4);     /* black where the old picture does not reach */
+    if(!nc) return 0;                          /* keep the old canvas: scaled fallback in w_draw */
+    if(s->canvas){
+        u32 cw = s->w < bw ? s->w : bw, ch = s->h < bh ? s->h : bh;
+        for(u32 y = 0; y < ch; y++)
+            for(u32 x = 0; x < cw; x++)
+                nc[y * bw + x] = s->canvas[y * s->w + x];
+    }
+    if(s->canvas) kfree(s->canvas);
+    s->canvas = nc; s->w = bw; s->h = bh;
+    s->pend_w = s->pend_h = 0;
+    if(s->task) fuss_task_resize(s->task, nc, bw, bh);
+    return 1;
+}
+
+/* Resize the canvas to body b when the window has changed size. Big jumps (maximize,
+ * restore, snap, fullscreen) go now; small steps (grip drag) wait until the requested
+ * size has stood still for a few ticks. */
+static void w_resize_if_needed(int k, rect_t b){
+    slot_t *s = &slots[k];
+    if(!s->task || !b.w || !b.h) return;
+    if(b.w == s->w && b.h == s->h){ s->pend_w = s->pend_h = 0; s->shown = b; return; }
+    int dw = (int)b.w - (int)s->w, dh = (int)b.h - (int)s->h;
+    if(dw < 0) dw = -dw;
+    if(dh < 0) dh = -dh;
+    if(dw > 24 || dh > 24){
+        if(w_realloc_canvas(k, b.w, b.h)) s->shown = b;
+        return;
+    }
+    u64 now = timer_ticks();
+    if(b.w != s->pend_w || b.h != s->pend_h){ s->pend_w = b.w; s->pend_h = b.h; s->pend_at = now; return; }
+    if(now - s->pend_at >= 3 && w_realloc_canvas(k, b.w, b.h)) s->shown = b;
 }
 
 static void w_close(int k){
@@ -49,6 +105,7 @@ static void w_close(int k){
 
 static void w_draw(int k, rect_t b){
     slot_t *s = &slots[k];
+    w_resize_if_needed(k, b);
     if(!s->canvas){ ui_fill(b, 0); return; }
     if(b.w == s->w && b.h == s->h){
         fb_blit_over((i32)b.x, (i32)b.y, s->w, s->h, s->canvas);
@@ -71,7 +128,20 @@ static void w_draw(int k, rect_t b){
 static void w_tick(int k){
     slot_t *s = &slots[k];
     if(!s->task) return;
+    /* the window may have been maximized/resized since the last slice: retarget the
+     * canvas before the program runs, so this very frame is drawn at the new size */
+    w_resize_if_needed(k, win_body(slot_index(k)));
+    /* the pointer, mapped into canvas coords, for hover/drag (the ui.* widgets) */
+    {
+        int x = ui_mouse_x(), y = ui_mouse_y(), cx = -1, cy = -1;
+        if(s->shown.w && s->shown.h && ui_contains(s->shown, x, y)){
+            cx = (int)((u64)(u32)(x - (int)s->shown.x) * s->w / s->shown.w);
+            cy = (int)((u64)(u32)(y - (int)s->shown.y) * s->h / s->shown.h);
+        }
+        fuss_task_mouse(s->task, cx, cy, ui_mouse_held());
+    }
     int done = fuss_task_run(s->task);
+    s->hide_cursor = fuss_task_hide_cursor(s->task);   /* the game captured the mouse? */
     if(fuss_task_frame(s->task)) ui_redraw();
     if(done){
         if(fuss_task_code(s->task) != 0){

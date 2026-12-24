@@ -1,6 +1,7 @@
 /* Clock: the time and date from the real-time clock, uptime, and a stopwatch. */
 #include "amdroid/ui.h"
 #include "amdroid/rtc.h"
+#include "amdroid/netclock.h"
 #include "amdroid/timer.h"
 #include "amdroid/keyboard.h"
 
@@ -23,7 +24,7 @@ static void put(char *out, int *p, u32 v, int digits){
 /* hh:mm:ss */
 static void fmt_clock_full(char *out){
     rtc_time_t t;
-    rtc_read(&t);
+    clock_display_time(&t);
     int p = 0;
     put(out, &p, t.hour, 2); out[p++] = ':';
     put(out, &p, t.min, 2);  out[p++] = ':';
@@ -34,7 +35,7 @@ static void fmt_clock_full(char *out){
 /* yyyy-mm-dd */
 static void fmt_date(char *out){
     rtc_time_t t;
-    rtc_read(&t);
+    clock_display_time(&t);
     int p = 0;
     put(out, &p, t.year, 4); out[p++] = '-';
     put(out, &p, t.month, 2); out[p++] = '-';

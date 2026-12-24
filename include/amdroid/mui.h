@@ -47,6 +47,21 @@ void mui_page(rect_t r);                                  /* the page background
 void mui_card(rect_t r, u32 radius, int pressed);
 void mui_sheet(rect_t r, u32 radius);                     /* a sheet that rises over the page */
 
+/* ---- custom styles: per-widget freedom for apps (Fuss ui_* builtins and the
+ * converter template). Every field may be -1, which means "the theme default",
+ * so an all--1 style paints exactly what the plain functions above paint.
+ * fg = main ink (text, or the filled part of a slider/switch), bg = fill/track,
+ * border = 1px ring colour, radius = corner radius (buttons/chips default to a
+ * pill, fields to 14, cards to the radius passed in), grad2 = bottom colour of a
+ * vertical bg->grad2 gradient, shadow = drop-shadow offset in px (0/negative: none).
+ * Field order here is the same as the trailing argument order in Fuss. */
+typedef struct { int fg, bg, border, radius, grad2, shadow; } mui_style_t;
+#define MUI_STYLE_DEFAULT { -1, -1, -1, -1, -1, -1 }
+void mui_grad_rect(rect_t r, u32 radius, u32 top, u32 bottom);   /* vertical gradient, rounded */
+void mui_rrect_b(rect_t r, u32 radius, u32 fill, int border);    /* rounded rect + optional ring */
+void mui_shadow_rect(rect_t r, u32 radius, int offset, u32 alpha); /* soft silhouette under r */
+void mui_card_ex(rect_t r, u32 radius, int pressed, const mui_style_t *st);
+
 /* ---- text ---- */
 enum { MUI_LEFT = -1, MUI_CENTER = 0, MUI_RIGHT = 1 };
 void mui_text(rect_t r, u32 y, const char *s, u32 color, u32 scale, int align);
@@ -80,14 +95,19 @@ rect_t mui_row_trail(rect_t r);                           /* the trailing button
 /* ---- buttons ---- */
 enum { MUI_FILLED = 0, MUI_TONAL, MUI_PLAIN, MUI_DANGER };
 void mui_button(rect_t r, const char *label, int kind, int pressed);
+void mui_button_ex(rect_t r, const char *label, int kind, int pressed, const mui_style_t *st);
 void mui_icon_button(rect_t r, int icon, u32 fg, u32 bg, int pressed);
 void mui_action(int cx, int cy, int radius, int icon, u32 bg, u32 fg, int pressed);  /* a round one */
 void mui_keycap(int cx, int cy, int radius, const char *glyph, const char *caption, int pressed);
 void mui_chip(rect_t r, const char *label, int selected);
+void mui_chip_ex(rect_t r, const char *label, int selected, const mui_style_t *st);
 void mui_switch(rect_t r, int on);
+void mui_switch_ex(rect_t r, int on, const mui_style_t *st);
 void mui_slider(rect_t r, int v, int lo, int hi);
+void mui_slider_ex(rect_t r, int v, int lo, int hi, const mui_style_t *st);
 int  mui_slider_value(rect_t r, int x, int lo, int hi);
 void mui_field(rect_t r, const char *label, const char *text, int focused, int caret);
+void mui_field_ex(rect_t r, const char *label, const char *text, int focused, int caret, const mui_style_t *st);
 
 /* ---- bars ---- */
 void   mui_appbar(rect_t r, const char *title, int back, int act1, int act2);

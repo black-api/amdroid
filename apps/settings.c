@@ -23,18 +23,33 @@
 #include "amdroid/ident.h"
 #include "amdroid/tel.h"
 #include "amdroid/clipboard.h"
+#include "amdroid/fuss.h"
 #include "amdroid/nlog.h"
 #include "amdroid/rtc.h"
 #include "amdroid/wifi.h"
 #include "amdroid/wifidrv.h"
+#include "amdroid/update.h"
+#include "amdroid/netclock.h"
 
 extern int browser_adblock, browser_sort_downloads;     /* apps/browser.c */
 
 /* P_DEVELOPER must stay last: it is shown only when Developer Mode is on. */
 enum { P_APPEARANCE, P_ISLAND, P_DOCK, P_WIDGETS, P_SOUND, P_BROWSER, P_NETWORK, P_ABOUT, P_LOCK, P_CALLS, P_NOTIFLOG, P_CLIP, P_DEVELOPER, P_N };
 #ifndef PHONE
-static const char *PAGE_NAME[P_N] = { "Appearance", "Dynamic Island", "Dock", "Widgets", "Sound & screen", "Browser", "Network", "About", "Lock", "Calls", "Notification history", "Clipboard", "Developer" };
-static int npages(void){ return ui_prefs.dev_mode ? P_N : P_N - 1; }   /* hide Developer unless unlocked */
+/* The desktop's page list. Only pages that do something on the desktop are in it:
+ * the Lock screen page is phone-only (a lock screen on a desktop with a keyboard
+ * login is the login screen's job), so it is not here. Developer is last and is
+ * shown only when Developer Mode is on. */
+static const struct { int page; const char *name; } DK_ROW[] = {
+    { P_APPEARANCE, "Appearance" }, { P_ISLAND, "Dynamic Island" }, { P_DOCK, "Dock" },
+    { P_WIDGETS, "Widgets" }, { P_SOUND, "Sound & screen" }, { P_BROWSER, "Browser" },
+    { P_NETWORK, "Network" }, { P_ABOUT, "About" }, { P_CALLS, "Calls" },
+    { P_NOTIFLOG, "Notification history" }, { P_CLIP, "Clipboard" },
+    { P_DEVELOPER, "Developer" },
+};
+#define DK_NROW ((int)(sizeof DK_ROW / sizeof DK_ROW[0]))
+static int dk_rows(void){ return ui_prefs.dev_mode ? DK_NROW : DK_NROW - 1; }   /* hide Developer unless unlocked */
+static int dk_index(int p){ for(int i = 0; i < DK_NROW; i++) if(DK_ROW[i].page == p) return i; return -1; }
 #endif
 
 static int page = P_APPEARANCE;
@@ -214,6 +229,7 @@ static struct { char path[64]; u32 w, h; } wp_file[WP_FILES];
 static int wp_nfiles = 0, wp_list = 0;       /* the list of pictures on the disk is open */
 static int wp_typing = 0;                    /* the link field has the keyboard */
 static int wp_pending = 0;                   /* ticks until the download starts */
+static int upd_pending = 0;                  /* ticks until the update check runs */
 static char wp_url[256];
 static char wp_msg[96];
 
@@ -398,18 +414,42 @@ static void page_appearance(ctx_t *c){
         if(pressed(c, s)){ ui_set_accent(i); changed(); }
     }
     wallpaper_section(c);
-    heading(c, "GLASS");
-    if(toggle(c, ui_prefs.glass ? "Glass: on" : "Glass: off", ui_prefs.glass)){ ui_prefs.glass = !ui_prefs.glass; changed(); }
-    if(ui_prefs.glass){
-        static const char *blur[] = { "Soft", "Medium", "Strong" };
-        static const char *tint[] = { "Clear", "Frosted", "Dark" };
+    heading(c, "LIQUID GLASS");
+    {
+        static const char *mat[] = { "Off", "Classic", "Liquid", "Liquid Clear" };
         int r;
-        if((r = segmented(c, "Blur", blur, 3, ui_prefs.glass_blur)) >= 0){ ui_prefs.glass_blur = r; changed(); }
-        if((r = segmented(c, "Tint", tint, 3, ui_prefs.glass_tint)) >= 0){ ui_prefs.glass_tint = r; changed(); }
+        if((r = segmented(c, "Material", mat, 4, ui_prefs.glass_mode)) >= 0){ ui_prefs.glass_mode = r; changed(); }
     }
-    note(c, "Windows, the bar, menus and panels become frosted glass.");
+    if(ui_prefs.glass_mode){
+        /* Every knob the glass renderer has (glass.c/ui.c). Each percentage scales
+         * one constant the renderer used to hardcode; 100% is that old look. */
+        static const char *tint[] = { "Clear", "Frosted", "Dark" };
+        int r, v;
+        if((v = slider(c, "Blur", ui_prefs.glass_blur_pct, 0, 100, "%")) >= 0){ ui_prefs.glass_blur_pct = v; changed(); }
+        if((v = slider(c, "Opacity", ui_prefs.glass_opacity, 0, 100, "%")) >= 0){ ui_prefs.glass_opacity = v; changed(); }
+        if((r = segmented(c, "Tint", tint, 3, ui_prefs.glass_tint)) >= 0){ ui_prefs.glass_tint = r; changed(); }
+        if((v = slider(c, "Tint colour (accent mix)", ui_prefs.glass_tintmix, 0, 100, "%")) >= 0){ ui_prefs.glass_tintmix = v; changed(); }
+        if((v = slider(c, "Highlight", ui_prefs.glass_sheen, 0, 100, "%")) >= 0){ ui_prefs.glass_sheen = v; changed(); }
+        if((v = slider(c, "Edge light", ui_prefs.glass_edge, 0, 100, "%")) >= 0){ ui_prefs.glass_edge = v; changed(); }
+        if((v = slider(c, "Corners (extra roundness)", ui_prefs.glass_corner, 0, 24, "px")) >= 0){ ui_prefs.glass_corner = v; changed(); }
+        if(ui_prefs.glass_mode == 2 && toggle(c, ui_prefs.glass_adapt ? "Adapt tint to what's behind: on" : "Adapt tint to what's behind: off", ui_prefs.glass_adapt)){ ui_prefs.glass_adapt = !ui_prefs.glass_adapt; changed(); }
+        if(ui_prefs.glass_mode == 3 && (v = slider(c, "Dimming behind the glass", ui_prefs.glass_dim, 0, 100, "%")) >= 0){ ui_prefs.glass_dim = v; changed(); }
+        if(toggle(c, ui_prefs.glass_reduce ? "Reduce transparency: on" : "Reduce transparency: off", ui_prefs.glass_reduce)){ ui_prefs.glass_reduce = !ui_prefs.glass_reduce; changed(); }
+    }
+    note(c, "Liquid Glass bends light at its edges, adapts its tint to what is behind it and catches a specular highlight from above. Clear stays transparent over a dimming layer; Classic is plain frosted glass.");
     heading(c, "MOTION");
-    if(toggle(c, ui_anim_on ? "Animations: on" : "Animations: off", ui_anim_on)){ ui_anim_on = !ui_anim_on; changed(); }
+    if(toggle(c, ui_anim_on ? "Animations: on" : "Animations: off", ui_anim_on)){ ui_anim_on = !ui_anim_on; ui_prefs.anim_on = ui_anim_on; changed(); }
+#ifndef PHONE
+    /* Desktop only: the phone has no taskbar or island strip (layout.c pins those
+     * sizes there), so px sliders for them would do nothing. Not shown on the phone. */
+    {
+        int v;
+        if((v = slider(c, "Window curve radius", ui_prefs.curve_rad, 8, 32, "px")) >= 0){ ui_prefs.curve_rad = v; changed(); }
+        if((v = slider(c, "Island strip height", ui_prefs.strip_h, 40, 80, "px")) >= 0){ ui_prefs.strip_h = v; changed(); win_relayout(1); }
+        if((v = slider(c, "Island strip width", ui_prefs.strip_w, 40, 80, "px")) >= 0){ ui_prefs.strip_w = v; changed(); win_relayout(1); }
+    }
+    note(c, "The curve is the one shared radius: windows bend with it on the island side, and the island pill rounds with it, so they read as one shape.");
+#endif
 }
 
 static void page_island(ctx_t *c){
@@ -417,6 +457,7 @@ static void page_island(ctx_t *c){
     static const char *size[] = { "Small", "Medium", "Large" };
     static const char *style[] = { "Black", "Accent", "Outline" };
     static const char *secs[] = { "2 s", "4 s", "8 s", "12 s" };
+    static const char *fsm[] = { "Front", "Hide + hover", "Hidden" };
     static const int secv[] = { 2, 4, 8, 12 };
     int r;
 #ifndef PHONE
@@ -429,6 +470,7 @@ static void page_island(ctx_t *c){
     int cur = 1;
     for(int i = 0; i < 4; i++) if(secv[i] == ui_prefs.isl_secs) cur = i;
     if((r = segmented(c, "A notification stays for", secs, 4, cur)) >= 0){ ui_prefs.isl_secs = secv[r]; changed(); }
+    if((r = segmented(c, "In fullscreen apps", fsm, 3, ui_prefs.isl_fs)) >= 0){ ui_prefs.isl_fs = r; changed(); }
     if(toggle(c, ui_prefs.dnd ? "Do Not Disturb: on" : "Do Not Disturb: off", ui_prefs.dnd)){ ui_prefs.dnd = !ui_prefs.dnd; changed(); }
     if(button(c, "Send a test notification", 240)){
         int set = -1;
@@ -438,7 +480,11 @@ static void page_island(ctx_t *c){
 #ifndef PHONE
     heading(c, "POSITION");
     note(c, "Drag the island to an edge: it is the taskbar.");
-    if(button(c, "Put them back", 240)){ ui_prefs.isl_dock = 0; changed(); }
+    {
+        int v;
+        if((v = slider(c, "Position along the edge", ui_prefs.isl_along / 10, 0, 100, "%")) >= 0){ ui_prefs.isl_along = v * 10; changed(); }
+    }
+    if(button(c, "Put them back", 240)){ ui_prefs.isl_dock = 0; ui_prefs.isl_along = 0; changed(); }
 #else
     (void)size; (void)style; (void)idle;
 #endif
@@ -843,6 +889,16 @@ static void page_about(ctx_t *c){
             else changed();
         }
     }
+    heading(c, "SYSTEM UPDATE");
+    { char uv[32];
+      if(update_available(uv, sizeof uv)){ char m[96] = "Version "; ui_cat(m, uv); ui_cat(m, " is ready to download."); note(c, m); }
+      else note(c, update_status()); }
+    gap(c, 6);
+    if(toggle(c, update_auto() ? "Automatic updates: on" : "Automatic updates: off", update_auto())){ update_set_auto(!update_auto()); changed(); }
+    gap(c, 6);
+    if(button(c, "Check for updates now", 240)) upd_pending = 2;
+    note(c, "Checks GitHub once a day and when the network comes up. A new kernel is staged on the USB stick's update volume and boots at the next restart.");
+    gap(c, 8);
     if(ui_prefs.dev_mode) note(c, "Developer Mode is on. See the Developer page.");
     else if(dev_taps >= 4) note(c, "You are now close to being a developer!");
     else if(dev_taps > 0){ char m[48] = "Tap Build number "; char n[8]; ui_num((u32)(7 - dev_taps), n); ui_cat(m, n); ui_cat(m, " more times."); note(c, m); }
@@ -883,6 +939,16 @@ static void page_developer(ctx_t *c){
     note(c, amd_enabled() ? "A computer can connect on port 5555. It has to prove its key, and this screen asks first."
                           : "Lets a computer on the network use the amd tool (shell, screenshots, files). Off by default.");
     if(amd_keys() > 0 && button(c, "Revoke debugging authorizations", 330)) amd_revoke_all();
+    gap(c, 14);
+    {
+        static const char *arena[] = { "2 MB", "8 MB", "16 MB", "32 MB", "64 MB", "90 MB" };
+        static const int arenav[] = { 2, 8, 16, 32, 64, 90 };
+        int cur = 5;
+        for(int i = 0; i < 6; i++) if(arenav[i] == ui_prefs.arena_mb) cur = i;
+        int r;
+        if((r = segmented(c, "Fuss app heap", arena, 6, cur)) >= 0){ ui_prefs.arena_mb = arenav[r]; fz_task_arena_mb = arenav[r]; changed(); }
+        note(c, "Heap given to each windowed Fuss app. A bigger heap stops 'out of memory' in large apps; it applies to apps opened after the change.");
+    }
     gap(c, 14);
     if(button(c, "Turn off Developer Mode", 230)){ ui_prefs.dev_mode = ui_prefs.dev_root = ui_prefs.dev_unlock = 0; page = P_ABOUT; scroll = 0; changed(); }
 }
@@ -1020,7 +1086,7 @@ static int dig(const char *s, int n){ int v = 0; while(n--) v = v * 10 + (*s++ -
 /* "Today", "Yesterday" or "6 Dec 2026" for a YYYYMMDD... stamp */
 static void day_label(const char *w, char *out, u32 cap){
     rtc_time_t t;
-    rtc_read(&t);
+    clock_display_time(&t);
     int y = dig(w, 4), m = dig(w + 4, 2), d = dig(w + 6, 2);
     if(y == t.year && m == t.month && d == t.day){ ui_copy(out, "Today", cap); return; }
     static const int dim[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
@@ -1141,7 +1207,7 @@ static rect_t pane_of(rect_t b){
 #ifndef PHONE
 /* the rows close up in a short window (800x600), so the last pages stay reachable */
 static rect_t page_rect(rect_t b, int i){
-    u32 step = b.h / (u32)npages();
+    u32 step = b.h / (u32)dk_rows();
     if(step > 46) step = 46;
     return (rect_t){ b.x, b.y + (u32)i * step, (u32)side_w(b) - 6, step - 4 };
 }
@@ -1177,13 +1243,13 @@ static void s_draw(rect_t b, int focused){
     if(page == P_ISLAND) ui_text(b.x + 12, b.y + 12, "Notifications", C_TEXT, 3);   /* the panel's Manage */
 #else
     /* the page list */
-    for(int i = 0; i < npages(); i++){
+    for(int i = 0; i < dk_rows(); i++){
         rect_t r = page_rect(b, i);
-        if(i == page){
+        if(DK_ROW[i].page == page){
             ui_rrect(r.x, r.y, r.w, r.h, 12, C_CARD_HI);
             ui_rrect(r.x + 6, r.y + (r.h - 20) / 2, 4, 20, 2, ui_accent());
         }
-        ui_text(r.x + 20, r.y + (r.h - 16) / 2, PAGE_NAME[i], i == page ? C_TEXT : C_MUTED, 1);
+        ui_text(r.x + 20, r.y + (r.h - 16) / 2, DK_ROW[i].name, DK_ROW[i].page == page ? C_TEXT : C_MUTED, 1);
     }
     ui_fill((rect_t){ b.x + (u32)side_w(b) + 6, b.y, 1, b.h }, C_SEP);
 #endif
@@ -1213,8 +1279,8 @@ static void s_click(rect_t b, int x, int y){
         return;
     }
 #else
-    for(int i = 0; i < npages(); i++)
-        if(ui_contains(page_rect(b, i), x, y)){ if(page != i){ page = i; scroll = 0; } return; }
+    for(int i = 0; i < dk_rows(); i++)
+        if(ui_contains(page_rect(b, i), x, y)){ if(page != DK_ROW[i].page){ page = DK_ROW[i].page; scroll = 0; } return; }
 #endif
     ctx_t c = { .pane = pane_of(b), .mode = M_CLICK, .cx = x, .cy = y };
     page_body(&c);
@@ -1309,12 +1375,12 @@ static int s_key(int c){
 #ifdef PHONE
     if(c == 27) return s_back();
 #else
-    if(c == KEY_DOWN){ if(page < npages() - 1){ page++; scroll = 0; } return 1; }
-    if(c == KEY_UP){ if(page > 0){ page--; scroll = 0; } return 1; }
+    if(c == KEY_DOWN){ int i = dk_index(page); if(i >= 0 && i < dk_rows() - 1){ page = DK_ROW[i + 1].page; scroll = 0; } return 1; }
+    if(c == KEY_UP){ int i = dk_index(page); if(i > 0){ page = DK_ROW[i - 1].page; scroll = 0; } return 1; }
 #endif
     if(c == KEY_PGDN){ scroll += 240; return 1; }
     if(c == KEY_PGUP){ scroll -= 240; if(scroll < 0) scroll = 0; return 1; }
-    if(c == 'a' || c == 'A'){ ui_anim_on = !ui_anim_on; ui_prefs_changed(); return 1; }
+    if(c == 'a' || c == 'A'){ ui_anim_on = !ui_anim_on; ui_prefs.anim_on = ui_anim_on; ui_prefs_changed(); return 1; }
     if(c == 'w' || c == 'W'){ ui_wall_set((ui_wall_index() + 1) % ui_wall_count()); return 1; }
     return 0;
 }
@@ -1323,6 +1389,7 @@ static int s_key(int c){
 static void s_tick(void){
     static u64 second = 0;
     wf_tick();
+    if(upd_pending && --upd_pending == 0){ update_cmd("now"); ui_redraw(); }
     if(wp_pending && --wp_pending == 0){ wp_download(); ui_redraw(); }
     u64 now = timer_ticks() / 100;
     if(now != second){ second = now; if(page == P_ABOUT || page == P_WIDGETS) ui_redraw(); }

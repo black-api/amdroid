@@ -48,3 +48,29 @@ worker/
 config/services.conf
 include/amdroid/services_gen.h
 include/amdroid/services_gen.h.tmp
+
+# SBB security settings: private per builder (config/sbb.example.conf is the template)
+config/sbb.conf
+include/amdroid/sbb_gen.h
+include/amdroid/sbb_gen.h.tmp
+
+# auto-bumped build number (local)
+include/amdroid/buildver.h
+
+# local artifacts
+disk-512.img
+*.deb
+iout.txt
+pyout.txt
+
+# local/personal — kept on disk, not in git
+photos/
+nafcpu/
+simulide-phone/
+tools/gtrace/libgtrace.so
+tools/qttrace/libqtrace.so
+tools/qttrace/libqtrace5.so
+tools/xtrace/libxtrace.so
+plan.md
+EVIDENCE.md
+docs/EVIDENCE.md

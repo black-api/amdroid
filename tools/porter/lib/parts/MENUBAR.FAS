@@ -1,0 +1,135 @@
+# MENUBAR.FAS — GuiMenuBar + GuiMenu: menu bar with dropdowns (part of
+# the Fuss GUI parts; see THEME.FAS — the GtkMenuBar/GtkMenu equivalent).
+# gui_menubar_click returns [menu_idx, item_idx]; item_idx -1 = no action
+# (title toggled, disabled item, or click outside — menu closes itself).
+
+import "THEME.FAS"
+
+struct GuiMenu { title, labels, shortcuts, enabled, checked }
+struct GuiMenuBar { menus, open_idx, lx, ly, lw }
+
+fn gui_menubar_new() { ret GuiMenuBar([], -1, 0, 0, 0) }
+
+fn gui_menubar_add_menu(bar, title) {
+  push(bar.menus, GuiMenu(title, [], [], [], []))
+  ret len(bar.menus) - 1
+}
+
+fn gui_menu_add_item(bar, mi, label, shortcut, enabled) {
+  m = bar.menus[mi]
+  push(m.labels, label)
+  push(m.shortcuts, shortcut)
+  push(m.enabled, enabled)
+  push(m.checked, false)
+  ret len(m.labels) - 1
+}
+
+fn gui_menu_set_checked(bar, mi, ii, on) {
+  if mi >= 0 and mi < len(bar.menus) {
+    m = bar.menus[mi]
+    if ii >= 0 and ii < len(m.checked) { m.checked[ii] = on }
+  }
+}
+
+fn gui_menu_width(m) {
+  w = 170
+  i = 0
+  while i < len(m.labels) {
+    need = 44 + gui_textw(m.labels[i])
+    if m.shortcuts[i] != "" { need = need + gui_textw(m.shortcuts[i]) + 28 }
+    if need > w { w = need }
+    i++
+  }
+  ret w
+}
+
+fn gui_menubar_rects(bar) {
+  rects = []
+  cx = bar.lx + 6
+  for m in bar.menus {
+    tw = gui_textw(m.title) + 16
+    push(rects, [cx, tw])
+    cx = cx + tw + 2
+  }
+  ret rects
+}
+
+# bar of height 24 at (x, y); mx/my = mouse position for hover
+fn gui_menubar_draw(bar, x, y, w, mx, my) {
+  bar.lx = x
+  bar.ly = y
+  bar.lw = w
+  fb_rect(x, y, w, 24, GK_BG)
+  fb_rect(x, y + 23, w, 1, GK_BORDER)
+  rects = gui_menubar_rects(bar)
+  i = 0
+  while i < len(bar.menus) {
+    hot = gui_hit(rects[i][0], y, rects[i][1], 24, mx, my)
+    if bar.open_idx == i or hot {
+      fb_rrect(rects[i][0], y + 2, rects[i][1], 20, 5, GK_HOVER)
+    }
+    fb_text(rects[i][0] + 8, y + 4, bar.menus[i].title, GK_FG, GK_HOVER)
+    i++
+  }
+  if bar.open_idx >= 0 and bar.open_idx < len(bar.menus) {
+    m = bar.menus[bar.open_idx]
+    dx = rects[bar.open_idx][0]
+    dy = y + 24
+    dw = gui_menu_width(m)
+    dh = len(m.labels) * 22 + 8
+    fb_rrect(dx + 3, dy + 5, dw, dh, 8, GK_SHADOW)
+    fb_rrect(dx, dy, dw, dh, 8, GK_BORDER)
+    fb_rrect(dx + 1, dy + 1, dw - 2, dh - 2, 7, GK_PANEL)
+    j = 0
+    while j < len(m.labels) {
+      ry = dy + 4 + j * 22
+      fg = GK_FG
+      if m.enabled[j] == false { fg = GK_DISABLED }
+      hot = gui_hit(dx + 3, ry, dw - 6, 20, mx, my) and m.enabled[j]
+      if hot { fb_rrect(dx + 3, ry, dw - 6, 20, 4, GK_HOVER) }
+      bgc = GK_PANEL
+      if hot { bgc = GK_HOVER }
+      if m.checked[j] { fb_rect(dx + 9, ry + 8, 4, 4, GK_ACCENT) }
+      fb_text(dx + 20, ry + 2, m.labels[j], fg, bgc)
+      if m.shortcuts[j] != "" {
+        sc = m.shortcuts[j]
+        sfg = GK_DIM
+        if m.enabled[j] == false { sfg = GK_DISABLED }
+        fb_text(dx + dw - 10 - gui_textw(sc), ry + 2, sc, sfg, bgc)
+      }
+      j++
+    }
+  }
+}
+
+fn gui_menubar_click(bar, px, py) {
+  rects = gui_menubar_rects(bar)
+  i = 0
+  while i < len(bar.menus) {
+    if gui_hit(rects[i][0], bar.ly, rects[i][1], 24, px, py) {
+      if bar.open_idx == i { bar.open_idx = -1 } else { bar.open_idx = i }
+      ret [-1, -1]
+    }
+    i++
+  }
+  if bar.open_idx >= 0 and bar.open_idx < len(bar.menus) {
+    m = bar.menus[bar.open_idx]
+    dx = rects[bar.open_idx][0]
+    dy = bar.ly + 24
+    dw = gui_menu_width(m)
+    if gui_hit(dx, dy + 4, dw, len(m.labels) * 22, px, py) {
+      ii = floor((py - dy - 4) / 22)
+      if ii >= 0 and ii < len(m.labels) and m.enabled[ii] {
+        mi = bar.open_idx
+        bar.open_idx = -1
+        ret [mi, ii]
+      }
+      ret [-1, -1]
+    }
+    bar.open_idx = -1
+  }
+  ret [-1, -1]
+}
+
+# ---- Gtk compat shims (Porter/C-converted call sites) ----
+fn gtk_menu_bar_new() { ret gui_menubar_new() }

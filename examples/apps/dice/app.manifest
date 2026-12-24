@@ -1,0 +1,9 @@
+id=DICE
+name=Dice
+version=1.0.0
+author=Am-Droid
+icon=7
+desc=Roll two dice, count the doubles, written in Fuss
+perms=framebuffer,input
+requires=amdroid1+
+entry=MAIN.FAS

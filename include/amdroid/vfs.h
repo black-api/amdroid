@@ -23,4 +23,9 @@ void vfs_list(vfs_node_t *dir);
 
 void vfs_init(void);
 
+/* /tmp is RAM-backed and quota'd to a quarter of the detected RAM (computed at first use from
+ * the physical memory map, never a hardcoded size: a 2 GB machine gets ~512 MB, a 256 MB VM 64 MB).
+ * Nothing under /tmp survives a reboot. */
+void vfs_tmp_stats(u64 *quota, u64 *used);
+
 #endif

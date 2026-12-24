@@ -12,13 +12,16 @@
 #include "fuss_int.h"
 #include "amdroid/heap.h"
 #include "amdroid/hda.h"
+#include "amdroid/mp3.h"
+#include "amdroid/fat32.h"
 #include "amdroid/kmath.h"
+#include "amdroid/ui.h"      /* ui_prefs + ui_prefs_live for mp3_volume */
 #include <string.h>
 
 #define RATE 48000
 #define MAXSND 24
 #define MAXVOICE 14
-#define AHEAD_FRAMES 3840            /* 80 ms */
+#define AHEAD_FRAMES 9600            /* 200 ms written ahead, so a busy GUI frame cannot starve the ring (an underrun replays stale samples: the flutter) */
 #define PI 3.14159265358979
 
 typedef struct { int n; short *s; } Snd;
@@ -33,7 +36,13 @@ static u32 rng = 777;
 
 static double nz(void){ rng = rng * 1664525u + 1013904223u; return (double)(int)(rng >> 8 & 0xFFFF) / 32768.0 - 1.0; }
 static double sgn_sin(double ph){ return ksin(ph * 2.0 * PI); }
-static double clip(double x){ return x > 1.0 ? 1.0 : x < -1.0 ? -1.0 : x - (x * x * x) * 0.0; }
+/* a soft knee, not a hard clip (the old one multiplied by 0.0 and slammed flat at +-1: harsh buzz on every loud effect) */
+static double clip(double x){
+    double a = x < 0 ? -x : x;
+    if(a <= 0.7) return x;
+    double y = 0.7 + 0.3 * (1.0 - 1.0 / (1.0 + (a - 0.7)));
+    return x < 0 ? -y : y;
+}
 
 /* ---------- the effects ---------- */
 static int synth(int kind){
@@ -112,7 +121,9 @@ static int synth(int kind){
     return nsnd++;
 }
 
+static u8 *mp3data; static u32 mp3len;      /* a Fuss program's MP3, owned by the task that played it */
 static void release_all(void){
+    if(mp3data){ mp3_stop(); kfree(mp3data); mp3data = NULL; mp3len = 0; }
     if(active){ hda_stream_stop(); active = 0; }
     for(int i = 0; i < nsnd; i++) if(S[i].s) kfree(S[i].s);
     nsnd = 0;
@@ -125,11 +136,11 @@ void snd_release(void *o){
 /* ---------- the mixer ---------- */
 void snd_pump(void){
     if(!active) return;
-    u32 pending = hda_stream_pending();
-    if(pending >= AHEAD_FRAMES * 4) return;
-    u32 frames = (AHEAD_FRAMES * 4 - pending) / 4;
-    if(frames > 2048) frames = 2048;
-    static short out[2048 * 2];
+    u32 pending = hda_stream_pending();            /* frames (hda_stream_pending divides by 4) */
+    if(pending >= AHEAD_FRAMES) return;
+    u32 frames = AHEAD_FRAMES - pending;
+    if(frames > 8192) frames = 8192;
+    static short out[8192 * 2];
     for(u32 f = 0; f < frames; f++){
         int l = 0, r = 0;
         for(int k = 0; k < MAXVOICE; k++){
@@ -140,13 +151,17 @@ void snd_pump(void){
             if(ip + 1 >= s->n){ v->rate = 0; continue; }
             double fr = v->pos - (double)ip;
             int sm = (int)((double)s->s[ip] * (1.0 - fr) + (double)s->s[ip + 1] * fr);
+            /* 5 ms fade in/out on every voice: a voice starting or stopping mid-waveform clicks */
+            double env = 1.0, remain = (double)(s->n - ip);
+            if(v->pos < 240) env = v->pos / 240.0;
+            else if(remain < 240) env = remain / 240.0;
+            sm = (int)(sm * env);
             l += sm * v->vl >> 8;
             r += sm * v->vr >> 8;
             v->pos += v->rate;
         }
-        l = l > 32000 ? 32000 : l < -32000 ? -32000 : l;
-        r = r > 32000 ? 32000 : r < -32000 ? -32000 : r;
-        out[f * 2] = (short)l; out[f * 2 + 1] = (short)r;
+        out[f * 2] = (short)(clip(l / 30000.0) * 30000.0);   /* soft-limit the mix, like the test tone path */
+        out[f * 2 + 1] = (short)(clip(r / 30000.0) * 30000.0);
     }
     hda_stream_write(out, frames * 4);
 }
@@ -207,7 +222,37 @@ BI(snd_play){
 }
 BI(snd_pump){ UNUSED_ARGS; snd_pump(); return fz_num(0); }
 
+/* MP3 through the one shared player (the Music app and the Store trailers use it too) */
+BI(mp3_play){
+    UNUSED_ARGS;
+    if(a[0].t != V_STR) fz_die("mp3_play() wants a file name");
+    claim();
+    mp3_stop();
+    if(mp3data){ kfree(mp3data); mp3data = NULL; }
+    char canon[80];
+    if(!fz_canon_path(a[0].s, canon, sizeof canon)) return fz_num(0);
+    u32 size = 0;
+    if(fat32_read_path(canon, NULL, 0, &size) != 0 || !size || size > 32u * 1024 * 1024) return fz_num(0);
+    mp3data = kmalloc(size);
+    if(!mp3data) return fz_num(0);
+    u32 got = 0;
+    if(fat32_read_path(canon, mp3data, size, &got) != 0 || !got){ kfree(mp3data); mp3data = NULL; return fz_num(0); }
+    mp3len = got;
+    return fz_num(mp3_play(mp3data, mp3len) == 0 ? 1 : 0);
+}
+BI(mp3_stop){ UNUSED_ARGS; mp3_stop(); if(mp3data){ kfree(mp3data); mp3data = NULL; mp3len = 0; } return fz_num(0); }
+BI(mp3_playing){ UNUSED_ARGS; return fz_num(mp3_playing() ? 1 : 0); }
+BI(mp3_progress){ UNUSED_ARGS; return fz_num((double)mp3_progress() / 1000.0); }
+/* mp3_volume([v]): the player volume 0..1 (the same system volume slider as Settings);
+ * with an argument it sets it, without it just reads it */
+BI(mp3_volume){
+    double v = ui_prefs.volume / 100.0;
+    if(n > 0){ v = fz_numof(a[0]); if(v < 0) v = 0; if(v > 1) v = 1; ui_prefs.volume = (int)(v * 100.0 + 0.5); ui_prefs_live(); v = ui_prefs.volume / 100.0; }
+    return fz_num(v);
+}
+
 const BDef snd_defs[] = {
     { "snd_init", 0, bi_snd_init }, { "snd_make", 1, bi_snd_make }, { "snd_play", 4, bi_snd_play }, { "snd_pump", 0, bi_snd_pump },
+    { "mp3_play", 1, bi_mp3_play }, { "mp3_stop", 0, bi_mp3_stop }, { "mp3_playing", 0, bi_mp3_playing }, { "mp3_progress", 0, bi_mp3_progress }, { "mp3_volume", -1, bi_mp3_volume },
 };
 const int snd_ndefs = (int)(sizeof snd_defs / sizeof snd_defs[0]);

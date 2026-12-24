@@ -1,0 +1,9 @@
+id=AWDEMO
+name=AW Demo
+version=1.0.0
+author=Am-Droid
+icon=9
+desc=A music player screen laid out declaratively with AW (Any Widget): you make the layout tree, aw_show lays it out and draws it
+perms=framebuffer,input,system
+requires=amdroid1+
+entry=MAIN.FAS

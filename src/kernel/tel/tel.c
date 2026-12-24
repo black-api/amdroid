@@ -507,7 +507,7 @@ static void log_call(int kind){
     e.dur_s = call.answered ? tel_duration_s() : 0;
     e.kind = (u8)kind;
     rtc_time_t t;
-    rtc_read(&t);
+    clock_display_time(&t);
     e.year = t.year; e.month = t.month; e.day = t.day; e.hour = t.hour; e.min = t.min;
     tel_log_add(&e);
 }
@@ -684,7 +684,7 @@ static void on_ack(const char *id, int ok, const char *why){
 
 /* ---- sealed media in ---- */
 static void dtmf_play(char digit);
-static void aud_in(u32 src, u16 sport, const u8 *d, u32 n){
+static void aud_in(u32 src, u16 sport, u16 dport, const u8 *d, u32 n){ (void)dport;
     if(n >= 20 && d[0] == 0x01 && d[1] == 0x01){ stun_in(d, n); return; }
     if(call.state != TEL_ACTIVE || !sess_on) return;
     u8 pt[300], type;

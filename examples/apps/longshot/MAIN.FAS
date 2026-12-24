@@ -1,0 +1,1808 @@
+# Longshot - a 1v1 sniper duel in real 3D (the m3d subsystem), all in Fuss.
+#
+# First to 6 round wins against VIPER, the bot sniper. Bolt-action rifle
+# (5 rounds) in slot 1, knife in slot 2. 2:00 on the round clock.
+#
+#   W A S D .......... move        mouse drag .... look (tap = fire)
+#   mouse right ...... scope      Space ......... jump
+#   Shift ............ sprint     C ............. crouch
+#   arrows / Q E ..... turn       up/down ....... pitch
+#   R ................ reload     1 / 2 ......... rifle / knife
+#   P or Esc ......... pause      Esc (paused) .. quit to menu
+#
+# The look matches the reference video: blocky box players, a scoped
+# bolt-action with a black circle sight, round banners and a kill feed.
+
+PI = 3.14159265
+neg1 = 0 - 1
+
+w = fb_width()
+h = fb_height()
+phone = env("PHONE") == "1"
+
+# ---------- colours ----------
+white = rgb(245, 247, 250)
+muted = rgb(165, 175, 188)
+dim2 = rgb(90, 100, 115)
+red = rgb(235, 65, 80)
+green = rgb(70, 224, 150)
+amber = rgb(255, 195, 75)
+blue = rgb(90, 160, 255)
+black = rgb(8, 10, 14)
+skin = rgb(245, 205, 64)
+
+# ---------- the world: boxes the renderer draws and physics collides ----------
+BX = []
+BY = []
+BZ = []
+BSX = []
+BSY = []
+BSZ = []
+BYAW = []
+BCOL = []
+BMODE = []
+BSOL = []
+GX = []
+GY = []
+GZ = []
+GSX = []
+GSY = []
+GSZ = []
+GYAW = []
+GCOL = []
+GMOD = []
+SPAWN = [0, 0, 0, 0, 0, 0]
+WPX = []
+WPZ = []
+MAPNAME = ["LOCKER ROOM", "BLUE CORRIDOR", "OUTDOOR FORT"]
+SKYCOL = rgb(110, 170, 230)
+FOGV = 0.0022
+curmap = 1
+sway_t = 0
+
+fn addbox(x, y, z, sx, sy, sz, yaw, col, mode, solid) {
+    push(BX, x)
+    push(BY, y)
+    push(BZ, z)
+    push(BSX, sx)
+    push(BSY, sy)
+    push(BSZ, sz)
+    push(BYAW, yaw)
+    push(BCOL, col)
+    push(BMODE, mode)
+    push(BSOL, solid)
+    ret 0
+}
+fn addwedge(x, y, z, sx, sy, sz, yaw, col, mode) {
+    push(GX, x)
+    push(GY, y)
+    push(GZ, z)
+    push(GSX, sx)
+    push(GSY, sy)
+    push(GSZ, sz)
+    push(GYAW, yaw)
+    push(GCOL, col)
+    push(GMOD, mode)
+    ret 0
+}
+
+stone = rgb(128, 126, 122)
+darkstone = rgb(86, 84, 82)
+wood = rgb(165, 112, 62)
+grassc = rgb(74, 168, 74)
+redtile = rgb(198, 62, 62)
+bluetile = rgb(38, 92, 205)
+lockerc = rgb(42, 46, 54)
+whitec = rgb(225, 228, 232)
+
+fn clear_world() {
+    while len(BX) > 0 { pop(BX) }
+    while len(BY) > 0 { pop(BY) }
+    while len(BZ) > 0 { pop(BZ) }
+    while len(BSX) > 0 { pop(BSX) }
+    while len(BSY) > 0 { pop(BSY) }
+    while len(BSZ) > 0 { pop(BSZ) }
+    while len(BYAW) > 0 { pop(BYAW) }
+    while len(BCOL) > 0 { pop(BCOL) }
+    while len(BMODE) > 0 { pop(BMODE) }
+    while len(BSOL) > 0 { pop(BSOL) }
+    while len(GX) > 0 { pop(GX) }
+    while len(GY) > 0 { pop(GY) }
+    while len(GZ) > 0 { pop(GZ) }
+    while len(GSX) > 0 { pop(GSX) }
+    while len(GSY) > 0 { pop(GSY) }
+    while len(GSZ) > 0 { pop(GSZ) }
+    while len(GYAW) > 0 { pop(GYAW) }
+    while len(GCOL) > 0 { pop(GCOL) }
+    while len(GMOD) > 0 { pop(GMOD) }
+    while len(WPX) > 0 { pop(WPX) }
+    while len(WPZ) > 0 { pop(WPZ) }
+    ret 0
+}
+
+# MAP 1 - LOCKER ROOM (the red-tiled hall from the video): two ends, a centre
+# divider with double doors, locker rows, benches, a north balcony, sightlines
+# down the middle and past the lockers.
+fn build_map1() {
+    addbox(0, 0 - 0.3, 0, 44, 0.6, 28, 0, rgb(196, 62, 62), 1, 1)
+    addbox(0, 2, 0 - 13.5, 44, 4, 0.8, 0, rgb(198, 62, 62), 1, 1)
+    addbox(0, 2, 13.5, 44, 4, 0.8, 0, rgb(198, 62, 62), 1, 1)
+    addbox(0 - 21.5, 2, 0, 0.8, 4, 28, 0, rgb(198, 62, 62), 1, 1)
+    addbox(21.5, 2, 0, 0.8, 4, 28, 0, rgb(198, 62, 62), 1, 1)
+    addbox(0, 3.55, 0 - 13.5, 44, 0.9, 0.9, 0, rgb(228, 230, 234), 1, 1)
+    addbox(0, 3.55, 13.5, 44, 0.9, 0.9, 0, rgb(228, 230, 234), 1, 1)
+    # centre divider with a double doorway
+    addbox(0, 2, 0 - 8.5, 0.7, 4, 9, 0, rgb(210, 70, 70), 1, 1)
+    addbox(0, 2, 8.5, 0.7, 4, 9, 0, rgb(210, 70, 70), 1, 1)
+    addbox(0, 3.5, 0, 0.7, 1.0, 8, 0, rgb(228, 230, 234), 1, 1)
+    # locker rows along both long walls
+    i = 0
+    while i < 5 {
+        addbox(0 - 14 + i * 7, 1.15, 0 - 12.6, 5.5, 2.3, 0.7, 0, rgb(42, 46, 54), 3, 1)
+        addbox(0 - 10.5 + i * 7, 1.15, 12.6, 5.5, 2.3, 0.7, 0, rgb(42, 46, 54), 3, 1)
+        i = i + 1
+    }
+    # benches and crates as mid cover
+    addbox(0 - 8, 0.45, 0 - 4, 4, 0.5, 1.1, 0, rgb(165, 112, 62), 3, 1)
+    addbox(8, 0.45, 4, 4, 0.5, 1.1, 0, rgb(165, 112, 62), 3, 1)
+    addbox(0 - 5, 0.75, 6, 1.5, 1.5, 1.5, 0.3, rgb(165, 112, 62), 3, 1)
+    addbox(5, 0.75, 0 - 6, 1.5, 1.5, 1.5, 0, rgb(165, 112, 62), 3, 1)
+    addbox(0 - 5, 2.1, 6, 1.2, 1.2, 1.2, 0.7, rgb(140, 95, 52), 3, 1)
+    addbox(0 - 13, 0.9, 3, 1.8, 1.8, 0.9, 0, rgb(86, 84, 82), 2, 1)
+    addbox(13, 0.9, 0 - 3, 1.8, 1.8, 0.9, 0, rgb(86, 84, 82), 2, 1)
+    # north balcony with steps at the west end
+    addbox(0 - 8, 2.3, 0 - 11.4, 22, 0.3, 3.2, 0, rgb(60, 64, 72), 3, 1)
+    i = 0
+    while i < 5 {
+        addbox(0 - 17.5 + i * 0.9, 0.35 + i * 0.45, 0 - 11.4, 0.95, 0.7, 2.2, 0, rgb(60, 64, 72), 3, 1)
+        i = i + 1
+    }
+    addbox(0 - 8, 2.9, 0 - 9.9, 22, 0.9, 0.35, 0, rgb(42, 46, 54), 3, 1)
+    # ceiling beams with light gaps
+    addbox(0 - 12, 4.15, 0, 14, 0.35, 26, 0, rgb(50, 54, 62), 3, 1)
+    addbox(12, 4.15, 0, 14, 0.35, 26, 0, rgb(50, 54, 62), 3, 1)
+    SPAWN[0] = 0 - 18
+    SPAWN[1] = 0
+    SPAWN[2] = PI / 2
+    SPAWN[3] = 18
+    SPAWN[4] = 0
+    SPAWN[5] = 0 - PI / 2
+    push(WPX, 0 - 13)
+    push(WPZ, 0 - 7)
+    push(WPX, 13)
+    push(WPZ, 0 - 7)
+    push(WPX, 13)
+    push(WPZ, 7)
+    push(WPX, 0 - 13)
+    push(WPZ, 7)
+    push(WPX, 6)
+    push(WPZ, 0)
+    push(WPX, 0 - 6)
+    push(WPZ, 0)
+    ret [rgb(150, 180, 215), 0.0012]
+}
+
+# MAP 2 - BLUE CORRIDOR: a long blue hall, side rooms off it, an overhead
+# bridge at the middle, red vs blue ends.
+fn build_map2() {
+    addbox(0, 0 - 0.3, 0, 30, 0.6, 44, 0, rgb(38, 92, 205), 1, 1)
+    addbox(0 - 14.5, 2, 0, 0.8, 4, 44, 0, rgb(38, 92, 205), 1, 1)
+    addbox(14.5, 2, 0, 0.8, 4, 44, 0, rgb(38, 92, 205), 1, 1)
+    addbox(0, 2, 0 - 21.5, 30, 4, 0.8, 0, rgb(38, 92, 205), 1, 1)
+    addbox(0, 2, 21.5, 30, 4, 0.8, 0, rgb(150, 45, 55), 1, 1)
+    addbox(0, 2, 0 - 21.5, 30, 0.9, 0.9, 0, rgb(228, 230, 234), 1, 1)
+    # corridor walls at x = +-5 with door gaps
+    addbox(0 - 5, 2, 0 - 15, 0.6, 4, 12, 0, rgb(48, 105, 220), 1, 1)
+    addbox(0 - 5, 2, 0 - 4, 0.6, 4, 5, 0, rgb(48, 105, 220), 1, 1)
+    addbox(0 - 5, 2, 5, 0.6, 4, 7, 0, rgb(48, 105, 220), 1, 1)
+    addbox(0 - 5, 2, 14, 0.6, 4, 14, 0, rgb(48, 105, 220), 1, 1)
+    addbox(5, 2, 0 - 15, 0.6, 4, 12, 0, rgb(48, 105, 220), 1, 1)
+    addbox(5, 2, 1, 0.6, 4, 6, 0, rgb(48, 105, 220), 1, 1)
+    addbox(5, 2, 10, 0.6, 4, 3, 0, rgb(48, 105, 220), 1, 1)
+    addbox(5, 2, 17, 0.6, 4, 9, 0, rgb(48, 105, 220), 1, 1)
+    # overhead bridge across the corridor at the middle, with steps
+    addbox(0, 2.6, 0, 11, 0.3, 3.4, 0, rgb(60, 64, 72), 3, 1)
+    i = 0
+    while i < 5 {
+        addbox(0 - 6.8 + i * 0.9, 0.3 + i * 0.45, 0, 0.95, 0.65, 2.2, 0, rgb(60, 64, 72), 3, 1)
+        addbox(6.8 - i * 0.9, 0.3 + i * 0.45, 0, 0.95, 0.65, 2.2, 0, rgb(60, 64, 72), 3, 1)
+        i = i + 1
+    }
+    # side-room cover: lockers and crates
+    addbox(0 - 10, 1.15, 0 - 12, 3.4, 2.3, 0.7, 0, rgb(42, 46, 54), 3, 1)
+    addbox(10, 1.15, 8, 3.4, 2.3, 0.7, 0, rgb(42, 46, 54), 3, 1)
+    addbox(0 - 9, 0.75, 6, 1.5, 1.5, 1.5, 0.4, rgb(165, 112, 62), 3, 1)
+    addbox(9, 0.75, 0 - 7, 1.5, 1.5, 1.5, 0, rgb(165, 112, 62), 3, 1)
+    addbox(0 - 2, 0.9, 0 - 9, 1.8, 1.8, 0.9, 0, rgb(86, 84, 82), 2, 1)
+    addbox(2, 0.9, 9, 1.8, 1.8, 0.9, 0, rgb(86, 84, 82), 2, 1)
+    addbox(0 - 11, 0.6, 16, 1.2, 1.2, 1.2, 0.2, rgb(165, 112, 62), 3, 1)
+    addbox(11, 0.6, 0 - 16, 1.2, 1.2, 1.2, 0.5, rgb(165, 112, 62), 3, 1)
+    # ceiling strips, light gaps in the middle
+    addbox(0, 4.15, 0 - 14, 30, 0.35, 14, 0, rgb(50, 54, 62), 3, 1)
+    addbox(0, 4.15, 14, 30, 0.35, 14, 0, rgb(50, 54, 62), 3, 1)
+    SPAWN[0] = 0
+    SPAWN[1] = 0 - 17
+    SPAWN[2] = PI
+    SPAWN[3] = 0
+    SPAWN[4] = 17
+    SPAWN[5] = 0
+    push(WPX, 0 - 10)
+    push(WPZ, 0 - 10)
+    push(WPX, 10)
+    push(WPZ, 0 - 10)
+    push(WPX, 0)
+    push(WPZ, 0)
+    push(WPX, 0 - 10)
+    push(WPZ, 10)
+    push(WPX, 10)
+    push(WPZ, 10)
+    push(WPX, 0)
+    push(WPZ, 0 - 8)
+    ret [rgb(140, 175, 220), 0.0012]
+}
+
+# MAP 3 - OUTDOOR FORT: grass, crenellated stone walls, corner towers, a
+# central keep with two staircases, crates and lane walls.
+fn build_map3() {
+    addbox(0, 0 - 0.5, 0, 48, 1, 40, 0, rgb(74, 168, 74), 5, 1)
+    addbox(0, 1.5, 0 - 19, 48, 3, 1, 0, rgb(128, 126, 122), 2, 1)
+    addbox(0, 1.5, 19, 48, 3, 1, 0, rgb(128, 126, 122), 2, 1)
+    addbox(0 - 23, 1.5, 0, 1, 3, 40, 0, rgb(128, 126, 122), 2, 1)
+    addbox(23, 1.5, 0, 1, 3, 40, 0, rgb(128, 126, 122), 2, 1)
+    i = 0
+    while i < 12 {
+        addbox(0 - 20 + i * 3.7, 3.35, 0 - 19, 1.4, 0.7, 1.0, 0, rgb(150, 148, 144), 2, 1)
+        addbox(0 - 20 + i * 3.7, 3.35, 19, 1.4, 0.7, 1.0, 0, rgb(150, 148, 144), 2, 1)
+        i = i + 1
+    }
+    # corner towers with wedge roofs
+    addbox(0 - 20, 3, 0 - 16, 5, 6, 5, 0, rgb(128, 126, 122), 2, 1)
+    addbox(20, 3, 0 - 16, 5, 6, 5, 0, rgb(128, 126, 122), 2, 1)
+    addbox(0 - 20, 3, 16, 5, 6, 5, 0, rgb(128, 126, 122), 2, 1)
+    addbox(20, 3, 16, 5, 6, 5, 0, rgb(128, 126, 122), 2, 1)
+    addwedge(0 - 20, 6.7, 0 - 16, 6.4, 1.8, 6.4, 0, rgb(86, 84, 82), 3)
+    addwedge(20, 6.7, 0 - 16, 6.4, 1.8, 6.4, PI / 2, rgb(86, 84, 82), 3)
+    addwedge(0 - 20, 6.7, 16, 6.4, 1.8, 6.4, PI, rgb(86, 84, 82), 3)
+    addwedge(20, 6.7, 16, 6.4, 1.8, 6.4, 0 - PI / 2, rgb(86, 84, 82), 3)
+    # central keep: platform with stairs from south and north
+    addbox(0, 3.0, 0 - 3, 9, 0.4, 9, 0, rgb(128, 126, 122), 2, 1)
+    addbox(0, 1.4, 0 - 3, 8.2, 2.8, 8.2, 0, rgb(110, 108, 104), 2, 1)
+    i = 0
+    while i < 7 {
+        addbox(0, 0.3 + i * 0.42, 3.4 - i * 0.85, 3.2, 0.6, 0.9, 0, rgb(128, 126, 122), 2, 1)
+        addbox(0, 0.3 + i * 0.42, 0 - 9.4 + i * 0.85, 3.2, 0.6, 0.9, 0, rgb(128, 126, 122), 2, 1)
+        i = i + 1
+    }
+    addbox(0 - 4.3, 3.9, 0 - 3, 0.5, 1.4, 9, 0, rgb(128, 126, 122), 2, 1)
+    addbox(4.3, 3.9, 0 - 3, 0.5, 1.4, 9, 0, rgb(128, 126, 122), 2, 1)
+    # lane walls and cover
+    addbox(0 - 9, 1.1, 0 - 8, 0.8, 2.2, 8, 0, rgb(128, 126, 122), 2, 1)
+    addbox(9, 1.1, 8, 0.8, 2.2, 8, 0, rgb(128, 126, 122), 2, 1)
+    addbox(0 - 9, 1.1, 9, 7, 2.2, 0.8, 0, rgb(128, 126, 122), 2, 1)
+    addbox(9, 1.1, 0 - 9, 7, 2.2, 0.8, 0, rgb(128, 126, 122), 2, 1)
+    addbox(0 - 5, 0.75, 0, 1.5, 1.5, 1.5, 0.4, rgb(165, 112, 62), 3, 1)
+    addbox(5, 0.75, 0 - 6, 1.5, 1.5, 1.5, 0, rgb(165, 112, 62), 3, 1)
+    addbox(0 - 5, 2.15, 0, 1.2, 1.2, 1.2, 0.9, rgb(140, 95, 52), 3, 1)
+    addbox(13, 0.75, 5, 1.5, 1.5, 1.5, 0.2, rgb(165, 112, 62), 3, 1)
+    addbox(0 - 13, 0.75, 0 - 5, 1.5, 1.5, 1.5, 0.6, rgb(165, 112, 62), 3, 1)
+    addbox(0, 0.6, 13, 1.2, 1.2, 1.2, 0, rgb(165, 112, 62), 3, 1)
+    addbox(0 - 14, 1.0, 12, 2.2, 2.0, 0.9, 0, rgb(86, 84, 82), 2, 1)
+    addbox(14, 1.0, 0 - 12, 2.2, 2.0, 0.9, 0, rgb(86, 84, 82), 2, 1)
+    SPAWN[0] = 0 - 18
+    SPAWN[1] = 10
+    SPAWN[2] = PI / 2
+    SPAWN[3] = 18
+    SPAWN[4] = 0 - 10
+    SPAWN[5] = 0 - PI / 2
+    push(WPX, 0 - 12)
+    push(WPZ, 0 - 12)
+    push(WPX, 12)
+    push(WPZ, 0 - 12)
+    push(WPX, 8)
+    push(WPZ, 8)
+    push(WPX, 0 - 8)
+    push(WPZ, 8)
+    push(WPX, 0)
+    push(WPZ, 0 - 14)
+    push(WPX, 0)
+    push(WPZ, 12)
+    ret [rgb(110, 170, 230), 0.0022]
+}
+
+fn build_map(n) {
+    clear_world()
+    if n == 1 { ret build_map1() }
+    if n == 2 { ret build_map2() }
+    ret build_map3()
+}
+
+
+
+# ---------- physics helpers (all game physics is Fuss; m3d only draws) ----------
+# player/enemy state arrays share a layout:
+#   0 x, 1 y (feet), 2 z, 3 vx, 4 vz, 5 vy, 6 yaw, 7 pitch, 8 hp, 9 grounded
+P = [0, 0, 0, 0, 0, 0, 0, 0, 100, 1]
+# enemy extra: 10 alive, 11 walkphase, 12 aim_t, 13 death_t, 14 muzzle_t,
+#              15 wp index, 16 crouch, 17 think_t, 18 strafe, 19 flash
+E = [0, 0, 0, 0, 0, 0, 0, 0, 100, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]  # 20 stuck_t 21 lastx 22 lastz 23 crouch_amt
+
+fn extents(i, ex, ez) {
+    # rotated AABB half extents of box i, returned as [ex, ez]
+    c = abs(cos(BYAW[i]))
+    s = abs(sin(BYAW[i]))
+    ret [c * BSX[i] / 2 + s * BSZ[i] / 2, s * BSX[i] / 2 + c * BSZ[i] / 2]
+}
+
+fn ground_at(x, z, feet) {
+    g = 0 - 10
+    i = 0
+    while i < NB and i < len(BSOL) {
+        if BSOL[i] == 1 {
+            ee = extents(i, 0, 0)
+            if x >= BX[i] - ee[0] and x <= BX[i] + ee[0] and z >= BZ[i] - ee[1] and z <= BZ[i] + ee[1] {
+                top = BY[i] + BSY[i] / 2
+                if top > g and top <= feet + 0.6 { g = top }
+            }
+        }
+        i = i + 1
+    }
+    ret g
+}
+
+fn blocked_at(x, y, z, rad, hgt) {
+    i = 0
+    while i < NB and i < len(BSOL) {
+        if BSOL[i] == 1 {
+            ee = extents(i, 0, 0)
+            if x + rad > BX[i] - ee[0] and x - rad < BX[i] + ee[0] and z + rad > BZ[i] - ee[1] and z - rad < BZ[i] + ee[1] {
+                top = BY[i] + BSY[i] / 2
+                bot = BY[i] - BSY[i] / 2
+                if top > y + 0.55 and bot < y + hgt { ret 1 }
+            }
+        }
+        i = i + 1
+    }
+    ret 0
+}
+
+fn move_actor(A, dt, rad, hgt) {
+    nx = A[0] + A[3] * dt
+    if blocked_at(nx, A[1], A[2], rad, hgt) == 0 { A[0] = nx }
+    nz = A[2] + A[4] * dt
+    if blocked_at(A[0], A[1], nz, rad, hgt) == 0 { A[2] = nz }
+    A[5] = A[5] - 19 * dt
+    A[1] = A[1] + A[5] * dt
+    g = ground_at(A[0], A[2], A[1])
+    if A[1] <= g {
+        if A[5] < 0 - 3 { A[9] = 2 }
+        A[1] = g
+        A[5] = 0
+        A[9] = 1
+    } else {
+        A[9] = 0
+    }
+    ret 0
+}
+
+# ray vs the solid boxes (slab test, in each box's own frame). Returns the
+# distance to the first hit, or maxd when nothing is hit.
+fn ray_boxes(ox, oy, oz, dx, dy, dz, maxd) {
+    best = maxd
+    i = 0
+    while i < NB and i < len(BSOL) {
+        if BSOL[i] == 1 {
+            yaw = BYAW[i]
+            c = cos(yaw)
+            s = sin(yaw)
+            rx = ox - BX[i]
+            rz = oz - BZ[i]
+            lx = rx * c + rz * s
+            lz = 0 - rx * s + rz * c
+            ddx = dx * c + dz * s
+            ddz = 0 - dx * s + dz * c
+            t0 = 0 - 100000
+            t1 = 100000
+            ok = 1
+            # x slab
+            if abs(ddx) < 0.000001 {
+                if lx < 0 - BSX[i] / 2 or lx > BSX[i] / 2 { ok = 0 }
+            } else {
+                ta = (0 - BSX[i] / 2 - lx) / ddx
+                tb = (BSX[i] / 2 - lx) / ddx
+                if ta > tb { tmp = ta
+                    ta = tb
+                    tb = tmp }
+                if ta > t0 { t0 = ta }
+                if tb < t1 { t1 = tb }
+            }
+            if ok == 1 {
+                if abs(ddz) < 0.000001 {
+                    if lz < 0 - BSZ[i] / 2 or lz > BSZ[i] / 2 { ok = 0 }
+                } else {
+                    ta = (0 - BSZ[i] / 2 - lz) / ddz
+                    tb = (BSZ[i] / 2 - lz) / ddz
+                    if ta > tb { tmp = ta
+                        ta = tb
+                        tb = tmp }
+                    if ta > t0 { t0 = ta }
+                    if tb < t1 { t1 = tb }
+                }
+            }
+            if ok == 1 {
+                if abs(dy) < 0.000001 {
+                    if oy < BY[i] - BSY[i] / 2 or oy > BY[i] + BSY[i] / 2 { ok = 0 }
+                } else {
+                    ta = (BY[i] - BSY[i] / 2 - oy) / dy
+                    tb = (BY[i] + BSY[i] / 2 - oy) / dy
+                    if ta > tb { tmp = ta
+                        ta = tb
+                        tb = tmp }
+                    if ta > t0 { t0 = ta }
+                    if tb < t1 { t1 = tb }
+                }
+            }
+            if ok == 1 and t1 >= t0 {
+                tt = t0
+                if tt < 0 { tt = 0 }
+                if tt > 0.01 and tt < best { best = tt }
+            }
+        }
+        i = i + 1
+    }
+    ret best
+}
+
+fn los(ax, ay, az, bx, by, bz) {
+    dx = bx - ax
+    dy = by - ay
+    dz = bz - az
+    d = sqrt(dx * dx + dy * dy + dz * dz)
+    if d < 0.01 { ret 1 }
+    hit = ray_boxes(ax, ay, az, dx / d, dy / d, dz / d, d)
+    if hit >= d - 0.05 { ret 1 }
+    ret 0
+}
+
+# ---------- particles and tracers ----------
+PN = 220
+PX = []
+PY = []
+PZ = []
+PVX = []
+PVY = []
+PVZ = []
+PCOL = []
+PLIFE = []
+pi = 0
+while pi < PN {
+    push(PX, 0)
+    push(PY, 0 - 50)
+    push(PZ, 0)
+    push(PVX, 0)
+    push(PVY, 0)
+    push(PVZ, 0)
+    push(PCOL, 0)
+    push(PLIFE, 0)
+    pi = pi + 1
+}
+pnext = 0
+
+fn burst(x, y, z, col, n, spd, cur) {
+    i = 0
+    while i < n {
+        j = cur
+        cur = (cur + 1) % PN
+        PX[j] = x
+        PY[j] = y
+        PZ[j] = z
+        a = randbelow(628) / 100
+        e = randbelow(100) / 100 - 0.3
+        PVX[j] = cos(a) * spd * (0.3 + randbelow(70) / 100)
+        PVZ[j] = sin(a) * spd * (0.3 + randbelow(70) / 100)
+        PVY[j] = e * spd + 1.2
+        PCOL[j] = col
+        PLIFE[j] = 0.35 + randbelow(40) / 100
+        i = i + 1
+    }
+    ret cur
+}
+
+# tracers: [x1,y1,z1,x2,y2,z2,life]
+TR = []
+
+fn tracer(x1, y1, z1, x2, y2, z2) {
+    push(TR, [x1, y1, z1, x2, y2, z2, 0.07])
+    ret 0
+}
+
+# ---------- sound ----------
+sfx_ok = snd_init()
+sound_on = 1
+s_shot = 0
+s_far = 0
+s_step = 0
+s_out = 0
+s_in = 0
+s_bolt = 0
+s_hurt = 0
+s_tick = 0
+s_fall = 0
+s_click = 0
+s_beep = 0
+if sfx_ok == 1 {
+    s_shot = snd_make(0)
+    s_far = snd_make(1)
+    s_step = snd_make(2)
+    s_out = snd_make(3)
+    s_in = snd_make(4)
+    s_bolt = snd_make(5)
+    s_hurt = snd_make(6)
+    s_tick = snd_make(8)
+    s_fall = snd_make(9)
+    s_click = snd_make(10)
+    s_beep = snd_make(11)
+}
+fn sfx(id, vol, pan, rate) {
+    if sound_on == 1 { snd_play(id, clamp(vol * VOLT / 8, 0, 1), clamp(pan, 0 - 1, 1), rate) }
+    ret 0
+}
+fn sfx_at(id, x, z, vol, rate) {
+    dx = x - P[0]
+    dz = z - P[2]
+    d = sqrt(dx * dx + dz * dz)
+    sfx(id, vol / (1 + d * 0.22), sin(atan2(dz, dx) - P[6]), rate)
+    ret 0
+}
+
+# ---------- settings + shop data (persisted to LONGSHOT.CFG) ----------
+# CFG: 0 fps_idx (0=15,1=25,2=30,3=60)  1 res (0=320x180, 1=400x225)
+#      2 sensitivity %  3 volume 0..10  4 invert pitch  5 screen shake
+#      6 coins  7 owned bitmask  8 gun skin  9 knife skin
+CFG = [1, 0, 100, 8, 0, 1, 0, 1, 0, 0]
+FPSCAPS = [67, 40, 33, 17]
+FPSNAMES = ["15 FPS", "25 FPS", "30 FPS", "60 FPS"]
+GUNCOLS = [rgb(30, 110, 205), rgb(200, 40, 60), rgb(50, 150, 70), rgb(40, 40, 60), rgb(230, 180, 60), rgb(225, 230, 235)]
+GUNPRICE = [0, 400, 600, 800, 2000, 1200]
+GUNNAME = ["STANDARD BLUE", "CRIMSON", "JUNGLE", "MIDNIGHT", "GOLD", "ARCTIC"]
+KCOLS = [rgb(200, 208, 218), rgb(45, 48, 55), rgb(240, 190, 70)]
+KPRICE = [0, 350, 1800]
+KNAME = ["STEEL KNIFE", "CARBON KNIFE", "GOLD KNIFE"]
+VOLT = 8
+
+fn cfg_load() {
+    if file_exists("LONGSHOT.CFG") == false { ret 0 }
+    f = split(read_file("LONGSHOT.CFG"), " ")
+    i = 0
+    while i < len(f) and i < 10 {
+        CFG[i] = num(f[i])
+        i = i + 1
+    }
+    ret 0
+}
+fn cfg_save() {
+    out = []
+    i = 0
+    while i < len(CFG) {
+        push(out, str(floor(CFG[i])))
+        i = i + 1
+    }
+    write_file("LONGSHOT.CFG", join(out, " "))
+    ret 0
+}
+
+# ---------- helpers ----------
+fn pad2(n) {
+    if n < 10 { ret "0" + str(n) }
+    ret str(n)
+}
+fn clock_str(sec) {
+    if sec < 0 { sec = 0 }
+    ret str(floor(sec / 60)) + ":" + pad2(floor(sec % 60))
+}
+
+# ---------- drawing people (Roblox-style boxes) ----------
+shirtc = rgb(200, 45, 60)
+pantsc = rgb(45, 70, 160)
+
+fn draw_person(x, y, z, yaw, walk, crouch, dead, aim, colshirt, colpants) {
+    fx = sin(yaw)
+    fz = 0 - cos(yaw)
+    rx = cos(yaw)
+    rz = sin(yaw)
+    drop = crouch * 0.28  # crouch is now an amount 0..1 (smooth)
+    if dead == 1 {
+        # fallen: body parts laid low, sinking handled by caller via y
+        m3d_box3(x, y + 0.16, z, 0.56, 0.3, 0.62, yaw, 0, colshirt, 0)
+        m3d_box3(x + fx * 0.55, y + 0.17, z + fz * 0.55, 0.34, 0.32, 0.34, yaw, 0, skin, 0)
+        m3d_box3(x + rx * 0.14, y + 0.16, z + rz * 0.14 - fz * 0.55, 0.17, 0.3, 0.7, yaw, 0, colpants, 0)
+        m3d_box3(x - rx * 0.14, y + 0.16, z - rz * 0.14 - fz * 0.55, 0.17, 0.3, 0.7, yaw, 0, colpants, 0)
+        ret 0
+    }
+    sw = sin(walk)
+    # legs
+    m3d_box3(x + rx * 0.12 + fx * sw * 0.14, y + 0.38 - drop * 0.4, z + rz * 0.12 + fz * sw * 0.14, 0.17, 0.76, 0.17, yaw, sw * 0.45, colpants, 0)
+    m3d_box3(x - rx * 0.12 - fx * sw * 0.14, y + 0.38 - drop * 0.4, z - rz * 0.12 - fz * sw * 0.14, 0.17, 0.76, 0.17, yaw, 0 - sw * 0.45, colpants, 0)
+    # torso and head
+    m3d_box(x, y + 1.08 - drop, z, 0.56, 0.62, 0.3, yaw, colshirt, 0)
+    m3d_box(x, y + 1.56 - drop, z, 0.36, 0.36, 0.36, yaw, skin, 0)
+    m3d_box(x, y + 1.78 - drop, z, 0.38, 0.1, 0.38, yaw, rgb(30, 30, 34), 0)
+    # arms: both pitched forward holding the rifle
+    m3d_box3(x + rx * 0.36 + fx * 0.22, y + 1.18 - drop, z + rz * 0.36 + fz * 0.22, 0.15, 0.62, 0.15, yaw, 1.15, colshirt, 0)
+    m3d_box3(x - rx * 0.36 + fx * 0.3, y + 1.18 - drop, z - rz * 0.36 + fz * 0.3, 0.15, 0.62, 0.15, yaw, 1.2, colshirt, 0)
+    # the rifle
+    gx2 = x + fx * 0.62 + rx * 0.05
+    gz2 = z + fz * 0.62 + rz * 0.05
+    m3d_box3(gx2, y + 1.34 - drop, gz2, 0.07, 0.1, 1.15, yaw, aim, rgb(28, 105, 205), 3)
+    m3d_box3(gx2 + fx * 0.35, y + 1.42 - drop, gz2 + fz * 0.35, 0.06, 0.06, 0.5, yaw, aim, rgb(20, 20, 24), 0)
+    ret 0
+}
+
+# project a world point to window pixels for name tags; returns [sx, sy, depth]
+fn project(x, y, z, yaw, pitch, fov) {
+    relx = x - P[0]
+    rely = y - (P[1] + eye_h)
+    relz = z - P[2]
+    cp = cos(pitch)
+    fwx = cp * sin(yaw)
+    fwy = sin(pitch)
+    fwz = 0 - cp * cos(yaw)
+    rtx = cos(yaw)
+    rtz = sin(yaw)
+    upx = 0 - rtz * fwy * 0
+    upx = rtx * 0 - rtz * fwy
+    upy = rtz * fwx - rtx * fwz
+    upz = rtx * fwy - 0
+    # up = right x fwd with right=(rtx,0,rtz): (0*fwz-rtz*fwy, rtz*fwx-rtx*fwz, rtx*fwy-0*fwx)
+    vx = relx * rtx + relz * rtz
+    vy = relx * upx + rely * upy + relz * upz
+    vd = relx * fwx + rely * fwy + relz * fwz
+    if vd < 0.3 { ret [0 - 100, 0 - 100, vd] }
+    focalw = (w / 2) / tan(fov / 2)
+    ret [w / 2 + vx * focalw / vd, h / 2 - vy * focalw / vd, vd]
+}
+
+# ---------- game state ----------
+# W: 0 slot, 1 ammo, 2 reload_t, 3 bolt_t, 4 flash_t, 5 ads_amt, 6 scope_tog,
+#    7 knife_t, 8 kick, 9 reload_stage
+W = [1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0]  # 10 inspect_t
+state = 0              # 0 menu, 1 playing, 2 round end, 3 match end
+paused = 0
+pscore = 0
+bscore = 0
+round_n = 1
+round_time = 120
+state_t = 0
+freeze_t = 0
+banner = ""
+feed = ""
+feed_t = 0
+hurt_t = 0
+hitm_t = 0
+hitm_kill = 0
+bob = 0
+land_dip = 0
+eye_h = 1.62
+cam_yaw = PI / 2
+cam_pitch = 0
+menu_t = 0
+step_t = 0
+running = true
+last = ticks()
+pspawn = [0 - 18, 0, 12]
+bspawn = [18, 0, 0 - 12]
+wps = [[0 - 13, 0 - 13], [13, 0 - 13], [13, 13], [0 - 13, 13], [0, 0 - 7], [0, 9]]
+
+# Sets up a round on map n: builds the world and resets both fighters.
+# Fuss functions cannot assign globals (that would be a local copy), so
+# this only mutates arrays and RETURNS the scalar settings for the caller.
+# Buy/equip shop item idx (0..5 guns, 6..8 knives). Mutates CFG only.
+# Returns 0 equipped, 1 bought+equipped, 2 not enough coins.
+fn shop_buy(idx) {
+    price = 0
+    bitv = pow(2, idx)
+    if idx < 6 { price = GUNPRICE[idx] } else { price = KPRICE[idx - 6] }
+    owned = floor(CFG[7] / bitv) % 2
+    if owned == 1 {
+        if idx < 6 { CFG[8] = idx } else { CFG[9] = idx - 6 }
+        cfg_save()
+        ret 0
+    }
+    if CFG[6] < price { ret 2 }
+    CFG[6] = CFG[6] - price
+    CFG[7] = CFG[7] + bitv
+    if idx < 6 { CFG[8] = idx } else { CFG[9] = idx - 6 }
+    cfg_save()
+    ret 1
+}
+
+fn setup_round(mapn) {
+    bf = build_map(mapn)
+    P[0] = SPAWN[0]
+    P[1] = 0
+    P[2] = SPAWN[1]
+    P[3] = 0
+    P[4] = 0
+    P[5] = 0
+    P[6] = SPAWN[2]
+    P[7] = 0
+    P[8] = 100
+    P[9] = 1
+    E[0] = SPAWN[3]
+    E[1] = 0
+    E[2] = SPAWN[4]
+    E[3] = 0
+    E[4] = 0
+    E[5] = 0
+    E[6] = SPAWN[5]
+    E[7] = 0
+    E[8] = 100
+    E[9] = 1
+    E[10] = 1
+    E[11] = 0
+    E[12] = 0
+    E[13] = 0
+    E[14] = 0
+    E[15] = 1
+    E[16] = 0
+    E[17] = 0
+    E[18] = 1
+    E[19] = 0
+    E[20] = 0
+    E[21] = E[0]
+    E[22] = E[2]
+    E[23] = 0
+    W[0] = 1
+    W[1] = 5
+    W[2] = 0
+    W[3] = 0
+    W[4] = 0
+    W[5] = 0
+    W[6] = 0
+    W[7] = 0
+    W[8] = 0
+    W[9] = 0
+    W[10] = 0
+    while len(TR) > 0 { pop(TR) }
+    ret [120, 0.8, len(BX), len(GX), bf[0], bf[1]]
+}
+
+bt = setup_round(1)
+round_time = bt[0]
+freeze_t = bt[1]
+NB = bt[2]
+NG = bt[3]
+SKYCOL = bt[4]
+FOGV = bt[5]
+lmx = neg1
+lmy = neg1
+pmdown = 0
+downx = 0
+downy = 0
+dragged = 0
+fire_now = 0
+hw = 0
+hs = 0
+ha = 0
+hd = 0
+hq = 0
+he = 0
+hup = 0
+hdn = 0
+hjp = 0
+hc = 0
+menu_page = 0
+set_sel = 0
+shop_sel = 0
+shop_msg = ""
+cfg_load()
+VOLT = CFG[3]
+resw = 320
+resh = 180
+if CFG[1] == 1 { resw = 400
+    resh = 225 }
+sensf = CFG[2] / 100
+pinv = 1
+if CFG[4] == 1 { pinv = 0 - 1 }
+m3d_init(resw, resh)
+
+# ---------- main loop ----------
+while running {
+    fstart = ticks()
+    now = ticks()
+    dt = (now - last) / 100
+    last = now
+    if dt > 0.05 { dt = 0.05 }
+    if dt < 0.001 { dt = 0.001 }
+    NB = len(BX)
+    NG = len(GX)
+
+    cam_yaw = P[6]
+    cam_pitch = P[7]
+
+    # ----- input (keys) -----
+    k = poll_key()
+    while k != neg1 {
+        if state == 0 {
+            if menu_page == 1 {
+                # settings page
+                if k == 129 or k == 119 or k == 87 { set_sel = (set_sel + 6) % 7 }
+                if k == 130 or k == 115 or k == 83 { set_sel = (set_sel + 1) % 7 }
+                adj = 0
+                if k == 132 or k == 100 or k == 68 { adj = 1 }
+                if k == 131 or k == 97 or k == 65 { adj = 0 - 1 }
+                if k == 10 or k == 13 or k == 32 { adj = 1 }
+                if adj != 0 {
+                    if set_sel == 0 { CFG[0] = (CFG[0] + adj + 4) % 4 }
+                    if set_sel == 1 {
+                        CFG[1] = 1 - CFG[1]
+                        resw = 320
+                        resh = 180
+                        if CFG[1] == 1 { resw = 400
+                            resh = 225 }
+                        m3d_init(resw, resh)
+                    }
+                    if set_sel == 2 { CFG[2] = clamp(CFG[2] + adj * 10, 50, 200)
+                        sensf = CFG[2] / 100 }
+                    if set_sel == 3 { CFG[3] = clamp(CFG[3] + adj, 0, 10)
+                        VOLT = CFG[3] }
+                    if set_sel == 4 { CFG[4] = 1 - CFG[4]
+                        pinv = 1
+                        if CFG[4] == 1 { pinv = 0 - 1 } }
+                    if set_sel == 5 { CFG[5] = 1 - CFG[5] }
+                    if set_sel == 6 { menu_page = 0 }
+                    cfg_save()
+                }
+                if k == 27 { menu_page = 0 }
+            } else if menu_page == 2 {
+                # shop page
+                if k == 129 or k == 119 or k == 87 { shop_sel = (shop_sel + 8) % 9 }
+                if k == 130 or k == 115 or k == 83 { shop_sel = (shop_sel + 1) % 9 }
+                if k == 10 or k == 13 or k == 32 {
+                    r = shop_buy(shop_sel)
+                    if r == 0 { shop_msg = "EQUIPPED"
+                        sfx(s_tick, 0.8, 0, 1) }
+                    if r == 1 { shop_msg = "BOUGHT + EQUIPPED"
+                        sfx(s_tick, 0.8, 0, 1.4) }
+                    if r == 2 { shop_msg = "NOT ENOUGH COINS"
+                        sfx(s_beep, 0.8, 0, 1) }
+                }
+                if k == 27 or k == 98 or k == 66 { menu_page = 0 }
+            } else {
+                if k == 27 { running = false }
+                if k == 49 or k == 50 or k == 51 {
+                    curmap = k - 48
+                    rtmp = setup_round(curmap)
+                    round_time = rtmp[0]
+                    freeze_t = rtmp[1]
+                    NB = rtmp[2]
+                    NG = rtmp[3]
+                    SKYCOL = rtmp[4]
+                    FOGV = rtmp[5]
+                    banner = MAPNAME[curmap - 1]
+                }
+                if k == 98 or k == 66 { menu_page = 2 }
+                if k == 111 or k == 79 { menu_page = 1 }
+                if k == 10 or k == 13 or k == 32 { rtmp = setup_round(curmap)
+                    round_time = rtmp[0]
+                    freeze_t = rtmp[1]
+                    NB = rtmp[2]
+                    NG = rtmp[3]
+                    SKYCOL = rtmp[4]
+                    FOGV = rtmp[5]
+                    pscore = 0
+                    bscore = 0
+                    round_n = 1
+                    state = 1
+                    paused = 0
+                    banner = "ROUND 1 - " + MAPNAME[curmap - 1] }
+            }
+        } else if state == 3 {
+            if k == 10 or k == 13 or k == 32 { rtmp = setup_round(curmap)
+                round_time = rtmp[0]
+                freeze_t = rtmp[1]
+                NB = rtmp[2]
+                NG = rtmp[3]
+                SKYCOL = rtmp[4]
+                FOGV = rtmp[5]
+                pscore = 0
+                bscore = 0
+                round_n = 1
+                state = 1
+                paused = 0
+                banner = "ROUND 1 - " + MAPNAME[curmap - 1] }
+            if k == 27 { state = 0
+                menu_page = 0 }
+        } else if state == 1 {
+            if k == 27 or k == 112 or k == 80 {
+                if paused == 0 { paused = 1 } else { state = 0 }
+            }
+            if paused == 0 and freeze_t <= 0 {
+                if k == 118 or k == 86 { W[6] = 1 - W[6] }
+                if k == 49 { W[0] = 1 }
+                if k == 50 { W[0] = 2 }
+                if k == 114 or k == 82 {
+                    if W[0] == 1 and W[1] < 5 and W[2] <= 0 { W[2] = 2.0
+                        W[9] = 0
+                        sfx(s_out, 0.7, 0, 1) }
+                }
+                if k == 110 or k == 78 { sound_on = 1 - sound_on }
+                if k == 102 or k == 70 { fire_now = 1 }
+                # event-held movement: a press holds the key for 0.4 s (key repeat
+                # refreshes it). Windowed key_down() alone is unreliable - it drops
+                # 1.5 s after the last event when the keyboard sends no repeats.
+                if k == 119 or k == 87 { hw = ticks() + 40 }
+                if k == 115 or k == 83 { hs = ticks() + 40 }
+                if k == 97 or k == 65 { ha = ticks() + 40 }
+                if k == 100 or k == 68 { hd = ticks() + 40 }
+                if k == 113 or k == 81 { hq = ticks() + 40 }
+                if k == 101 or k == 69 { he = ticks() + 40 }
+                if k == 129 { hup = ticks() + 40 }
+                if k == 130 { hdn = ticks() + 40 }
+                if k == 32 { hjp = ticks() + 40 }
+                if k == 99 or k == 67 { hc = ticks() + 40 }
+                if k == 105 or k == 73 { if W[10] <= 0 { W[10] = 2.0 } }
+                # tap-stepping (a bare press steps, like Bunker): held keys
+                # are handled smoothly in the movement code below
+                if key_down(k) == 0 {
+                    stp = 1.1
+                    if k == 119 or k == 87 or k == 129 {
+                        P[3] = P[3] + sin(P[6]) * stp
+                        P[4] = P[4] - cos(P[6]) * stp
+                    }
+                    if k == 115 or k == 83 or k == 130 {
+                        P[3] = P[3] - sin(P[6]) * stp * 0.8
+                        P[4] = P[4] + cos(P[6]) * stp * 0.8
+                    }
+                    if k == 97 or k == 65 {
+                        P[3] = P[3] - cos(P[6]) * stp * 0.9
+                        P[4] = P[4] - sin(P[6]) * stp * 0.9
+                    }
+                    if k == 100 or k == 68 {
+                        P[3] = P[3] + cos(P[6]) * stp * 0.9
+                        P[4] = P[4] + sin(P[6]) * stp * 0.9
+                    }
+                }
+            }
+        }
+        k = poll_key()
+    }
+
+    # mouse: drag to look, release without dragging = fire, right hold = scope
+    mx = mouse_x()
+    my = mouse_y()
+    mdown = mouse_down()
+    if state == 1 and paused == 0 and freeze_t <= 0 {
+        if mdown == 1 {
+            if lmx >= 0 {
+                P[6] = P[6] + (mx - lmx) * 0.0042 * sensf * (1 - W[5] * 0.75)
+                P[7] = P[7] - pinv * (my - lmy) * 0.0042 * sensf * (1 - W[5] * 0.75)
+                if P[7] > 1.3 { P[7] = 1.3 }
+                if P[7] < 0 - 1.3 { P[7] = 0 - 1.3 }
+                ddx = mx - downx
+                ddy = my - downy
+                if sqrt(ddx * ddx + ddy * ddy) > 9 { dragged = 1 }
+            }
+        }
+        if mdown == 1 and pmdown == 0 {
+            downx = mx
+            downy = my
+            dragged = 0
+        }
+        if mdown == 0 and pmdown == 1 and dragged == 0 and mx >= 0 {
+            fire_now = 1
+        }
+        lmx = mx
+        lmy = my
+    } else {
+        if poll_click() == 1 {
+            if state == 0 and menu_page == 1 {
+                ri = floor((num(env("CLICK_Y")) - (floor(h / 2) - 96)) / 26)
+                if ri >= 0 and ri < 7 {
+                    set_sel = ri
+                    if ri == 6 { menu_page = 0 }
+                    if ri == 0 { CFG[0] = (CFG[0] + 1) % 4 }
+                    if ri == 1 {
+                        CFG[1] = 1 - CFG[1]
+                        resw = 320
+                        resh = 180
+                        if CFG[1] == 1 { resw = 400
+                            resh = 225 }
+                        m3d_init(resw, resh)
+                    }
+                    if ri == 2 { CFG[2] = clamp(CFG[2] + 10, 50, 200)
+                        sensf = CFG[2] / 100 }
+                    if ri == 3 { CFG[3] = clamp(CFG[3] + 1, 0, 10)
+                        VOLT = CFG[3] }
+                    if ri == 4 { CFG[4] = 1 - CFG[4]
+                        pinv = 1
+                        if CFG[4] == 1 { pinv = 0 - 1 } }
+                    if ri == 5 { CFG[5] = 1 - CFG[5] }
+                    cfg_save()
+                }
+            } else if state == 0 and menu_page == 2 {
+                ri = floor((num(env("CLICK_Y")) - (floor(h / 2) - 96)) / 26)
+                if ri >= 0 and ri < 9 {
+                    shop_sel = ri
+                    r = shop_buy(ri)
+                    if r == 0 { shop_msg = "EQUIPPED"
+                        sfx(s_tick, 0.8, 0, 1) }
+                    if r == 1 { shop_msg = "BOUGHT + EQUIPPED"
+                        sfx(s_tick, 0.8, 0, 1.4) }
+                    if r == 2 { shop_msg = "NOT ENOUGH COINS"
+                        sfx(s_beep, 0.8, 0, 1) }
+                }
+            } else if state == 0 { rtmp = setup_round(curmap)
+                round_time = rtmp[0]
+                freeze_t = rtmp[1]
+                NB = rtmp[2]
+                NG = rtmp[3]
+                SKYCOL = rtmp[4]
+                FOGV = rtmp[5]
+                pscore = 0
+                bscore = 0
+                round_n = 1
+                state = 1
+                paused = 0
+                banner = "ROUND 1 - " + MAPNAME[curmap - 1] }
+            else if state == 3 { rtmp = setup_round(curmap)
+                round_time = rtmp[0]
+                freeze_t = rtmp[1]
+                NB = rtmp[2]
+                NG = rtmp[3]
+                SKYCOL = rtmp[4]
+                FOGV = rtmp[5]
+                pscore = 0
+                bscore = 0
+                round_n = 1
+                state = 1
+                paused = 0
+                banner = "ROUND 1 - " + MAPNAME[curmap - 1] }
+        }
+        lmx = neg1
+    }
+    pmdown = mdown
+
+    scoped = 0
+    if mouse_rdown() == 1 or W[6] == 1 { scoped = 1 }
+    if W[0] != 1 { scoped = 0 }
+    ads_goal = scoped
+    ads_rate = ads_goal - W[5]
+    W[5] = W[5] + ads_rate * min(1, dt * 11)
+
+    live = 0
+    if state == 1 and paused == 0 and freeze_t <= 0 { live = 1 }
+
+    # ----- player movement -----
+    if live == 1 {
+        if key_down("q") == 1 or key_down(131) == 1 or ticks() < hq { P[6] = P[6] - 2.3 * dt * sensf * (1 - W[5] * 0.7) }
+        if key_down("e") == 1 or key_down(132) == 1 or ticks() < he { P[6] = P[6] + 2.3 * dt * sensf * (1 - W[5] * 0.7) }
+        if key_down(129) == 1 or ticks() < hup { P[7] = P[7] + pinv * 1.7 * dt * sensf * (1 - W[5] * 0.7) }
+        if key_down(130) == 1 or ticks() < hdn { P[7] = P[7] - pinv * 1.7 * dt * sensf * (1 - W[5] * 0.7) }
+        if P[7] > 1.35 { P[7] = 1.35 }
+        if P[7] < 0 - 1.35 { P[7] = 0 - 1.35 }
+
+        crouch = 0
+        if key_down("c") == 1 or ticks() < hc { crouch = 1 }
+        sprint = 0
+        if shift_down() == 1 and crouch == 0 { sprint = 1 }
+        if scoped == 1 { sprint = 0 }
+        maxsp = 4.4
+        if sprint == 1 { maxsp = 7.0 }
+        if crouch == 1 { maxsp = 2.2 }
+        if scoped == 1 { maxsp = 2.1 }
+        if W[0] == 2 { maxsp = maxsp + 0.5 }
+
+        fwx2 = sin(P[6])
+        fwz2 = 0 - cos(P[6])
+        rtx2 = cos(P[6])
+        rtz2 = sin(P[6])
+        wishx = 0
+        wishz = 0
+        if key_down("w") == 1 or ticks() < hw { wishx = wishx + fwx2
+            wishz = wishz + fwz2 }
+        if key_down("s") == 1 or ticks() < hs { wishx = wishx - fwx2
+            wishz = wishz - fwz2 }
+        if key_down("d") == 1 or ticks() < hd { wishx = wishx + rtx2
+            wishz = wishz + rtz2 }
+        if key_down("a") == 1 or ticks() < ha { wishx = wishx - rtx2
+            wishz = wishz - rtz2 }
+        wl = sqrt(wishx * wishx + wishz * wishz)
+        if wl > 0.01 {
+            wishx = wishx / wl * maxsp
+            wishz = wishz / wl * maxsp
+        }
+        kk = min(1, dt * 9)
+        if P[9] != 1 { kk = min(1, dt * 1.5) }
+        P[3] = P[3] + (wishx - P[3]) * kk
+        P[4] = P[4] + (wishz - P[4]) * kk
+
+        if P[9] == 1 and (key_down(32) == 1 or ticks() < hjp) {
+            P[5] = 6.4
+            P[9] = 0
+        }
+        was_ground = P[9]
+        fallv = P[5]
+        move_actor(P, dt, 0.35, 1.8)
+        if was_ground != 1 and P[9] == 1 {
+            land_dip = min(0.16, abs(fallv) * 0.014) * CFG[5]
+            sfx(s_fall, 0.6, 0, 1)
+        }
+        spd = sqrt(P[3] * P[3] + P[4] * P[4])
+        if P[9] == 1 and spd > 0.6 {
+            bob = bob + dt * spd * 1.5
+            step_t = step_t + dt * spd
+            if step_t > 2.1 {
+                step_t = 0
+                sfx(s_step, 0.35, 0, 0.9 + randbelow(20) / 100)
+            }
+        }
+        if crouch == 1 { eye_h = eye_h + (1.05 - eye_h) * min(1, dt * 12) }
+        else { eye_h = eye_h + (1.62 - eye_h) * min(1, dt * 12) }
+    }
+
+    # ----- weapons -----
+    W[8] = W[8] * pow(2.718281828, 0 - dt * 7)
+    if W[10] > 0 { W[10] = W[10] - dt }
+    if W[4] > 0 { W[4] = W[4] - dt }
+    if W[7] > 0 { W[7] = W[7] - dt }
+    if W[3] > 0 {
+        W[3] = W[3] - dt
+        if W[3] <= 0 { sfx(s_bolt, 0.5, 0, 1.2) }
+    }
+    if W[2] > 0 {
+        W[2] = W[2] - dt
+        if W[9] == 0 and W[2] < 1.1 { W[9] = 1
+            sfx(s_in, 0.7, 0, 1) }
+        if W[2] <= 0 {
+            W[1] = 5
+            W[2] = 0
+            sfx(s_bolt, 0.6, 0, 1)
+        }
+    }
+    if live == 1 and fire_now == 1 {
+        fire_now = 0
+        if W[10] > 0 { W[10] = 0 }
+        if W[0] == 1 {
+            if W[2] > 0 or W[3] > 0 {
+                # busy: bolt still cycling / reloading
+            } else if W[1] <= 0 {
+                sfx(s_click, 0.8, 0, 1)
+                feed = "R - reload"
+                feed_t = 1.2
+            } else {
+                W[1] = W[1] - 1
+                W[3] = 1.05
+                W[4] = 0.05
+                sfx(s_shot, 0.95, 0, 1)
+                # spent casing pops out to the right; a breath of smoke at the muzzle
+                cwx = P[0] + sin(P[6]) * 0.9 + cos(P[6]) * 0.3
+                cwz = P[2] - cos(P[6]) * 0.9 + sin(P[6]) * 0.3
+                pnext = burst(cwx, P[1] + eye_h - 0.15, cwz, rgb(230, 180, 70), 1, 0.8, pnext)
+                mzx = P[0] + sin(P[6]) * 1.7
+                mzz = P[2] - cos(P[6]) * 1.7
+                pnext = burst(mzx, P[1] + eye_h - 0.05, mzz, rgb(185, 185, 190), 3, 0.45, pnext)
+                spread = 0.018
+                if scoped == 1 { spread = 0.0009 }
+                if P[9] != 1 { spread = spread + 0.012 }
+                syaw = P[6] + (randbelow(2000) - 1000) / 1000 * spread
+                spitch = P[7] + (randbelow(2000) - 1000) / 1000 * spread
+                cp2 = cos(spitch)
+                dx = cp2 * sin(syaw)
+                dy = sin(spitch)
+                dz = 0 - cp2 * cos(syaw)
+                oy = P[1] + eye_h
+                dwall = ray_boxes(P[0], oy, P[2], dx, dy, dz, 120)
+                # enemy hit?
+                hitd = 0 - 1
+                if E[10] == 1 {
+                    ecx = E[0] - P[0]
+                    ecz = E[2] - P[2]
+                    ecy = (E[1] + 0.95) - oy
+                    proj = ecx * dx + ecy * dy + ecz * dz
+                    if proj > 0 and proj < dwall {
+                        px2 = P[0] + dx * proj
+                        py2 = oy + dy * proj
+                        pz2 = P[2] + dz * proj
+                        hh = 0.5
+                        if E[23] > 0.5 { hh = 0.38 }
+                        if abs(px2 - E[0]) < 0.42 and abs(pz2 - E[2]) < 0.42 and py2 > E[1] - 0.1 and py2 < E[1] + 1.75 * hh + 0.1 {
+                            hitd = proj
+                        }
+                    }
+                }
+                if hitd > 0 {
+                    hx = P[0] + dx * hitd
+                    hy = oy + dy * hitd
+                    hz = P[2] + dz * hitd
+                    dmg = 62
+                    headshot = 0
+                    topy = E[1] + 1.75
+                    if E[23] > 0.5 { topy = E[1] + 1.25 }
+                    if hy > topy - 0.42 { dmg = 130
+                        headshot = 1 }
+                    E[8] = E[8] - dmg
+                    E[19] = 0.15
+                    pnext = burst(hx, hy, hz, red, 14, 2.2, pnext)
+                    hitm_t = 0.16
+                    hitm_kill = 0
+                    sfx(s_tick, 0.8, 0, 1)
+                    tracer(P[0] + dx * 1.2, oy - 0.12 + dy * 1.2, P[2] + dz * 1.2, hx, hy, hz)
+                    if E[8] <= 0 {
+                        E[10] = 0
+                        E[13] = 0
+                        pscore = pscore + 1
+                        CFG[6] = CFG[6] + 150
+                        hitm_kill = 1
+                        feed = "KILLED VIPER  [+150 COINS]"
+                        feed_t = 3
+                        sfx(s_fall, 0.8, 0, 0.8)
+                        state = 2
+                        state_t = 2.6
+                        banner = "WIN"
+                    }
+                } else {
+                    hx = P[0] + dx * dwall
+                    hy = oy + dy * dwall
+                    hz = P[2] + dz * dwall
+                    if dwall < 119 {
+                        pnext = burst(hx, hy, hz, amber, 7, 1.6, pnext)
+                    }
+                    tracer(P[0] + dx * 1.2, oy - 0.12 + dy * 1.2, P[2] + dz * 1.2, hx, hy, hz)
+                }
+                W[8] = 1
+                P[7] = P[7] + 0.016
+                if scoped == 1 { P[7] = P[7] + 0.004 }
+            }
+        } else {
+            # knife swing
+            if W[7] <= 0.08 {
+                W[7] = 0.42
+                sfx(s_out, 0.5, 0, 1.6)
+                ddx2 = E[0] - P[0]
+                ddz2 = E[2] - P[2]
+                dd2 = sqrt(ddx2 * ddx2 + ddz2 * ddz2)
+                face = sin(P[6]) * ddx2 - cos(P[6]) * ddz2
+                if E[10] == 1 and dd2 < 2.3 and face > 0 {
+                    E[8] = E[8] - 55
+                    E[19] = 0.15
+                    pnext = burst(E[0], E[1] + 1.1, E[2], red, 10, 1.8, pnext)
+                    hitm_t = 0.16
+                    sfx(s_tick, 0.8, 0, 0.8)
+                    if E[8] <= 0 {
+                        E[10] = 0
+                        E[13] = 0
+                        pscore = pscore + 1
+                        CFG[6] = CFG[6] + 150
+                        hitm_kill = 1
+                        feed = "KNIFED VIPER  [+150 COINS]"
+                        feed_t = 3
+                        state = 2
+                        state_t = 2.6
+                        banner = "WIN"
+                    }
+                }
+            }
+        }
+    }
+    fire_now = 0
+    sway_t = sway_t + dt
+    if hurt_t > 0 { hurt_t = hurt_t - dt }
+    if hitm_t > 0 { hitm_t = hitm_t - dt }
+    if feed_t > 0 { feed_t = feed_t - dt }
+    if land_dip > 0 { land_dip = land_dip * pow(2.718281828, 0 - dt * 9) }
+    if E[19] > 0 { E[19] = E[19] - dt }
+
+    # ----- the bot -----
+    if state == 1 and paused == 0 and freeze_t <= 0 {
+        if E[10] == 1 {
+            eyc = E[1] + 1.3
+            if E[16] == 1 { eyc = E[1] + 0.9 }
+            see = los(E[0], eyc, E[2], P[0], P[1] + eye_h, P[2])
+            dxp = P[0] - E[0]
+            dzp = P[2] - E[2]
+            distp = sqrt(dxp * dxp + dzp * dzp)
+            E[17] = E[17] - dt
+            if E[17] <= 0 {
+                E[17] = 0.25 + randbelow(30) / 100
+                if see == 1 {
+                    E[6] = atan2(dxp, 0 - dzp)
+                    if randbelow(100) < 22 { E[16] = 1 - E[16] }
+                    E[18] = 0 - E[18]  # flip strafe direction (+1 <-> -1)
+                }
+            }
+            if see == 1 and distp < 50 {
+                # combat: hold an angle, strafe, aim, then fire
+                if E[6] < 0 { E[6] = E[6] + PI * 2 }
+                want = atan2(dxp, 0 - dzp)
+                turn = want - E[6]
+                while turn > PI { turn = turn - PI * 2 }
+                while turn < 0 - PI { turn = turn + PI * 2 }
+                E[6] = E[6] + clamp(turn, 0 - dt * 2.2, dt * 2.2)
+                E[7] = atan2((P[1] + eye_h) - eyc, distp)
+                sfx2 = 0
+                # strafe sideways, keep mid range
+                sfx2 = E[6]
+                stx = cos(E[6]) * E[18] * 2.0
+                stz = sin(E[6]) * E[18] * 2.0
+                if distp > 26 {
+                    stx = stx + dxp / distp * 2.6
+                    stz = stz + dzp / distp * 2.6
+                }
+                if distp < 9 {
+                    stx = stx - dxp / distp * 2.2
+                    stz = stz - dzp / distp * 2.2
+                }
+                E[3] = stx
+                E[4] = stz
+                E[12] = E[12] + dt
+                E[11] = E[11] + dt * 5
+                if E[12] > 1.0 + randbelow(60) / 100 {
+                    E[12] = 0
+                    E[14] = 0.06
+                    sfx_at(s_far, E[0], E[2], 0.9, 1)
+                    hitp = 0.34 - distp * 0.004
+                    pspd = sqrt(P[3] * P[3] + P[4] * P[4])
+                    hitp = hitp - pspd * 0.022
+                    if P[9] != 1 { hitp = hitp - 0.08 }
+                    if scoped == 1 { hitp = hitp + 0.04 }
+                    if hitp < 0.04 { hitp = 0.04 }
+                    if randbelow(1000) / 1000 < hitp {
+                        dmgp = 30 + randbelow(25)
+                        P[8] = P[8] - dmgp
+                        hurt_t = 0.6
+                        sfx(s_hurt, 0.8, 0, 1)
+                        pnext = burst(P[0], P[1] + eye_h, P[2], red, 8, 1.6, pnext)
+                        # tracer ends on the player
+                        mx3 = E[0] + sin(E[6]) * 0.8
+                        mz3 = E[2] - cos(E[6]) * 0.8
+                        tracer(mx3, eyc, mz3, P[0], P[1] + eye_h, P[2])
+                        if P[8] <= 0 {
+                            bscore = bscore + 1
+                            feed = "VIPER got you"
+                            feed_t = 3
+                            state = 2
+                            state_t = 2.6
+                            banner = "LOSE"
+                        }
+                    } else {
+                        mx3 = E[0] + sin(E[6]) * 0.8
+                        mz3 = E[2] - cos(E[6]) * 0.8
+                        exv = P[0] + (randbelow(200) - 100) / 60
+                        eyv = P[1] + eye_h + (randbelow(160) - 100) / 80
+                        ezv = P[2] + (randbelow(200) - 100) / 60
+                        tracer(mx3, eyc, mz3, exv, eyv, ezv)
+                        dw = ray_boxes(mx3, eyc, mz3, (exv - mx3) / 20, (eyv - eyc) / 20, (ezv - mz3) / 20, 40)
+                        pnext = burst(exv, eyv, ezv, amber, 5, 1.3, pnext)
+                    }
+                }
+            } else {
+                # patrol waypoints
+                E[12] = 0
+                dxw = WPX[E[15]] - E[0]
+                dzw = WPZ[E[15]] - E[2]
+                dw2 = sqrt(dxw * dxw + dzw * dzw)
+                if dw2 < 1.2 {
+                    E[15] = (E[15] + 1) % len(WPX)
+                } else {
+                    want = atan2(dxw, 0 - dzw)
+                    if E[6] < 0 { E[6] = E[6] + PI * 2 }
+                    turn = want - E[6]
+                    while turn > PI { turn = turn - PI * 2 }
+                    while turn < 0 - PI { turn = turn + PI * 2 }
+                    E[6] = E[6] + clamp(turn, 0 - dt * 1.8, dt * 1.8)
+                    E[3] = sin(E[6]) * 2.8
+                    E[4] = 0 - cos(E[6]) * 2.8
+                    E[11] = E[11] + dt * 6
+                }
+            }
+            move_actor(E, dt, 0.35, 1.8)
+            # smooth crouch amount toward its target
+            E[23] = E[23] + clamp(E[16] - E[23], 0 - dt * 3, dt * 3)
+            # unstuck: wants to move but is not moving -> hop and pick a new line
+            wmv = sqrt(E[3] * E[3] + E[4] * E[4])
+            dxm = E[0] - E[21]
+            dzm = E[2] - E[22]
+            if wmv > 1.2 and sqrt(dxm * dxm + dzm * dzm) < dt * 0.6 and E[9] == 1 {
+                E[20] = E[20] + dt
+                if E[20] > 0.6 {
+                    E[20] = 0
+                    E[5] = 6.2
+                    E[18] = 0 - E[18]
+                    E[15] = (E[15] + 1) % len(WPX)
+                }
+            } else { E[20] = 0 }
+            E[21] = E[0]
+            E[22] = E[2]
+        }
+        if E[14] > 0 { E[14] = E[14] - dt }
+    }
+    if E[10] == 0 and E[13] < 1 { E[13] = E[13] + dt * 0.8 }
+
+    # ----- round flow -----
+    if state == 1 {
+        if freeze_t > 0 { freeze_t = freeze_t - dt }
+        if freeze_t <= 0 {
+            round_time = round_time - dt
+            if round_time <= 0 {
+                round_time = 0
+                state = 2
+                state_t = 2.6
+                banner = "TIME"
+                feed = "Round drawn - no score"
+                feed_t = 3
+            }
+        }
+    } else if state == 2 {
+        state_t = state_t - dt
+        if state_t <= 0 {
+            if pscore >= 6 or bscore >= 6 {
+                if pscore >= 6 { CFG[6] = CFG[6] + 500 }
+                if banner == "WIN" { CFG[6] = CFG[6] + 200 }
+                cfg_save()
+                state = 3
+                banner = "MATCH"
+            } else {
+                if banner == "WIN" { CFG[6] = CFG[6] + 200 }
+                cfg_save()
+                round_n = round_n + 1
+                curmap = (round_n - 1) % 3 + 1
+                rtmp = setup_round(curmap)
+                round_time = rtmp[0]
+                freeze_t = rtmp[1]
+                NB = rtmp[2]
+                NG = rtmp[3]
+                SKYCOL = rtmp[4]
+                FOGV = rtmp[5]
+                state = 1
+                banner = "ROUND " + str(round_n) + " - " + MAPNAME[curmap - 1]
+            }
+        }
+    }
+
+    # ----- particles / tracers update -----
+    i = 0
+    while i < PN {
+        if PLIFE[i] > 0 {
+            PLIFE[i] = PLIFE[i] - dt
+            PVY[i] = PVY[i] - 7 * dt
+            PX[i] = PX[i] + PVX[i] * dt
+            PY[i] = PY[i] + PVY[i] * dt
+            PZ[i] = PZ[i] + PVZ[i] * dt
+            g2 = ground_at(PX[i], PZ[i], PY[i])
+            if PY[i] < g2 { PY[i] = g2 }
+        }
+        i = i + 1
+    }
+    ti = len(TR) - 1
+    while ti >= 0 {
+        TR[ti][6] = TR[ti][6] - dt
+        if TR[ti][6] <= 0 {
+            # remove by swap-with-last
+            lasti = len(TR) - 1
+            TR[ti] = TR[lasti]
+            pop(TR)
+        }
+        ti = ti - 1
+    }
+
+    # ================= DRAW =================
+    fov = 1.15 + W[5] * (0.32 - 1.15)
+    pspd2 = sqrt(P[3] * P[3] + P[4] * P[4])
+    if P[9] == 1 and pspd2 > 5.2 { fov = fov + 0.05 }
+    kickpitch = W[8] * 0.05
+    if scoped == 1 { kickpitch = W[8] * 0.02 }
+    kickpitch = kickpitch + sin(sway_t * 1.6) * 0.0016 * W[5]
+    if CFG[5] == 0 { kickpitch = 0 }
+    eye_y = P[1] + eye_h + sin(bob * 2) * 0.028 * min(1, pspd2 / 4) - land_dip
+    if state == 0 {
+        menu_t = menu_t + dt
+        mx8 = cos(menu_t * 0.11) * 13
+        mz8 = sin(menu_t * 0.11) * 9
+        camyaw = atan2(0 - mx8, mz8)
+        m3d_sky(SKYCOL)
+        m3d_light(0.42, 0.45, 0.8, 0.35, FOGV)
+        m3d_cam(mx8, 3.1, mz8, camyaw, 0 - 0.18, 1.05)
+    } else {
+        m3d_sky(SKYCOL)
+        m3d_light(0.42, 0.45, 0.8, 0.35, FOGV)
+        m3d_cam(P[0], eye_y, P[2], P[6], P[7] + kickpitch, fov)
+    }
+    # coloured zone lights + muzzle flash
+    m3d_plight(0 - 15, 2.8, 0 - 2, rgb(255, 70, 70), 13, 0.85)
+    m3d_plight(15, 2.8, 2, rgb(60, 110, 255), 13, 0.85)
+    if W[4] > 0 {
+        mfx = P[0] + sin(P[6]) * 1.3
+        mfz = P[2] - cos(P[6]) * 1.3
+        m3d_plight(mfx, eye_y, mfz, rgb(255, 180, 70), 9, 2.2)
+    }
+    if E[14] > 0 {
+        m3d_plight(E[0], E[1] + 1.4, E[2], rgb(255, 170, 80), 10, 1.6)
+    }
+    # world
+    i = 0
+    while i < NB {
+        m3d_box(BX[i], BY[i], BZ[i], BSX[i], BSY[i], BSZ[i], BYAW[i], BCOL[i], BMODE[i])
+        i = i + 1
+    }
+    i = 0
+    while i < NG {
+        m3d_wedge(GX[i], GY[i], GZ[i], GSX[i], GSY[i], GSZ[i], GYAW[i], GCOL[i], GMOD[i])
+        i = i + 1
+    }
+    # the bot (or the menu's idle dummy)
+    if state == 0 {
+        draw_person(0, 0, 0, menu_t * 0.4, 0, 0, 0, 0, shirtc, pantsc)
+    } else {
+        ey3 = E[1]
+        if E[10] == 0 { ey3 = E[1] - E[13] * 0.4 }
+        edead = 0
+        if E[10] == 0 { edead = 1 }
+        draw_person(E[0], ey3, E[2], E[6], E[11], E[23], edead, E[7], shirtc, pantsc)
+    }
+    # particles and tracers
+    i = 0
+    while i < PN {
+        if PLIFE[i] > 0 {
+            m3d_box(PX[i], PY[i], PZ[i], 0.07, 0.07, 0.07, 0, PCOL[i], 0)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < len(TR) {
+        t = TR[i]
+        dx3 = t[3] - t[0]
+        dy3 = t[4] - t[1]
+        dz3 = t[5] - t[2]
+        ln = sqrt(dx3 * dx3 + dy3 * dy3 + dz3 * dz3)
+        if ln > 0.05 {
+            m3d_box3((t[0] + t[3]) / 2, (t[1] + t[4]) / 2, (t[2] + t[5]) / 2, 0.022, 0.022, ln, atan2(dx3, 0 - dz3), atan2(dy3, sqrt(dx3 * dx3 + dz3 * dz3)), rgb(255, 220, 110), 0)
+        }
+        i = i + 1
+    }
+    # held weapon (view space), hidden while scoped
+    if state != 0 and W[5] < 0.6 {
+        gunx = 0.27 - W[5] * 0.27
+        guny = 0 - 0.3 + sin(bob * 2) * 0.012 * min(1, pspd2 / 4) - land_dip * 0.4
+        gunz = 0.55 + W[8] * 0.09
+        gunpitch = 0
+        if W[3] > 0.55 { gunpitch = 0.35 }
+        if W[3] > 0 and W[3] <= 0.55 { gunpitch = 0.1 }
+        if W[2] > 0 { gunpitch = 0.5 }
+        gunpitch = gunpitch + W[8] * 0.1
+        gyaw = 0
+        if pspd2 > 5.5 and P[9] == 1 { gyaw = 0.55
+            guny = guny - 0.04 }
+        if W[10] > 0 {
+            iprog = 1 - W[10] / 2
+            iang = sin(iprog * PI)
+            gyaw = gyaw + iang * 1.1
+            gunpitch = gunpitch - iang * 0.45
+            gunx = gunx + iang * 0.04
+        }
+        if W[0] == 1 {
+            m3d_boxv(gunx, guny, gunz + 0.12, 0.09, 0.13, 0.55, gyaw, gunpitch, GUNCOLS[CFG[8]], 3)
+            m3d_boxv(gunx, guny + 0.035, gunz + 0.58, 0.045, 0.05, 0.5, gyaw, gunpitch, rgb(22, 22, 26), 0)
+            m3d_boxv(gunx, guny + 0.12, gunz + 0.08, 0.06, 0.07, 0.3, gyaw, gunpitch, rgb(18, 18, 22), 0)
+            magy = guny - 0.15
+            if W[2] > 0 { magy = magy - sin((1 - W[2] / 2) * PI) * 0.16 }
+            m3d_boxv(gunx, magy, gunz + 0.14, 0.07, 0.17, 0.12, gyaw, gunpitch, rgb(24, 24, 28), 0)
+            m3d_boxv(gunx, guny - 0.03, gunz - 0.32, 0.08, 0.13, 0.32, gyaw, gunpitch, GUNCOLS[CFG[8]], 3)
+            bm = 0
+            if W[3] > 0.55 { bm = 0.13 }
+            if W[3] > 0 and W[3] <= 0.55 { bm = 0.04 }
+            m3d_boxv(gunx + 0.075, guny + 0.05, gunz - 0.02 + bm, 0.035, 0.035, 0.09, 0, gunpitch, rgb(22, 22, 26), 0)
+            m3d_boxv(gunx + 0.1, guny + 0.05, gunz + 0.04 + bm, 0.05, 0.05, 0.05, 0, gunpitch, rgb(22, 22, 26), 0)
+            m3d_boxv(gunx, guny + 0.12, gunz + 0.24, 0.045, 0.055, 0.02, 0, gunpitch, rgb(120, 200, 255), 0)
+            m3d_boxv(gunx - 0.16, guny - 0.3, gunz - 0.05, 0.11, 0.11, 0.42, 0, 0.45 + gunpitch, rgb(35, 60, 120), 0)
+            m3d_boxv(gunx + 0.17, guny - 0.32, gunz - 0.12, 0.11, 0.11, 0.45, 0, 0.5 + gunpitch, rgb(35, 60, 120), 0)
+            m3d_boxv(gunx - 0.07, guny - 0.13, gunz + 0.05, 0.09, 0.09, 0.18, 0, gunpitch, skin, 0)
+            m3d_boxv(gunx + 0.06, guny - 0.1, gunz + 0.32, 0.09, 0.09, 0.16, 0, gunpitch, skin, 0)
+            if W[4] > 0 {
+                m3d_boxv(gunx, guny + 0.04, gunz + 0.88, 0.34, 0.05, 0.22, 0, gunpitch, rgb(255, 205, 70), 0)
+                m3d_boxv(gunx, guny + 0.04, gunz + 0.88, 0.05, 0.3, 0.22, 0, gunpitch, rgb(255, 160, 45), 0)
+            }
+        } else {
+            kpitch = gunpitch
+            kx = gunx + 0.05
+            if W[7] > 0 { kpitch = 0.5 - W[7] * 2.2
+                kx = kx + sin((0.42 - W[7]) / 0.42 * PI) * 0.18 }
+            m3d_boxv(kx, guny + 0.02, gunz + 0.25, 0.035, 0.1, 0.48, 0, kpitch, KCOLS[CFG[9]], 3)
+            m3d_boxv(kx, guny - 0.09, gunz + 0.02, 0.05, 0.14, 0.14, 0, kpitch, rgb(30, 30, 34), 0)
+            m3d_boxv(gunx + 0.03, guny - 0.16, gunz - 0.04, 0.09, 0.09, 0.18, 0, kpitch, skin, 0)
+        }
+    }
+    # scope mask + damage wash (all inside the view picture)
+    if state != 0 and W[5] > 0.55 {
+        cxv = resw / 2
+        cyv = resh / 2
+        radv = resw / 2 - 4
+        if resh / 2 - 4 < radv { radv = resh / 2 - 4 }
+        yy = 0
+        while yy < resh {
+            dyy = yy + 5 - cyv
+            if abs(dyy) >= radv {
+                m3d_rect(0, yy, resw, 9, black, 255)
+            } else {
+                half = sqrt(radv * radv - dyy * dyy)
+                if cxv - half > 0 { m3d_rect(0, yy, floor(cxv - half), 10, black, 255) }
+                if cxv + half < resw { m3d_rect(floor(cxv + half), yy, resw - floor(cxv + half), 9, black, 255) }
+            }
+            yy = yy + 9
+        }
+        m3d_rect(cxv - 1, cyv - radv, 2, radv * 2, black, 255)
+        m3d_rect(cxv - radv, cyv - 1, radv * 2, 2, black, 255)
+    }
+    if hurt_t > 0 {
+        m3d_rect(0, 0, resw, resh, rgb(200, 30, 40), floor(hurt_t * 90))
+    }
+    m3d_present(0, 0, w, h)
+
+    # ================= HUD (drawn over the 3D view) =================
+    if state == 0 {
+        fb_rect(floor(w / 2) - 320, floor(h / 2) - 170, 640, 320, rgb(10, 14, 20))
+        fb_rect(floor(w / 2) - 320, floor(h / 2) - 170, 640, 4, rgb(58, 107, 216))
+        if menu_page == 1 {
+            yfount_bold(floor(w / 2) - 110, floor(h / 2) - 150, "SETTINGS", white, 3)
+            setnames = ["FPS LIMIT", "RESOLUTION", "SENSITIVITY", "VOLUME", "INVERT PITCH", "SCREEN SHAKE", "BACK"]
+            ri = 0
+            while ri < 7 {
+                ry = floor(h / 2) - 96 + ri * 26
+                if ri == set_sel { fb_rect(floor(w / 2) - 280, ry - 3, 560, 22, rgb(30, 44, 66)) }
+                val = ""
+                if ri == 0 { val = FPSNAMES[CFG[0]] }
+                if ri == 1 { val = "400x225" }
+                if ri == 1 and CFG[1] == 0 { val = "320x180" }
+                if ri == 2 { val = str(floor(CFG[2])) + "%" }
+                if ri == 3 { val = str(floor(CFG[3])) + " / 10" }
+                if ri == 4 { val = "OFF" }
+                if ri == 4 and CFG[4] == 1 { val = "ON" }
+                if ri == 5 { val = "ON" }
+                if ri == 5 and CFG[5] == 0 { val = "OFF" }
+                yfount(floor(w / 2) - 270, ry, setnames[ri], white, 1)
+                yfount(floor(w / 2) + 150, ry, val, amber, 1)
+                ri = ri + 1
+            }
+            yfount(floor(w / 2) - 190, floor(h / 2) + 100, "arrows + Enter adjust - Esc back", muted, 1)
+        } else if menu_page == 2 {
+            yfount_bold(floor(w / 2) - 80, floor(h / 2) - 150, "SHOP", white, 3)
+            yfount(floor(w / 2) - 270, floor(h / 2) - 112, "COINS: " + str(floor(CFG[6])) + "   (kills +150, round win +200, match +500)", amber, 1)
+            ri = 0
+            while ri < 9 {
+                ry = floor(h / 2) - 96 + ri * 26
+                if ri == shop_sel { fb_rect(floor(w / 2) - 280, ry - 3, 560, 22, rgb(30, 44, 66)) }
+                nm = ""
+                pr = 0
+                bitv = pow(2, ri)
+                owned = floor(CFG[7] / bitv) % 2
+                eq = 0
+                if ri < 6 { nm = GUNNAME[ri]
+                    pr = GUNPRICE[ri]
+                    if CFG[8] == ri { eq = 1 } }
+                else { nm = KNAME[ri - 6]
+                    pr = KPRICE[ri - 6]
+                    if CFG[9] == ri - 6 { eq = 1 } }
+                st = str(floor(pr)) + " COINS"
+                if owned == 1 { st = "OWNED" }
+                if eq == 1 { st = "EQUIPPED" }
+                cc2 = white
+                if ri < 6 { cc2 = GUNCOLS[ri] }
+                else { cc2 = KCOLS[ri - 6] }
+                fb_rect(floor(w / 2) - 270, ry + 2, 18, 12, cc2)
+                yfount(floor(w / 2) - 240, ry, nm, white, 1)
+                yfount(floor(w / 2) + 150, ry, st, amber, 1)
+                ri = ri + 1
+            }
+            yfount(floor(w / 2) - 120, floor(h / 2) + 150, shop_msg, green, 1)
+        } else {
+            yfount_bold(floor(w / 2) - 150, floor(h / 2) - 152, "LONGSHOT", white, 4)
+            yfount(floor(w / 2) - 158, floor(h / 2) - 102, "1v1 SNIPER DUELS - FIRST TO 6", amber, 1)
+            yfount(floor(w / 2) - 270, floor(h / 2) - 58, "WASD move    mouse drag look    tap / F fire", muted, 1)
+            yfount(floor(w / 2) - 270, floor(h / 2) - 34, "right mouse scope    R reload    1 rifle  2 knife", muted, 1)
+            yfount(floor(w / 2) - 270, floor(h / 2) - 10, "Shift sprint   Space jump   C crouch   G inspect", muted, 1)
+            yfount(floor(w / 2) - 270, floor(h / 2) + 14, "P pause    B shop    O settings    1 2 3 map", muted, 1)
+            yfount(floor(w / 2) - 190, floor(h / 2) + 44, MAPNAME[curmap - 1] + "  (keys 1 2 3 - map)", amber, 1)
+            yfount(floor(w / 2) - 90, floor(h / 2) + 86, "COINS " + str(floor(CFG[6])), amber, 1)
+            yfount_bold(floor(w / 2) - 120, floor(h / 2) + 112, "ENTER or CLICK - START DUEL", green, 2)
+        }
+    } else {
+        # scoreboard, video style
+        sw2 = 430
+        sx2 = floor(w / 2) - sw2 / 2
+        fb_rect(sx2, 10, sw2, 44, rgb(12, 16, 22))
+        fb_rect(sx2 + 12, 18, 26, 26, rgb(40, 140, 90))
+        fb_rect(sx2 + sw2 - 38, 18, 26, 26, rgb(180, 45, 60))
+        yfount(sx2 + 48, 20, "YOU", white, 1)
+        yfount(sx2 + 48, 36, str(pscore), green, 1)
+        yfount(sx2 + sw2 - 120, 20, "VIPER", white, 1)
+        yfount(sx2 + sw2 - 120, 36, str(bscore), red, 1)
+        yfount(floor(w / 2) - 28, 16, clock_str(round_time), white, 2)
+        yfount(floor(w / 2) - 62, 40, "FIRST TO 6", muted, 1)
+        # crosshair dot (hip) / hitmarker
+        if W[5] < 0.55 {
+            fb_rect(floor(w / 2) - 1, floor(h / 2) - 1, 3, 3, white)
+        }
+        if hitm_t > 0 {
+            hc = white
+            if hitm_kill == 1 { hc = red }
+            cxh = floor(w / 2)
+            cyh = floor(h / 2)
+            fb_rect(cxh - 14, cyh - 14, 9, 3, hc)
+            fb_rect(cxh + 5, cyh - 14, 9, 3, hc)
+            fb_rect(cxh - 14, cyh + 11, 9, 3, hc)
+            fb_rect(cxh + 5, cyh + 11, 9, 3, hc)
+        }
+        # enemy name tag
+        if E[10] == 1 {
+            pr = project(E[0], E[1] + 2.05, E[2], P[6], P[7] + kickpitch, fov)
+            if pr[2] > 0.3 and pr[0] > 20 and pr[0] < w - 90 and pr[1] > 60 and pr[1] < h - 40 {
+                yfount(floor(pr[0]) - 20, floor(pr[1]), "VIPER", green, 1)
+                fb_rect(floor(pr[0]) - 21, floor(pr[1]) + 18, 42, 5, rgb(30, 30, 34))
+                fb_rect(floor(pr[0]) - 20, floor(pr[1]) + 19, floor(40 * clamp(E[8], 0, 100) / 100), 3, green)
+            }
+        }
+        # kill feed
+        if feed_t > 0 {
+            yfount(18, floor(h / 2) - 30, feed, amber, 1)
+        }
+        # health bar
+        hpx = floor(w / 2) - 110
+        fb_rect(hpx, h - 118, 220, 8, rgb(30, 34, 42))
+        fb_rect(hpx + 1, h - 117, floor(218 * clamp(P[8], 0, 100) / 100), 6, green)
+        yfount(hpx, h - 134, "YOU", white, 1)
+        # weapon slots, video style
+        slx = floor(w / 2) - 47
+        sly = h - 92
+        c1 = rgb(38, 44, 54)
+        c2 = rgb(38, 44, 54)
+        if W[0] == 1 { c1 = rgb(70, 110, 170) }
+        if W[0] == 2 { c2 = rgb(70, 110, 170) }
+        fb_rect(slx, sly, 44, 44, c1)
+        fb_rect(slx + 50, sly, 44, 44, c2)
+        yfount(slx + 5, sly + 4, "1", white, 1)
+        yfount(slx + 55, sly + 4, "2", white, 1)
+        fb_rect(slx + 6, sly + 22, 32, 6, rgb(30, 110, 205))
+        fb_rect(slx + 62, sly + 22, 26, 4, rgb(200, 208, 218))
+        if W[0] == 1 {
+            yfount(slx + 10, sly + 32, str(W[1]) + "/5", white, 1)
+        }
+        if W[2] > 0 {
+            yfount(floor(w / 2) - 40, floor(h / 2) + 30, "RELOADING", amber, 1)
+        }
+        if W[3] > 0 and W[2] <= 0 {
+            yfount(floor(w / 2) - 32, floor(h / 2) + 30, "BOLTING", muted, 1)
+        }
+        # round / match banners
+        if state == 2 or state == 3 or freeze_t > 0 {
+            bcol = white
+            if banner == "WIN" { bcol = green }
+            if banner == "LOSE" { bcol = red }
+            if banner == "MATCH" {
+                if pscore >= 6 { bcol = green }
+                else { bcol = red }
+            }
+            fb_rect(floor(w / 2) - 170, floor(h / 2) - 60, 340, 64, rgb(10, 14, 20))
+            yfount_bold(floor(w / 2) - len(banner) * 12, floor(h / 2) - 44, banner, bcol, 3)
+            if state == 3 {
+                yfount(floor(w / 2) - 190, floor(h / 2) + 18, "ENTER - rematch    Esc - menu", muted, 1)
+            }
+        }
+        if paused == 1 {
+            fb_rect(floor(w / 2) - 160, floor(h / 2) - 50, 320, 80, rgb(10, 14, 20))
+            yfount_bold(floor(w / 2) - 70, floor(h / 2) - 30, "PAUSED", white, 3)
+            yfount(floor(w / 2) - 150, floor(h / 2) + 8, "Esc - resume      Esc again - quit", muted, 1)
+        }
+        if sound_on == 0 {
+            yfount(w - 130, h - 30, "SOUND OFF", dim2, 1)
+        }
+    }
+
+    chide = 0
+    if state == 1 and paused == 0 { chide = 1 }
+    cursor_hide(chide)
+    fb_present()
+    # frame pacing: cap at ~25 fps so the game never starves the GUI
+    felapsed = (ticks() - fstart) * 10
+    capms = FPSCAPS[CFG[0]]
+    if state == 0 { capms = capms + 17 }
+    if felapsed < capms { sleep_ms(capms - felapsed) }
+}

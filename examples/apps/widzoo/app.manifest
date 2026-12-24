@@ -1,0 +1,9 @@
+id=WIDZOO
+name=Widget Zoo
+version=1.0.0
+author=Porter
+icon=10
+desc=Click-through tour of every Fuss GUI part: field, spinbox, combobox, treeview, dialogs, SrcView editor
+perms=framebuffer,input,storage
+requires=amdroid1.10+
+entry=MAIN.FAS

@@ -1,0 +1,199 @@
+# Camera Viewer - live colour preview from a USB (UVC) camera.
+# Frames come from the persistent-stream builtins: cam_start() opens the
+# session once, cam_frame() returns the next frame as [w, h, rgb, gray, fmt]
+# (rgb for display, gray for QR). AUTO-QR runs the quirc detector on every
+# frame. SCAN NOW decodes the current frame on demand. With no camera the
+# window stays open and re-checks once a second (ticks-gated, so the retry
+# costs nothing between checks and never stalls the desktop).
+# Decoded text is shown and saved to QRRESULT.TXT. Esc leaves.
+
+fn rgb(r, g, b) { ret r * 65536 + g * 256 + b }
+
+bg     = rgb(16, 20, 24)
+bar    = rgb(28, 35, 40)
+panel  = rgb(24, 30, 36)
+accent = rgb(61, 220, 151)
+white  = rgb(242, 245, 247)
+muted  = rgb(154, 167, 176)
+dim    = rgb(110, 125, 135)
+
+w = fb_width()
+h = fb_height()
+margin = 24
+phone = env("PHONE") == "1"
+if phone { margin = 16 }
+
+btn_y = 56
+btn_h = 30
+b1x = margin
+b2x = margin + 122
+b3x = margin + 264
+area_y = 118
+area_h = h - area_y - 70
+
+status = "Looking for a UVC camera..."
+result = ""
+img_w = 0
+img_h = 0
+img_fmt = 0
+frame_rgb = bytes(1)
+frame_gray = bytes(1)
+disp_x = margin
+disp_y = area_y
+disp_w = w - 2 * margin
+disp_h = area_h
+streaming = 0
+autoqr = 1
+showstats = 1
+scanreq = 0
+retry_at = 0
+frames = 0
+fps = 0
+fps_t = ticks()
+none = 0 - 1
+running = true
+
+while running {
+    # ---------- input ----------
+    k = poll_key()
+    while k != none {
+        if k == 27 { running = false }
+        k = poll_key()
+    }
+    if poll_click() == 1 {
+        cx = floor(num(env("CLICK_X")))
+        cy = floor(num(env("CLICK_Y")))
+        if cx >= b1x and cx < b1x + 110 and cy >= btn_y and cy < btn_y + btn_h { autoqr = 1 - autoqr }
+        if cx >= b2x and cx < b2x + 130 and cy >= btn_y and cy < btn_y + btn_h { scanreq = 1 }
+        if cx >= b3x and cx < b3x + 110 and cy >= btn_y and cy < btn_y + btn_h { showstats = 1 - showstats }
+    }
+
+    # ---------- camera ----------
+    if streaming == 0 {
+        if ticks() >= retry_at {
+            retry_at = ticks() + 100
+            if cam_start() == 1 {
+                streaming = 1
+                status = "Camera connected - live preview."
+            } else {
+                status = "No camera frame: attach a UVC webcam (retrying 1x/sec)."
+            }
+        }
+    } else {
+        r = cam_frame()
+        if r[0] > 0 {
+            img_w = r[0]
+            img_h = r[1]
+            frame_rgb = r[2]
+            frame_gray = r[3]
+            img_fmt = r[4]
+            frames = frames + 1
+            disp_w = w - 2 * margin
+            disp_h = floor(img_h * disp_w / img_w)
+            if disp_h > area_h {
+                disp_h = area_h
+                disp_w = floor(img_w * disp_h / img_h)
+            }
+            if disp_w < 1 { disp_w = 1 }
+            if disp_h < 1 { disp_h = 1 }
+            disp_x = margin + floor((w - 2 * margin - disp_w) / 2)
+            disp_y = area_y + floor((area_h - disp_h) / 2)
+            if autoqr == 1 {
+                t = qr_decode(frame_gray, img_w, img_h, 0, 0, img_w, img_h)
+                if t != "" {
+                    result = t
+                    write_file("QRRESULT.TXT", t)
+                    status = "QR code found (saved to QRRESULT.TXT)."
+                } else {
+                    result = ""
+                    status = "Camera " + str(img_w) + "x" + str(img_h) + " - scanning..."
+                }
+            }
+        } else {
+            cam_stop()
+            streaming = 0
+            retry_at = ticks() + 100
+            status = "Camera frame lost - reconnecting..."
+        }
+    }
+
+    # ---------- manual scan ----------
+    if scanreq == 1 {
+        scanreq = 0
+        if img_w == 0 {
+            status = "No frame yet - attach a camera first."
+        } else {
+            t = qr_decode(frame_gray, img_w, img_h, 0, 0, img_w, img_h)
+            if t != "" {
+                result = t
+                write_file("QRRESULT.TXT", t)
+                status = "QR code found (saved to QRRESULT.TXT)."
+            } else {
+                result = ""
+                status = "No QR code in this frame."
+            }
+        }
+    }
+
+    # ---------- fps meter ----------
+    now = ticks()
+    if now - fps_t >= 100 {
+        fps = floor(frames * 100 / (now - fps_t) + 0.5)
+        frames = 0
+        fps_t = now
+    }
+
+    # ---------- draw ----------
+    fb_clear(bg)
+    fb_rect(0, 0, w, 44, bar)
+    fb_text(margin, 14, "Camera Viewer - UVC preview - v1.0.1-E6430", muted, bar)
+
+    if autoqr == 1 {
+        fb_rrect(b1x, btn_y, 110, btn_h, 6, accent)
+        fb_text(b1x + 14, btn_y + 8, "AUTO-QR ON", bg, accent)
+    } else {
+        fb_rrect(b1x, btn_y, 110, btn_h, 6, panel)
+        fb_text(b1x + 10, btn_y + 8, "AUTO-QR OFF", white, panel)
+    }
+    fb_rrect(b2x, btn_y, 130, btn_h, 6, panel)
+    fb_text(b2x + 24, btn_y + 8, "SCAN NOW", white, panel)
+    if showstats == 1 {
+        fb_rrect(b3x, btn_y, 110, btn_h, 6, accent)
+        fb_text(b3x + 18, btn_y + 8, "STATS ON", bg, accent)
+    } else {
+        fb_rrect(b3x, btn_y, 110, btn_h, 6, panel)
+        fb_text(b3x + 14, btn_y + 8, "STATS OFF", white, panel)
+    }
+
+    fb_text(margin, btn_y + btn_h + 10, status, muted, bg)
+
+    if img_w > 0 {
+        fb_rrect(disp_x - 3, disp_y - 3, disp_w + 6, disp_h + 6, 4, panel)
+        fb_blit_rgb(frame_rgb, img_w, img_h, disp_x, disp_y, disp_w, disp_h)
+        if showstats == 1 {
+            fmtname = "?"
+            if img_fmt == 1 { fmtname = "MJPEG" }
+            if img_fmt == 2 { fmtname = "YUYV" }
+            fb_rect(disp_x + 6, disp_y + 6, 190, 22, panel)
+            fb_text(disp_x + 12, disp_y + 11, str(img_w) + "x" + str(img_h) + " " + fmtname + " " + str(fps) + " fps", white, panel)
+        }
+    } else {
+        fb_rrect(margin, area_y, w - 2 * margin, area_h, 6, panel)
+        fb_text(margin + 16, area_y + 16, "No camera frame yet.", white, panel)
+        fb_text(margin + 16, area_y + 38, "Attach a UVC webcam - it is re-checked once a second.", muted, panel)
+        if showstats == 1 {
+            fb_text(margin + 16, area_y + 64, "stats: no camera, 0 fps", dim, panel)
+        }
+    }
+
+    if result != "" {
+        show_r = result
+        if len(show_r) > 96 { show_r = substr(show_r, 0, 96) + "..." }
+        fb_text(margin, h - 52, "CODE: " + show_r, accent, bg)
+    }
+    fb_text(margin, h - 24, "AUTO-QR scans every frame. Esc leaves.", dim, bg)
+    fb_present()
+    sleep_ms(16)
+}
+
+cam_stop()

@@ -19,11 +19,13 @@
 void keyboard_init(void);
 void keyboard_irq(void);
 int  keyboard_getchar(void); /* -1 if none, else ASCII */
+int  keyboard_peek_char(void); /* next queued char without consuming, -1 if none */
 int  keyboard_has_input(void);
 int  keyboard_get_requested_vt(void);
 int  keyboard_peek_requested_vt(void);
 void keyboard_request_vt(int vt);
 int  keyboard_down(int c);                    /* is this key held right now? (PS/2 only; else 0) */
+int  keyboard_shift_down(void);               /* either Shift held (PS/2 only; else 0) */
 void keyboard_inject(int c);                 /* a key from another source (USB keyboard) */
 extern void (*keyboard_poll_hook)(void);      /* called while waiting for keys */
 #endif

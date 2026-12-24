@@ -1,0 +1,66 @@
+# Music - a tiny player built with the ui.* widgets. Fork it, restyle it, ship it.
+# It lists the .MP3 files in the disk root (8.3 names, e.g. SONG1.MP3).
+# Esc leaves and stops the music.
+
+fn is_mp3(name) {
+    n = len(name)
+    if n < 4 { ret false }
+    # last four characters must be .MP3 (char codes: '.'=46, 'M'=77, 'P'=80, '3'=51)
+    if char_code_at(name, n - 4) != 46 { ret false }
+    if char_code_at(name, n - 3) != 77 { ret false }
+    if char_code_at(name, n - 2) != 80 { ret false }
+    ret char_code_at(name, n - 1) == 51
+}
+
+tracks = []
+for f in files() {
+    if is_mp3(f) { push(tracks, f) }
+}
+if len(tracks) == 0 { push(tracks, "(no .MP3 files in the root)") }
+
+sel = 0
+playing = false
+vol = mp3_volume() * 100
+none = 0 - 1
+running = true
+while running {
+    ui_begin()
+    if ui_appbar("Music") == 1 { running = false }
+
+    ui_section("Tracks")
+    sel = ui_list("tracks", tracks, sel, 220)
+
+    ui_row()
+    if ui_button("Play") {
+        if mp3_play(tracks[sel]) == 1 { playing = true }
+    }
+    if ui_button("Stop", 1) {
+        mp3_stop()
+        playing = false
+    }
+    ui_end()
+
+    ui_space(4)
+    if playing {
+        ui_label("Playing " + tracks[sel] + "  " + str(floor(mp3_progress() * 100)) + " %")
+    } else {
+        ui_label("Stopped")
+    }
+    dummy = ui_slider("prog", 0, 1000, mp3_progress() * 1000)
+
+    ui_section("Volume")
+    vol = ui_slider("vol", 0, 100, vol)
+    mp3_volume(vol / 100)
+
+    ui_end()
+    fb_present()
+
+    if not mp3_playing() { playing = false }
+    k = poll_key()
+    while k != none {
+        if k == 27 { running = false }
+        k = poll_key()
+    }
+    sleep_ms(16)
+}
+mp3_stop()

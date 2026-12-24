@@ -19,8 +19,8 @@ typedef struct { u32 x, y, w, h; } rect_t;
 #define C_HOVER     0x2F3B44
 #define C_SHADOW    0x030405
 #define C_TEXT      0xF2F5F7
-#define C_MUTED     0x9AA7B0
-#define C_DIM       0x7F8D97
+#define C_MUTED     0xA5B3BC
+#define C_DIM       0x8FA1AD
 #define C_GOOD      0x3DDC97
 #define C_WARN      0xFFB547
 
@@ -104,6 +104,28 @@ typedef struct {
     /* Wallpaper: which one, fill or fit, and the file of "My picture" ("" = none) */
     int wall_id, wall_fit;
     char wall_file[64];
+    /* Window/island geometry and motion (Settings: Appearance + Dynamic Island) */
+    int curve_rad;           /* the one shared window/island curve, px 8..32 */
+    int strip_h;             /* island strip height on top/bottom edges, px 40..80 */
+    int strip_w;             /* island strip width on left/right edges, px 40..80 */
+    int anim_on;             /* animations on/off (the persisted ui_anim_on) */
+    int arena_mb;            /* heap (MB) for each windowed Fuss app, 2..90; applies to newly opened apps */
+    /* Liquid Glass (Settings: Appearance): 0 off, 1 classic glass, 2 Liquid Regular, 3 Liquid Clear */
+    int glass_mode;
+    int glass_reduce;        /* accessibility: reduce transparency (near-opaque glass, no liquid effects) */
+    int isl_fs;              /* island in a screen-filling app: 0 front, 1 hide + hover reveals (default), 2 hidden */
+    /* Liquid Glass knobs (Settings: Appearance). Every percentage field scales one
+     * hardcoded renderer constant in glass.c/ui.c; 100 = the look those constants
+     * gave before the knob existed. Appended last (prefs v11) so older AMDROID.CFG
+     * files keep their layout. */
+    int glass_blur_pct;      /* 0..100: backdrop blur radius = pct/10 at quarter size (old 0/1/2 steps: 20/40/70) */
+    int glass_opacity;       /* 0..100: % of the tint strength (100 = full tint) */
+    int glass_sheen;         /* 0..100: % of the top highlight */
+    int glass_edge;          /* 0..100: % of the rim/edge light */
+    int glass_dim;           /* 0..100: Liquid Clear dimming behind the glass (35 = the old 90/256) */
+    int glass_tintmix;       /* 0..100: % of the accent colour mixed into the tint (old fixed lerp 14/256 ~ 5) */
+    int glass_corner;        /* 0..24: extra px added to every glass panel's corner radius */
+    int glass_adapt;         /* 1: Liquid Regular adapts tint strength to the backdrop (0: fixed) */
 } ui_prefs_t;
 #define UI_KBD_THEMES 4          /* Night, Light, Ocean, Rose (see osk.c) */
 int  ui_pinned(int a);                       /* app a has a fixed place on the taskbar */
@@ -113,9 +135,13 @@ int  ui_portrait(void);                      /* the phone boot: framebuffer tall
 int  ui_keyboard_visible(void);
 extern ui_prefs_t ui_prefs;
 void ui_prefs_changed(void);
+void win_relayout(int animate);              /* windows.c: refit windows into the (possibly new) work area */
 int  ui_mouse_held(void);                    /* the mouse buttons now down (bit 0 = left) */
+int  ui_mouse_x(void);                       /* the pointer position, screen coords */
+int  ui_mouse_y(void);
 void ui_icon_scaled(int which, u32 x, u32 y, u32 size, u32 c);   /* an icon at 'size' px */
-void ui_settings_page(int page);             /* the page Settings shows next time it draws */
+void ui_settings_page(int page);
+void ui_open_named(const char *name);        /* open a built-in app by name */             /* the page Settings shows next time it draws */
 void ui_prefs_live(void);                    /* a slider moved: apply and save, repaint nothing (brightness re-shows the screen) */
 
 struct app;
@@ -124,6 +150,17 @@ struct app;
  * ui_msg_set(s) is a short form: a notification with just a title. */
 void        ui_notify(int app, const char *title, const char *body);
 void        ui_msg_set(const char *s);
+/* ---- a download as a live activity in the Dynamic Island (browser.c drives it) ----
+ * ui_download_begin: the clicked file becomes a ball at (from_x,from_y) and flies into the
+ * island, wherever the island is docked (top, bottom, or collapsed into a side bar — the
+ * card grows out of the bar exactly like a notification). ui_download_progress(pct, bytes):
+ * pct 0..100, or -1 when the total size is not known yet. ui_download_done(ok, saved_path):
+ * the icon morphs to a check (or a cross) for a moment, then the island goes back to
+ * whatever it was showing before the download. */
+void        ui_download_begin(const char *name, int from_x, int from_y);
+void        ui_download_progress(int pct, u32 bytes);
+void        ui_download_done(int ok, const char *path);
+int         ui_download_active(void);
 /* Everything that was announced, newest first (the Notification Center lists it). */
 #define UI_HIST_MAX 24
 int         ui_hist_count(void);
@@ -152,9 +189,13 @@ void ui_fill(rect_t r, u32 c);
 int  ui_ease(int t);
 u32  ui_lerp(u32 a, u32 b, int t);
 void ui_rrect(u32 x, u32 y, u32 w, u32 h, u32 r, u32 c);   /* rounded rectangle */
+void ui_rrect_tb(u32 x, u32 y, u32 w, u32 h, u32 rt, u32 rb, u32 c); /* top/bottom radii differ */
+void ui_rrect_4(u32 x, u32 y, u32 w, u32 h, u32 rtl, u32 rtr, u32 rbl, u32 rbr, u32 c); /* per-corner radii (dynamic window curve) */
 /* A panel with an edge: glass when the Glass setting is on, else edge colour + fill colour. */
 void ui_panel(u32 x, u32 y, u32 w, u32 h, u32 r, u32 edge, u32 fill);
 int  ui_glass_panel(u32 x, u32 y, u32 w, u32 h, u32 r);    /* the glass panel only; 0 when Glass is off */
+int  ui_glass_panel_tb(u32 x, u32 y, u32 w, u32 h, u32 rt, u32 rb); /* top/bottom radii differ */
+int  ui_glass_panel_4(u32 x, u32 y, u32 w, u32 h, u32 rtl, u32 rtr, u32 rbl, u32 rbr); /* per-corner radii */
 /* Anti-aliased primitives (coordinates are pixel-centred; cx,cy is an exact centre). */
 void ui_disc(int cx, int cy, int r, u32 c);                /* filled circle */
 void ui_ring(int cx, int cy, int r, int thick, u32 c);     /* circle outline */
@@ -194,7 +235,8 @@ enum { UI_ICO_START, UI_ICO_SEARCH, UI_ICO_FILES, UI_ICO_TASKS,
        UI_ICO_CONTACTS, UI_ICO_STAR, UI_ICO_DIALPAD, UI_ICO_MIC, UI_ICO_MIC_OFF,
        UI_ICO_SPEAKER, UI_ICO_PAUSE, UI_ICO_PLUS, UI_ICO_BACKSPACE, UI_ICO_CHECK,
        UI_ICO_TRASH, UI_ICO_PENCIL, UI_ICO_APPS, UI_ICO_LOCK, UI_ICO_BATTERY,
-       UI_ICO_ETH, UI_ICO_CLOSE, UI_ICO_MORE, UI_ICO_MESSAGE };
+       UI_ICO_ETH, UI_ICO_CLOSE, UI_ICO_MORE, UI_ICO_MESSAGE,
+       UI_ICO_MUSIC, UI_ICO_IMAGE, UI_ICO_CODE, UI_ICO_ARCHIVE, UI_ICO_EXE };
 
 /* ---- apps ----
  * open/close are optional (NULL). draw is called every frame with the
@@ -239,11 +281,11 @@ void phone_call_dyn_damage(void);            /* repaints just the call screen's 
 void phone_show_number(const char *number);         /* open the keypad with it typed in */
 
 /* The apps, in the order of their keys (1, 2, 3, ...). NULL-terminated. */
-#define UI_MAX_APPS 17
+#define UI_MAX_APPS 19
 extern const app_t *const ui_apps[UI_MAX_APPS + 1];
 /* Installed (.adp) apps run in windows of their own: these slots of ui_apps, after the
  * built-in apps and a NULL (so ui_app_count() and the lists of apps do not include them). */
-#define UI_FIRST_WIN 13
+#define UI_FIRST_WIN 15
 #define UI_NWIN      4
 int appwin_launch(const char *id);          /* opens an installed app in a window; 0 on success */
 void appwin_close(const char *id);          /* closes its windows (before it is removed) */

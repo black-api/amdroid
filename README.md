@@ -38,11 +38,30 @@ emulators (QEMU) and real hardware (BIOS and UEFI via GRUB).
   recording (saved as `VIDEOS/RECnnn.AVI`). Alt+Space, or the mic button on the
   phone, takes a spoken command (open an app, call, hang up, record, ...).
 
-Still missing: a file system on USB disks (the USB disk is reachable at block
-level only), USB hubs deeper than one level and the rest of the USB device
-classes, dynamic linking for ELF programs, signals, journaling for
-FAT32 writes (a crash in the middle of a directory update can still lose data),
-and TCP congestion control (sends are stop-and-wait).
+- **Browser:** tabs (each keeps its page), Back/Fwd/Reload/Home, a ⋮ menu with
+  Downloads, History and Bookmarks as internal `b-setting://` pages backed by files on
+  the disk, and downloads that never replace the page you are on: the clicked file flies
+  into the Dynamic Island as a ball, the island (inland or docked into a side bar) shows
+  the live progress, then a check, then goes back to what it was showing.
+- **Files:** an Explorer-style file manager — places pane, clickable breadcrumbs,
+  New folder / Rename / Delete / Properties, sort by name/size/type, search, list or
+  icon view, and a status bar with the free space.
+- **Sound everywhere:** one MP3 decoder (minimp3, public domain) shared by the Music
+  app, Files (double-click an MP3), Fuss (`mp3_play` and friends) and App Store app-page
+  trailers (`trailer=` in `store.meta`).
+- **`/tmp` and updates:** `/tmp` is RAM-backed and quota'd to a quarter of the detected
+  RAM (not hardcoded). The system updater (`update` in the shell, Settings > About)
+  checks GitHub releases, downloads this build's kernel (SHA-256 checked), stages it on
+  the USB stick's update volume and applies it at the next boot — automatically, daily,
+  when the toggle in Settings is on. Releases must publish the `amdroid-*.elf` assets
+  (`make release-elfs` builds them).
+
+Still missing: USB hubs deeper than one level and the rest of the USB device
+classes (USB-stick FAT32 volumes are browsable read-only in Files; the Am-Droid
+volume itself is writable), dynamic linking for ELF programs, signals, Opus/TURN
+for AMTEL/2 calls (still G.711 with hole-punching), a second Wi-Fi chip family,
+and a journal for FAT32 directory operations (file overwrites are already
+crash-ordered: data first, then the entry, then the old clusters are freed).
 
 ## Build
 
@@ -124,7 +143,7 @@ A part of the hardware that fails to start is left out instead of stopping the b
 
 ## Shell commands
 
-help, ls, cat, echo, pwd, free, uptime, clear, uname, reboot, diskls, diskcat, fuss, gui
+help, ls, cat, echo, pwd, free, tmp, uptime, clear, uname, reboot, shutdown, diskls, diskcat, fuss, gui, update, wifi, dhcp, ifconfig, date, hda, amtel, amd, hw, dmesg
 
 ## Fuss in the OS
 

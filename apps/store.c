@@ -26,9 +26,12 @@
 #include "amdroid/timer.h"
 #include "amdroid/fb.h"
 #include "amdroid/fat32.h"
+#include "amdroid/mp3.h"
 
 extern const app_t app_store;
+extern const app_t app_builder;
 extern void gui_damage_all(void);
+extern void win_open_app(int a, u64 now);
 extern void win_set_size(int a, int w, int h);
 extern void win_move(int a, int x, int y);
 extern void *kmalloc(unsigned long);
@@ -220,9 +223,12 @@ typedef struct {
     char category[16];
     char perms[64];
     char requires[16];
+    char devices[32];                /* build flavours it targets, comma list ("" = any) */
     u32 color;
     int featured;
+    int builtin;                      /* ships with the OS: OPEN launches it, nothing to download */
     u32 size;
+    char trailer[128];                  /* store-relative MP3 trailer path (store.meta trailer=), "" = none */
     char art[PKG_ART_MAX];            /* its icon drawing, empty if it has none */
 } capp_t;
 
@@ -261,8 +267,8 @@ static void parse_catalog(const char *d, u32 n){
         u32 len = j - i;
         if(len && d[i + len - 1] == '\r') len--;
         if(len >= 2 && d[i] == '@'){
-            if(len == 4 && d[i+1] == 'E' && d[i+2] == 'N' && d[i+3] == 'D') break;
-            if(ncat < CAT_MAX){
+            if(len == 4 && d[i+1] == 'E' && d[i+2] == 'N' && d[i+3] == 'D'){ a = 0; }
+            else if(ncat < CAT_MAX){
                 a = &cat[ncat++];
                 for(u32 k = 0; k < sizeof *a; k++) ((char *)a)[k] = 0;
                 u32 m = len - 1; if(m > PKG_ID_MAX - 1) m = PKG_ID_MAX - 1;
@@ -286,10 +292,12 @@ static void parse_catalog(const char *d, u32 n){
                 else if(seq(key, "category")) ui_copy(a->category, val, sizeof a->category);
                 else if(seq(key, "perms")) ui_copy(a->perms, val, sizeof a->perms);
                 else if(seq(key, "requires")) ui_copy(a->requires, val, sizeof a->requires);
+                else if(seq(key, "devices") || seq(key, "device")) ui_copy(a->devices, val, sizeof a->devices);
                 else if(seq(key, "color")) a->color = hexcol(val);
                 else if(seq(key, "art")) ui_copy(a->art, val, sizeof a->art);
                 else if(seq(key, "featured")) a->featured = val[0] == '1';
                 else if(seq(key, "size")) a->size = num(val);
+                else if(seq(key, "trailer")) ui_copy(a->trailer, val, sizeof a->trailer);
                 else if(seq(key, "desc") && !a->tagline[0]) ui_copy(a->tagline, val, sizeof a->tagline);
             }
         }
@@ -319,9 +327,63 @@ static int cat_of(const char *id){
     for(int i = 0; i < ncat; i++) if(seq(cat[i].id, id)) return i;
     return -1;
 }
+/* Fuss Builder ships with the OS, so it is always in the store: a featured entry
+ * whose OPEN button starts the built-in app (no download, no install). It is
+ * appended after every catalog parse, and kept even when the server is unreachable. */
+static void add_builtin_entry(void){
+    if(!ui_prefs.dev_mode){            /* Fuss Builder only lists in Developer Mode */
+        for(int m = 0; m < ncat; m++) if(seq(cat[m].id, "BUILDER")){
+            for(int k = m + 1; k < ncat; k++) cat[k - 1] = cat[k];
+            ncat--; break;
+        }
+        return;
+    }
+    for(int m = 0; m < ncat; m++) if(seq(cat[m].id, "BUILDER")) return;
+    if(ncat >= CAT_MAX) return;
+    capp_t *a = &cat[ncat++];
+    for(u32 k = 0; k < sizeof *a; k++) ((char *)a)[k] = 0;
+    ui_copy(a->id, "BUILDER", sizeof a->id);
+    ui_copy(a->name, "Fuss Builder", sizeof a->name);
+    ui_copy(a->version, "1.0", sizeof a->version);
+    ui_copy(a->author, "Am-Droid", sizeof a->author);
+    ui_copy(a->tagline, "Build Fuss apps visually", sizeof a->tagline);
+    ui_copy(a->about, "Pick widgets from a palette, watch them run live in the preview, "
+                      "and save a ready Fuss app (.fas). A friendly first step into making "
+                      "your own apps - the generated code is plain ui.* calls you can edit by hand.",
+            sizeof a->about);
+    ui_copy(a->category, "Developer", sizeof a->category);
+    a->color = 0x5A8CF0;
+    a->featured = 1;
+    a->builtin = 1;
+}
+/* Dotted-version compare: "1.10.0" > "1.9.9", missing components count as 0,
+ * a leading 'v' is ignored. Returns >0 when a is newer than b, 0 when equal,
+ * <0 when b is newer. (A plain string compare offered UPDATE even when the
+ * catalog held an OLDER build than the installed one - a silent downgrade.) */
+static int ver_cmp(const char *a, const char *b){
+    if(*a == 'v' || *a == 'V') a++;
+    if(*b == 'v' || *b == 'V') b++;
+    for(;;){
+        int ha = (*a >= '0' && *a <= '9'), hb = (*b >= '0' && *b <= '9');
+        int na = 0, nb = 0;
+        while(*a >= '0' && *a <= '9') na = na * 10 + (*a++ - '0');
+        while(*b >= '0' && *b <= '9') nb = nb * 10 + (*b++ - '0');
+        if(na != nb) return na > nb ? 1 : -1;
+        if(!ha && !hb){                    /* separators/junk: skip to the next component */
+            while(*a && !(*a >= '0' && *a <= '9')) a++;
+            while(*b && !(*b >= '0' && *b <= '9')) b++;
+            if(!*a && !*b) return 0;
+            continue;
+        }
+        if(*a == '.') a++;
+        if(*b == '.') b++;
+        if(!*a && !*b) return 0;
+        /* one side exhausted: keep going, its missing components count as 0 */
+    }
+}
 static int needs_update(int ci){
     int ii = inst_of(cat[ci].id);
-    return ii >= 0 && !seq(inst[ii].version, cat[ci].version);
+    return ii >= 0 && ver_cmp(cat[ci].version, inst[ii].version) > 0;
 }
 static int updates_count(void){
     int n = 0;
@@ -402,7 +464,8 @@ static void load_config(void){
 
 /* one HTTP GET at a time */
 enum { J_IDLE, J_CONNECT, J_RECV, J_DONE, J_FAIL };
-enum { K_CATALOG, K_PKG };
+enum { K_CATALOG, K_PKG, K_TRAILER };
+static u8 *trailer_buf; static u32 trailer_len, trailer_off;   /* a downloaded trailer, played by the shared MP3 player */
 typedef struct {
     int state, kind, app;            /* app: catalog index for K_PKG */
     int sock;
@@ -410,6 +473,9 @@ typedef struct {
     u32 body, total;                 /* where the body starts, Content-Length (0 if unknown) */
     int status;
     u64 last;                        /* last progress, for the timeout */
+    fat32_writer_t wr;               /* K_PKG only: body streams to STORETMP.ADP on disk */
+    int streaming, streamed_ok;
+    u32 flushed;                     /* body bytes already written to the temp file */
     char path[128];
     char err[160];                   /* why the secure connection failed, when it did */
 } job_t;
@@ -420,6 +486,7 @@ static char cat_err[160];            /* the same, for the catalog: shown on the 
 static int queue[QMAX], nqueue;      /* catalog indexes waiting to download */
 
 static void job_free(void){
+    if(job.streaming){ fat32_writer_close(&job.wr, 0); job.streaming = 0; }
     if(job.sock >= 0){ stream_close(job.sock); job.sock = -1; }
     if(job.buf){ kfree(job.buf); job.buf = 0; }
 }
@@ -489,8 +556,16 @@ static void job_step(void){
     if(job.state != J_RECV) return;
     net_poll();
     for(int rounds = 0; rounds < 32; rounds++){
-        if(job.len + 4096 > job.cap){
-            if(job.cap >= 2u * 1024 * 1024){ job.state = J_FAIL; return; }
+        if(job.streaming){
+            /* the body goes to disk as it arrives; the buffer only holds a window of it */
+            if(job.cap - job.len < 8192){
+                u32 n = job.len - job.body;
+                if(n && fat32_writer_write(&job.wr, job.buf + job.body, n) != 0){ job.state = J_FAIL; return; }
+                job.flushed += n;
+                job.len = job.body;
+            }
+        } else if(job.len + 4096 > job.cap){
+            if(job.cap >= (job.kind == K_TRAILER ? 8u : 2u) * 1024 * 1024){ job.state = J_FAIL; return; }
             u8 *nb = kmalloc(job.cap * 2);
             if(!nb){ job.state = J_FAIL; return; }
             for(u32 k = 0; k < job.len; k++) nb[k] = job.buf[k];
@@ -501,14 +576,42 @@ static void job_step(void){
         if(got <= 0) break;
         job.len += (u32)got;
         job.last = now_ms();
-        if(!job.body) parse_head();
+        if(!job.body){
+            parse_head();
+            if(job.body && job.kind == K_PKG){
+                /* headers in: stream the rest to STORETMP.ADP instead of growing RAM */
+                if(fat32_writer_open("STORETMP.ADP", job.total, &job.wr) != 0){ job.state = J_FAIL; return; }
+                job.streaming = 1;
+                if(job.len > job.body){
+                    if(fat32_writer_write(&job.wr, job.buf + job.body, job.len - job.body) != 0){ job.state = J_FAIL; return; }
+                    job.flushed = job.len - job.body;
+                    job.len = job.body;
+                }
+            }
+        }
     }
-    if(stream_closed(job.sock) || (job.body && job.total && job.len - job.body >= job.total)){
-        if(!job.body) parse_head();
-        job.buf[job.len] = 0;
-        job.state = (job.body && job.status == 200) ? J_DONE : J_FAIL;
-        stream_close(job.sock); job.sock = -1;
-        return;
+    {
+        u32 body_got = job.streaming ? job.flushed + (job.len - job.body) : job.len - job.body;
+        if(stream_closed(job.sock) || (job.body && job.total && body_got >= job.total)){
+            if(!job.body) parse_head();
+            job.state = J_FAIL;
+            if(job.streaming){
+                int ok = job.status == 200 && (!job.total || body_got >= job.total);
+                if(ok && job.len > job.body){
+                    if(fat32_writer_write(&job.wr, job.buf + job.body, job.len - job.body) == 0)
+                        job.flushed += job.len - job.body;
+                    else ok = 0;
+                }
+                job.streamed_ok = ok && fat32_writer_close(&job.wr, ok) == 0;
+                job.streaming = 0;
+                job.state = job.streamed_ok ? J_DONE : J_FAIL;
+            } else {
+                job.buf[job.len] = 0;
+                job.state = (job.body && job.status == 200) ? J_DONE : J_FAIL;
+            }
+            stream_close(job.sock); job.sock = -1;
+            return;
+        }
     }
     if(now_ms() - job.last > 8000){ job.state = J_FAIL; }
 }
@@ -519,7 +622,7 @@ static int job_progress(void){
     if(job.state == J_DONE) return 1000;
     if(job.state != J_RECV) return 0;
     if(!job.body || !job.total) return 80;
-    u32 got = job.len - job.body;
+    u32 got = job.streaming ? job.flushed + (job.len - job.body) : job.len - job.body;
     return clampi((int)((u64)got * 1000 / job.total), 80, 1000);
 }
 
@@ -570,7 +673,7 @@ static void say(const char *s, u32 c){ ui_copy(toast, s, sizeof toast); toast_co
 
 /* ------------------------------------------------------------------ hit list */
 enum { H_NONE, H_TAB, H_CHIP, H_SEARCH, H_SEARCH_X, H_CARD, H_GET, H_BANNER, H_DOT, H_BACK,
-       H_RETRY, H_LIB_OPEN, H_LIB_UPD, H_LIB_RM, H_LIB_ROW, H_DISK, H_SHEET_OK, H_SHEET_NO, H_SHEET };
+       H_RETRY, H_LIB_OPEN, H_LIB_UPD, H_LIB_RM, H_LIB_ROW, H_DISK, H_SHEET_OK, H_SHEET_NO, H_SHEET, H_TRAILER };
 typedef struct { rect_t r; int kind, arg; } hit_t;
 #define HMAX 160
 /* drawing fills 'building'; when the frame is done it becomes 'hits', which clicks and
@@ -633,6 +736,7 @@ static void action_button(int i, int x, int y, int w, int h, int kind){
         hit(x, y, w, h, kind, i);
         return;
     }
+    if(cat[i].builtin){ pill(x, y, w, h, "OPEN", ui_lerp(ui_accent(), 0x10161A, 175), lighten(ui_accent(), 40), hv); hit(x, y, w, h, kind, i); return; }
     int ii = inst_of(cat[i].id);
     if(ii >= 0 && needs_update(i)) pill(x, y, w, h, "UPDATE", C_WARN, 0x1A1205, hv);
     else if(ii >= 0) pill(x, y, w, h, "OPEN", ui_lerp(ui_accent(), 0x10161A, 175), lighten(ui_accent(), 40), hv);
@@ -641,8 +745,15 @@ static void action_button(int i, int x, int y, int w, int h, int kind){
 }
 
 static void size_text(char *out, u32 sz){
-    if(sz >= 1024){ ui_num((sz + 512) / 1024, out); ui_cat(out, " KB"); }
-    else { ui_num(sz, out); ui_cat(out, " B"); }
+    /* B / KB / MB / GB / TB with one decimal from KB up ("78.1 MB", not "79988 KB") */
+    static const char *const units[] = { "B", "KB", "MB", "GB", "TB" };
+    int u = 0;
+    while(u < 4 && (u64)sz >= (1ull << (10 * (u + 1)))) u++;
+    if(!u){ ui_num(sz, out); ui_cat(out, " B"); return; }
+    u64 t = (((u64)sz * 10) + (1ull << (10 * u - 1))) >> (10 * u);   /* tenths, rounded */
+    ui_num((u32)(t / 10), out);
+    if(t % 10){ ui_cat(out, "."); ui_num((u32)(t % 10), out); }
+    ui_cat(out, " "); ui_cat(out, units[u]);
 }
 
 /* a card in the grid */
@@ -785,7 +896,25 @@ static void draw_top(rect_t b){
 }
 
 /* ------------------------------------------------------------------ pages */
+/* Does a catalog devices= list (comma-separated flavours, "" = any)
+ * include this build's flavour? The machine-version gate, like requires
+ * at install: devices=e6430 lists only on the e6430 build of the OS. */
+static int dev_matches(const char *devs){
+    if(!devs[0]) return 1;
+    const char *f = pkg_flavour();
+    const char *p = devs;
+    while(*p){
+        while(*p == ' ' || *p == ',') p++;
+        const char *s = p;
+        while(*p && *p != ',') p++;
+        int n = (int)(p - s);
+        while(n > 0 && s[n - 1] == ' ') n--;
+        if((int)strlen(f) == n && n > 0 && !strncmp(s, f, (size_t)n)) return 1;
+    }
+    return 0;
+}
 static int filtered(int i){
+    if(!dev_matches(cat[i].devices)) return 0;
     if(chip && !seq(cat[i].category, cats[chip])) return 0;
     if(search[0] && !has_ci(cat[i].name, search) && !has_ci(cat[i].tagline, search) &&
        !has_ci(cat[i].category, search)) return 0;
@@ -793,7 +922,8 @@ static int filtered(int i){
 }
 static int nfeatured(void){ int n = 0; for(int i = 0; i < ncat; i++) n += cat[i].featured; return n; }
 static int featured_at(int k){
-    for(int i = 0; i < ncat; i++) if(cat[i].featured && k-- == 0) return i;
+    for(int i = 0; i < ncat; i++)
+        if(cat[i].featured && dev_matches(cat[i].devices) && k-- == 0) return i;
     return -1;
 }
 
@@ -907,7 +1037,8 @@ static int draw_discover(rect_t c, int y){
         ty = text_wrap(tx, ty, tmax, l3, DIM, 1, 1);
         pill(tx, ty + 12, 120, 36, "Try again", ui_accent(), 0x0A0E12, hovered(H_RETRY, 0));
         hit(tx, ty + 12, 120, 36, H_RETRY, 0);
-        return y + h + 24;
+        y += h + 24;
+        /* fall through: built-in apps (Fuss Builder) are still listed below */
     }
     int k = 0;
     for(int i = 0; i < ncat; i++){
@@ -948,13 +1079,25 @@ static int draw_detail(rect_t c, int y){
         pill(x + 312, y + 104, 112, 40, "Remove", hovered(H_LIB_RM, 1000 + i) ? 0x4A2A30 : SURF, 0xFF8A8A, 0);
         hit(x + 312, y + 104, 112, 40, H_LIB_RM, 1000 + i);
     }
+    if(a->trailer[0]){
+        int tx = x + 312 + (inst_of(a->id) >= 0 ? 124 : 0);
+        const char *lb = mp3_playing() ? "Stop trailer" : (job.kind == K_TRAILER && job.state != J_IDLE ? "Loading..." : "Play trailer");
+        pill(tx, y + 104, 150, 40, lb, hovered(H_TRAILER, i) ? CARD_HI : SURF, TXT, 0);
+        hit(tx, y + 104, 150, 40, H_TRAILER, i);
+        if(mp3_playing() || trailer_buf){
+            u32 bw2 = 150, pw = bw2 * (u32)mp3_progress() / 1000;
+            if(pw) box(tx, y + 148, pw, 4, ui_accent());
+        }
+    }
     y += 128 + 32;
 
     /* info strip */
     char ver[24] = "v"; ui_cat(ver, a->version);
     char sz[16]; size_text(sz, a->size);
+    char needbuf[40]; ui_copy(needbuf, a->requires[0] ? a->requires : "any", sizeof needbuf);
+    if(a->devices[0]){ ui_cat(needbuf, " + "); ui_cat(needbuf, a->devices); }
     const char *lab[4] = { "VERSION", "SIZE", "CATEGORY", "NEEDS" };
-    const char *val[4] = { ver, sz, a->category, a->requires[0] ? a->requires : "any" };
+    const char *val[4] = { ver, sz, a->category, needbuf };
     int cw = w / 4;
     rr(x, y, w, 76, 16, SURF);
     for(int k = 0; k < 4; k++){
@@ -1190,7 +1333,7 @@ static void start_catalog(void){
     char path[128] = "";
     if(srv_base[0]) ui_copy(path, srv_base, sizeof path);
     ui_cat(path, "/catalog");
-    if(job_start(K_CATALOG, -1, path) != 0){ cat_state = 2; cat_t = now_ms(); }
+    if(job_start(K_CATALOG, -1, path) != 0){ add_builtin_entry(); cat_state = 2; cat_t = now_ms(); }
 }
 
 static void next_download(void){
@@ -1230,6 +1373,13 @@ static void remove_app(const char *id, const char *name){
 }
 
 static void primary(int i){
+    if(cat[i].builtin && !ui_prefs.dev_mode){ say("Turn on Developer Mode to use Fuss Builder", C_WARN); return; }
+    if(cat[i].builtin){               /* built into the OS: open it right away */
+        int t = ui_app_index(&app_builder);
+        if(t >= 0) win_open_app(t, timer_ticks());
+        else say("Fuss Builder is not in this build", C_WARN);
+        return;
+    }
     int ii = inst_of(cat[i].id);
     if(ii >= 0 && !needs_update(i)) launch(cat[i].id);
     else get_app(i);
@@ -1240,8 +1390,9 @@ static void finish_job(void){
     if(job.kind == K_CATALOG){
         if(job.state == J_DONE){
             parse_catalog((const char *)job.buf + job.body, job.len - job.body);
+            add_builtin_entry();
             cat_state = ncat ? 1 : 2;
-        } else { cat_state = 2; ui_copy(cat_err, job.err, sizeof cat_err); }
+        } else { add_builtin_entry(); cat_state = 2; ui_copy(cat_err, job.err, sizeof cat_err); }
         cat_t = now_ms();
         banner = banner_prev = 0;
         banner_t = now_ms();
@@ -1249,11 +1400,50 @@ static void finish_job(void){
         job.state = J_IDLE;
         return;
     }
+    if(job.kind == K_TRAILER){
+        if(job.state == J_DONE && job.len > job.body){
+            mp3_stop();
+            if(trailer_buf){ kfree(trailer_buf); trailer_buf = NULL; }
+            trailer_buf = job.buf; trailer_len = job.len - job.body; trailer_off = job.body;
+            job.buf = NULL;                       /* the MP3 player owns it now */
+            job.state = J_IDLE;
+            if(mp3_play(trailer_buf + trailer_off, trailer_len) != 0) say("No sound card, or a call is using the speaker", C_WARN);
+            ui_redraw();
+            return;
+        }
+        say("Trailer download failed", C_WARN);
+        job_free(); job.state = J_IDLE;
+        return;
+    }
     int i = job.app;
     if(job.state != J_DONE){
         busy[i] = 0;
         say("Download failed", C_WARN);
         job_free(); job.state = J_IDLE;
+        return;
+    }
+    if(job.streamed_ok){
+        /* the package is on disk: install from the file (it security-scans as it streams) */
+        char err[104] = "";
+        pkg_meta_t out;
+        char msg[80];
+        int was = inst_of(cat[i].id) >= 0;
+        if(pkg_install_file("STORETMP.ADP", &out, err, sizeof err) == 0){
+            pkg_set_color(out.id, cat[i].color);
+            ui_copy(msg, out.name, sizeof msg);
+            ui_cat(msg, was ? " updated" : " installed");
+            say(msg, C_GOOD);
+            ui_notify(ui_app_index(&app_store), was ? "App updated" : "App installed", out.name);
+        } else {
+            ui_copy(msg, "Install failed: ", sizeof msg);
+            ui_cat(msg, err[0] ? err : "unknown error");
+            say(msg, C_WARN);
+        }
+        fat32_delete_path("STORETMP.ADP");
+        busy[i] = 4; busy_t[i] = now_ms();
+        refresh_installed();
+        job_free();
+        job.state = J_IDLE;
         return;
     }
     pkg_meta_t m; pkg_report_t rep;
@@ -1455,6 +1645,17 @@ static void s_click(rect_t b, int x, int y){
             break;
         case H_LIB_ROW: { int ci = cat_of(inst[a].id); if(ci >= 0){ detail = ci; go(PG_DETAIL); } } break;
         case H_DISK: open_disk_sheet(disk_adp[a]); break;
+        case H_TRAILER:
+            if(mp3_playing()){ mp3_stop(); break; }
+            if(trailer_buf){ if(mp3_play(trailer_buf + trailer_off, trailer_len) != 0) say("No sound card, or a call is using the speaker", C_WARN); break; }
+            if(job.state == J_IDLE && a >= 0 && a < ncat && cat[a].trailer[0]){
+                char path[160] = "";
+                if(srv_base[0]) ui_copy(path, srv_base, sizeof path);
+                if(cat[a].trailer[0] != '/') ui_cat(path, "/");
+                ui_cat(path, cat[a].trailer);
+                if(job_start(K_TRAILER, a, path) != 0) say("Trailer download failed - the store is unreachable", C_WARN);
+            }
+            break;
     }
 }
 

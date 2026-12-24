@@ -1,0 +1,9 @@
+id=STRESS
+name=Fuss Limits
+version=1.0.0
+author=Am-Droid
+icon=3
+desc=In-kernel limits probe: dict, push, strcat timings
+perms=framebuffer,input
+requires=amdroid1+
+entry=MAIN.FAS

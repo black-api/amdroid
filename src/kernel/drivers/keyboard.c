@@ -48,6 +48,8 @@ int keyboard_down(int c){
     return 0;
 }
 
+int keyboard_shift_down(void){ return shift; }
+
 void keyboard_irq(void){
     /* Status bit 5 marks a byte from the aux (mouse) port. It must not be
        treated as a scancode, so hand it to the mouse parser instead. */
@@ -132,6 +134,12 @@ int keyboard_getchar(void){
     u8 c = keybuf[kb_tail];
     kb_tail = (kb_tail+1)%256;
     return c;
+}
+
+/* Next queued character without consuming it (front of the queue). */
+int keyboard_peek_char(void){
+    if(kb_head==kb_tail) return -1;
+    return keybuf[kb_tail];
 }
 
 /* Consumes the pending VT switch request (1..9), or returns -1 if none. */

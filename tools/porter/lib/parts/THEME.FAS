@@ -1,0 +1,111 @@
+# THEME.FAS — shared theme + tiny drawing helpers for the Fuss GUI parts
+# (MENUBAR, TOOLBAR, STATUS, FIELD, DIALOG, FIND, FILEDLG, TREEVIEW,
+# SPINBOX, COMBOBOX). Every part imports this file; importing it twice
+# is a no-op. Apps may recolour by assigning GK_* after import.
+#
+# Drawing uses kernel fb_rect/fb_rrect/fb_text (host tests stub them).
+# Colours are 0xRRGGBB-ish numbers (r*65536+g*256+b).
+
+GK_BG = 32 * 65536 + 38 * 256 + 48          # bars (menu/toolbar/status)
+GK_PANEL = 24 * 65536 + 28 * 256 + 36       # dialog/panel surface
+GK_FG = 232 * 65536 + 238 * 256 + 246       # primary text on dark
+GK_DIM = 150 * 65536 + 162 * 256 + 182      # secondary text / shortcuts
+GK_ACCENT = 255 * 65536 + 150 * 256 + 40    # accent (orange)
+GK_HOVER = 52 * 65536 + 64 * 256 + 84       # hover highlight
+GK_BORDER = 70 * 65536 + 80 * 256 + 96      # hairlines
+GK_INPUT_BG = 253 * 65536 + 253 * 256 + 250 # editable fields / lists
+GK_INPUT_FG = 20 * 65536 + 20 * 256 + 20
+GK_DISABLED = 110 * 65536 + 118 * 256 + 130
+GK_SEL_BG = 184 * 65536 + 209 * 256 + 238   # selection (matches SrcView)
+GK_SHADOW = 10 * 65536 + 10 * 256 + 14
+GK_CELL_W = 8                               # kernel font cell
+GK_CELL_H = 16
+
+GK_PRINTABLE = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+fn gui_rgb(r, g, b) { ret floor(r) * 65536 + floor(g) * 256 + floor(b) }
+
+fn gui_hit(x, y, w, h, px, py) {
+  ret px >= x and px < x + w and py >= y and py < y + h
+}
+
+fn gui_textw(s) { ret len(s) * GK_CELL_W }
+
+# button face: state 0 normal, 1 hover, 2 on/checked, 3 disabled
+fn gui_button(x, y, w, h, label, state) {
+  bg = GK_BG
+  fg = GK_FG
+  if state == 1 { bg = GK_HOVER }
+  if state == 2 { bg = GK_ACCENT fg = GK_PANEL }
+  if state == 3 { fg = GK_DISABLED }
+  fb_rrect(x, y, w, h, 5, GK_BORDER)
+  fb_rrect(x + 1, y + 1, w - 2, h - 2, 4, bg)
+  fb_text(x + floor((w - gui_textw(label)) / 2), y + floor((h - GK_CELL_H) / 2), label, fg, bg)
+}
+
+# panel with title + close "x" (close rect: x+w-28,y+2 .. x+w-4,y+28)
+fn gui_panel(x, y, w, h, title) {
+  fb_rrect(x + 4, y + 6, w, h, 10, GK_SHADOW)
+  fb_rrect(x, y, w, h, 10, GK_BORDER)
+  fb_rrect(x + 1, y + 1, w - 2, h - 2, 9, GK_PANEL)
+  fb_text(x + 12, y + 8, title, GK_FG, GK_PANEL)
+  fb_text(x + w - 20, y + 7, "x", GK_DIM, GK_PANEL)
+  fb_rect(x + 10, y + 30, w - 20, 1, GK_BORDER)
+}
+
+fn gui_panel_close_hit(x, y, w, px, py) {
+  ret gui_hit(x + w - 28, y + 2, 24, 26, px, py)
+}
+
+# triangle pointing up/down centred at (cx, cy) with half-width hw, half-height hh
+fn gui_tri_up(cx, cy, hw, hh, c) {
+  i = 0
+  while i < hh {
+    wdt = floor(hw * (i + 1) / hh)
+    fb_rect(cx - wdt, cy + hh - 2 - i * 2, wdt * 2 + 1, 2, c)
+    i++
+  }
+}
+
+fn gui_tri_down(cx, cy, hw, hh, c) {
+  i = 0
+  while i < hh {
+    wdt = floor(hw * (i + 1) / hh)
+    fb_rect(cx - wdt, cy - hh + i * 2, wdt * 2 + 1, 2, c)
+    i++
+  }
+}
+
+# word-wrap text to lines of at most maxc chars (paragraphs split on \n)
+fn gui_wrap(text, maxc) {
+  lines = []
+  if maxc < 1 { maxc = 1 }
+  paras = split(text, "\n")
+  for p in paras {
+    if len(p) == 0 {
+      push(lines, "")
+    } else {
+      cur = ""
+      words = split(p, " ")
+      for wd in words {
+        if len(wd) > maxc {
+          if len(cur) > 0 { push(lines, cur) cur = "" }
+          while len(wd) > maxc {
+            push(lines, substr(wd, 0, maxc))
+            wd = substr(wd, maxc)
+          }
+          cur = wd
+        } else if cur == "" {
+          cur = wd
+        } else if len(cur) + 1 + len(wd) <= maxc {
+          cur = cur + " " + wd
+        } else {
+          push(lines, cur)
+          cur = wd
+        }
+      }
+      push(lines, cur)
+    }
+  }
+  ret lines
+}

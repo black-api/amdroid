@@ -1,0 +1,179 @@
+# FILEDLG.FAS — GuiFileDlg: open/save file chooser (part of the Fuss GUI
+# parts; THEME + FIELD + DIALOG — the GtkFileChooser equivalent).
+# Lists the disk root via the kernel files() builtin (subdirectory
+# listing has no builtin yet; fd.dir is still honoured as a path prefix
+# when accepting). click/key return 1 accepted (fd.result = full name),
+# -1 cancelled, 0 nothing/internal.
+
+import "THEME.FAS"
+import "FIELD.FAS"
+import "DIALOG.FAS"
+
+struct GuiFileDlg { dlg, mode, dir, names, sel, scroll, name_f, status, result }
+
+fn gui_filedlg_new(mode) {
+  title = "Open File"
+  if mode == 1 { title = "Save File" }
+  ret GuiFileDlg(gui_dialog_new(title, 540, 380), mode, "", [], -1, 0,
+                 gui_field_new(""), "", "")
+}
+
+fn gui_filedlg_refresh(fd) {
+  fd.names = files()
+  fd.sel = -1
+  fd.scroll = 0
+}
+
+fn gui_filedlg_open(fd, dir, initial) {
+  fd.dir = dir
+  gui_field_set(fd.name_f, initial)
+  fd.name_f.focused = true
+  fd.status = ""
+  gui_filedlg_refresh(fd)
+  fd.dlg.open = true
+}
+
+fn gui_filedlg_rects(fd) {
+  d = fd.dlg
+  lx = d.x + 14
+  lw = d.w - 28
+  ly = d.y + 42
+  lh = d.h - 192
+  fy = d.y + d.h - 96
+  by = d.y + d.h - 44
+  total = 84 + 76 + 8
+  bx = d.x + d.w - 12 - total
+  ret [[lx, ly, lw, lh], [lx, fy, lw, 24], [bx, by, 84, 28], [bx + 92, by, 76, 28]]
+}
+
+fn gui_filedlg_draw(fd, sw, sh, mx, my) {
+  if fd.dlg.open == false { ret 0 }
+  gui_dialog_draw(fd.dlg, sw, sh)
+  d = fd.dlg
+  r = gui_filedlg_rects(fd)
+  lx = r[0][0]
+  ly = r[0][1]
+  lw = r[0][2]
+  lh = r[0][3]
+  fb_rrect(lx, ly, lw, lh, 6, GK_BORDER)
+  fb_rrect(lx + 1, ly + 1, lw - 2, lh - 2, 5, GK_INPUT_BG)
+  vis = floor((lh - 6) / 20)
+  if vis < 1 { vis = 1 }
+  max_extra = len(fd.names) - vis
+  if max_extra < 0 { max_extra = 0 }
+  if fd.sel >= 0 {
+    if fd.sel < fd.scroll { fd.scroll = fd.sel }
+    if fd.sel >= fd.scroll + vis { fd.scroll = fd.sel - vis + 1 }
+  }
+  if fd.scroll > max_extra { fd.scroll = max_extra }
+  if fd.scroll < 0 { fd.scroll = 0 }
+  i = fd.scroll
+  row = 0
+  while i < len(fd.names) and row < vis {
+    ry = ly + 3 + row * 20
+    name = fd.names[i]
+    bgc = GK_INPUT_BG
+    fg = GK_INPUT_FG
+    if i == fd.sel { bgc = GK_SEL_BG }
+    if gui_hit(lx + 3, ry, lw - 6, 18, mx, my) and i != fd.sel { bgc = GK_HOVER fg = GK_FG }
+    if bgc != GK_INPUT_BG { fb_rrect(lx + 3, ry, lw - 6, 18, 4, bgc) }
+    dot = GK_DIM
+    ext = ""
+    if len(name) >= 3 { ext = upper(substr(name, len(name) - 3)) }
+    if ext == "ADP" { dot = GK_ACCENT }
+    if ext == "TXT" or ext == ".MD" { dot = gui_rgb(20, 110, 20) }
+    if ext == "MD " { dot = gui_rgb(20, 110, 20) }
+    fb_rect(lx + 8, ry + 6, 8, 8, dot)
+    fb_text(lx + 24, ry + 2, name, fg, bgc)
+    i++
+    row++
+  }
+  fy = r[1][1]
+  if fd.status != "" {
+    fb_text(lx, fy - 20, fd.status, GK_ACCENT, GK_PANEL)
+  } else if fd.mode == 1 {
+    fb_text(lx, fy - 20, "Save as:", GK_DIM, GK_PANEL)
+  } else {
+    fb_text(lx, fy - 20, "File name:", GK_DIM, GK_PANEL)
+  }
+  fd.name_f.focused = true
+  gui_field_draw(fd.name_f, r[1][0], fy, r[1][2])
+  acc_label = "Open"
+  if fd.mode == 1 { acc_label = "Save" }
+  # accept button rect r[2], cancel r[3]
+  st_acc = 0
+  st_can = 0
+  if gui_hit(r[2][0], r[2][1], r[2][2], r[2][3], mx, my) { st_acc = 1 }
+  if gui_hit(r[3][0], r[3][1], r[3][2], r[3][3], mx, my) { st_can = 1 }
+  gui_button(r[2][0], r[2][1], r[2][2], r[2][3], acc_label, st_acc)
+  gui_button(r[3][0], r[3][1], r[3][2], r[3][3], "Cancel", st_can)
+  ret 1
+}
+
+fn gui_filedlg_accept(fd) {
+  name = fd.name_f.text
+  if name == "" {
+    fd.status = "Type a file name first"
+    ret 0
+  }
+  if fd.dir == "" { fd.result = name } else { fd.result = fd.dir + "/" + name }
+  fd.dlg.open = false
+  ret 1
+}
+
+fn gui_filedlg_click(fd, px, py) {
+  if fd.dlg.open == false { ret 0 }
+  if gui_dialog_close_hit(fd.dlg, px, py) {
+    fd.dlg.open = false
+    ret -1
+  }
+  r = gui_filedlg_rects(fd)
+  if gui_hit(r[0][0], r[0][1], r[0][2], r[0][3], px, py) {
+    idx = fd.scroll + floor((py - r[0][1] - 3) / 20)
+    if idx >= 0 and idx < len(fd.names) {
+      fd.sel = idx
+      gui_field_set(fd.name_f, fd.names[idx])
+      fd.name_f.focused = true
+    }
+    ret 0
+  }
+  if gui_hit(r[1][0], r[1][1], r[1][2], r[1][3], px, py) {
+    gui_field_click(fd.name_f, px, py, r[1][0], r[1][1], r[1][2])
+    ret 0
+  }
+  if gui_hit(r[2][0], r[2][1], r[2][2], r[2][3], px, py) {
+    ret gui_filedlg_accept(fd)
+  }
+  if gui_hit(r[3][0], r[3][1], r[3][2], r[3][3], px, py) {
+    fd.dlg.open = false
+    ret -1
+  }
+  ret 0
+}
+
+fn gui_filedlg_key(fd, code) {
+  if fd.dlg.open == false { ret 0 }
+  if code == 27 {
+    fd.dlg.open = false
+    ret -1
+  }
+  if code == 130 {
+    if fd.sel + 1 < len(fd.names) {
+      fd.sel = fd.sel + 1
+      gui_field_set(fd.name_f, fd.names[fd.sel])
+      fd.name_f.focused = true
+    }
+    ret 0
+  }
+  if code == 129 {
+    if fd.sel > 0 {
+      fd.sel = fd.sel - 1
+      gui_field_set(fd.name_f, fd.names[fd.sel])
+      fd.name_f.focused = true
+    }
+    ret 0
+  }
+  if code == 13 { ret gui_filedlg_accept(fd) }
+  gui_field_key(fd.name_f, code)
+  ret 0
+}

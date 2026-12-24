@@ -1,0 +1,116 @@
+# SPINBOX.FAS — GuiSpin: a numeric spin box with up/down stepper buttons
+# (part of the Fuss GUI parts; see THEME.FAS — the GtkSpinButton
+# equivalent). Click returns 1 when the value changed, else 0.
+# gui_spin_key returns 1 when the key was consumed (only while focused).
+
+import "THEME.FAS"
+
+struct GuiSpin { value, min, max, step, text, focused, lx, ly, lw }
+
+fn gui_spin_clamp(s, v) {
+  if v < s.min { ret s.min }
+  if v > s.max { ret s.max }
+  ret v
+}
+
+fn gui_spin_new(min, max, step, value) {
+  if step == 0 { step = 1 }
+  v = value
+  if v < min { v = min }
+  if v > max { v = max }
+  ret GuiSpin(v, min, max, step, str(v), false, 0, 0, 0)
+}
+
+fn gui_spin_set(s, v) {
+  s.value = gui_spin_clamp(s, v)
+  s.text = str(s.value)
+}
+
+fn gui_spin_commit(s) {
+  t = s.text
+  ok = t != ""
+  i = 0
+  while i < len(t) {
+    ch = t[i]
+    good = (ch >= "0" and ch <= "9") or (i == 0 and ch == "-" and s.min < 0)
+    if good == false { ok = false }
+    i++
+  }
+  if ok and t != "-" { gui_spin_set(s, floor(num(t))) }
+  if ok == false { s.text = str(s.value) }
+}
+
+fn gui_spin_draw(s, x, y, w, mx, my) {
+  s.lx = x
+  s.ly = y
+  s.lw = w
+  fw = w - 28
+  border = GK_BORDER
+  if s.focused { border = GK_ACCENT }
+  fb_rrect(x, y, fw, 24, 4, border)
+  fb_rrect(x + 1, y + 1, fw - 2, 22, 3, GK_INPUT_BG)
+  fb_text(x + 6, y + 4, s.text, GK_INPUT_FG, GK_INPUT_BG)
+  # stepper buttons: up (top half), down (bottom half) at the right edge
+  bx = x + fw + 2
+  fb_rrect(bx, y, 26, 11, 3, GK_BG)
+  fb_rrect(bx, y + 13, 26, 11, 3, GK_BG)
+  up_hot = gui_hit(bx, y, 26, 11, mx, my)
+  dn_hot = gui_hit(bx, y + 13, 26, 11, mx, my)
+  up_fg = GK_FG
+  dn_fg = GK_FG
+  if up_hot { up_fg = GK_ACCENT }
+  if dn_hot { dn_fg = GK_ACCENT }
+  gui_tri_up(bx + 13, y + 5, 6, 4, up_fg)
+  gui_tri_down(bx + 13, y + 18, 6, 4, dn_fg)
+}
+
+fn gui_spin_click(s, px, py) {
+  bx = s.lx + (s.lw - 28) + 2
+  old = s.value
+  if gui_hit(bx, s.ly, 26, 11, px, py) {
+    gui_spin_set(s, s.value + s.step)
+    if s.value != old { ret 1 }
+    ret 0
+  }
+  if gui_hit(bx, s.ly + 13, 26, 11, px, py) {
+    gui_spin_set(s, s.value - s.step)
+    if s.value != old { ret 1 }
+    ret 0
+  }
+  if gui_hit(s.lx, s.ly, s.lw - 28, 24, px, py) {
+    s.focused = true
+    s.text = str(s.value)
+    ret 0
+  }
+  if s.focused { gui_spin_commit(s) }
+  s.focused = false
+  ret 0
+}
+
+fn gui_spin_key(s, code) {
+  if s.focused == false { ret 0 }
+  if code == 13 { gui_spin_commit(s) s.focused = false ret 1 }
+  if code == 27 { s.text = str(s.value) s.focused = false ret 1 }
+  if code == 129 { gui_spin_set(s, s.value + s.step) ret 1 }
+  if code == 130 { gui_spin_set(s, s.value - s.step) ret 1 }
+  if code == 8 or code == 127 {
+    if len(s.text) > 0 { s.text = substr(s.text, 0, len(s.text) - 1) }
+    ret 1
+  }
+  if code >= 48 and code <= 57 and len(s.text) < 12 {
+    s.text = s.text + substr(GK_PRINTABLE, code - 32, 1)
+    ret 1
+  }
+  if code == 45 and len(s.text) == 0 and s.min < 0 {
+    s.text = "-"
+    ret 1
+  }
+  ret 0
+}
+
+fn gui_spin_value(s) { ret s.value }
+
+# ---- Gtk compat shims ----
+fn gtk_spin_button_new_with_range(min, max, step) {
+  ret gui_spin_new(min, max, step, min)
+}

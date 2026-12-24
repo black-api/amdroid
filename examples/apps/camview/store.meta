@@ -1,0 +1,4 @@
+category=Media
+color=3DDC97
+tagline=Live UVC camera preview with QR scan - E6430 build
+about=Colour preview from a USB (UVC) webcam with automatic QR detection. This is the E6430 build: the store only lists it on the E6430 version of Amdroid (devices=e6430, platform amdroid1+). Decoded QR text is saved to QRRESULT.TXT.

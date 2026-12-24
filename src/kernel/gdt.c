@@ -14,18 +14,18 @@ struct tss {
 } __attribute__((packed));
 
 static struct tss tss;
-static u64 gdt[7] __attribute__((aligned(8)));
+static u64 gdt[10] __attribute__((aligned(8)));
 
 struct gdt_ptr { u16 limit; u64 base; } __attribute__((packed));
 
 static void set_tss_desc(u64 base, u32 limit){
     /* a 64-bit system descriptor occupies two GDT slots */
-    gdt[5] = (limit & 0xFFFF)
+    gdt[8] = (limit & 0xFFFF)
            | ((base & 0xFFFFFFULL) << 16)
            | (0x89ULL << 40)                 /* present, DPL 0, 64-bit available TSS */
            | (((u64)limit >> 16 & 0xF) << 48)
            | (((base >> 24) & 0xFF) << 56);
-    gdt[6] = (base >> 32) & 0xFFFFFFFFULL;
+    gdt[9] = (base >> 32) & 0xFFFFFFFFULL;
 }
 
 void gdt_init(void){
@@ -34,6 +34,9 @@ void gdt_init(void){
     gdt[2] = 0x00CF92000000FFFFULL;   /* 0x10 kernel data */
     gdt[3] = 0x00AFFA000000FFFFULL;   /* 0x18 user code, DPL 3, 64-bit */
     gdt[4] = 0x00CFF2000000FFFFULL;   /* 0x20 user data, DPL 3 */
+    gdt[5] = 0x00AFFA000000FFFFULL;   /* 0x28 spare user code */
+    gdt[6] = 0x00CFF2000000FFFFULL;   /* 0x30 user data (sysretq SS: STAR user field 0x28 -> SS idx6) */
+    gdt[7] = 0x00AFFA000000FFFFULL;   /* 0x38 user code (sysretq CS: field+16 -> idx7) */
     tss.iomap_base = sizeof(tss);
     set_tss_desc((u64)&tss, sizeof(tss) - 1);
 

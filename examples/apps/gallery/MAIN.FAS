@@ -1,0 +1,67 @@
+# Gallery - every ui.* widget on one screen. Fork this file to start your own app.
+# Esc (or the appbar back button) leaves. While the text field has the focus,
+# keys go to it; press Enter or Esc to leave it.
+
+vol = 65
+dark = false
+name = "player one"
+chip = 0
+tab = 0
+sel = 1
+songs = ["Morning Miles", "Night Bus", "Paper Sun", "Low Orbit", "Second Breakfast", "Glass Fields", "Home Stretch"]
+
+beep = snd_make(11)
+running = true
+none = 0 - 1
+while running {
+    ui_begin()
+    if ui_appbar("Widgets") == 1 { running = false }
+
+    ui_section("Buttons")
+    ui_row()
+    if ui_button("Play") { snd_play(beep, 1, 0, 1) }
+    if ui_button("Tone", 1) { snd_play(beep, 1, 0, 0.5) }
+    if ui_button("Quiet", 2) { snd_play(beep, 0.3, 0, 2) }
+    ui_end()
+
+    ui_space(6)
+    ui_row()
+    if ui_chip("Day", chip == 0) { chip = 0 }
+    if ui_chip("Night", chip == 1) { chip = 1 }
+    if ui_chip("Auto", chip == 2) { chip = 2 }
+    ui_end()
+
+    ui_section("Sliders and switches")
+    ui_label("Volume " + str(floor(vol)) + " %")
+    vol = ui_slider("vol", 0, 100, vol)
+    ui_row()
+    ui_label("Dark theme")
+    ui_space(12)
+    dark = ui_toggle("dark", dark)
+    ui_end()
+
+    ui_section("Text field")
+    name = ui_textfield("name", name)
+    ui_label("Hello, " + name + "!")
+
+    ui_section("A card with a list")
+    ui_card()
+    ui_label("Queue")
+    sel = ui_list("songs", songs, sel, 150)
+    if ui_button("Play selected", 1) { snd_play(beep, 1, 0, 1) }
+    ui_end()
+
+    tab = ui_tabs("tabs", ["Home", "Search", "Library"], tab)
+
+    ui_end()
+    fb_present()
+
+    if not ui_editing() {
+        k = poll_key()
+        while k != none {
+            if k == 27 { running = false }
+            k = poll_key()
+        }
+    }
+    sleep_ms(16)
+}

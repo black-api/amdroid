@@ -4,6 +4,7 @@
 #include "amdroid/types.h"
 #include "amdroid/console.h"
 #include "amdroid/pci.h"
+#include "amdroid/vmm.h"
 #include <string.h>
 #include <emmintrin.h>
 
@@ -25,7 +26,7 @@ static inline u16  io_inw(u16 p){ u16 v; __asm__ volatile("inw %1,%0" : "=a"(v) 
 static void dispi_write(u16 idx, u16 v){ io_outw(DISPI_IDX, idx); io_outw(DISPI_DATA, v); }
 static u16 dispi_read(u16 idx){ io_outw(DISPI_IDX, idx); return io_inw(DISPI_DATA); }
 
-int fb_bochs_set_mode(u32 w, u32 h, u64 *base, u32 *pitch){
+int fb_bochs_set_mode(u32 w, u32 h, u64 *base, u32 *pitch, u32 *ow, u32 *oh){
     int dev = -1;
     for(int d = 0; d < 32 && dev < 0; d++){
         u32 id = pci_cfg_read32(0, (u8)d, 0, 0);
@@ -37,6 +38,12 @@ int fb_bochs_set_mode(u32 w, u32 h, u64 *base, u32 *pitch){
     if(bar & 1) return 0;
     u64 b = bar & ~0xFULL;
 
+    /* QEMU's std VGA takes the mode in multiples of 8 pixels: asking for 1366
+     * actually gives a 1360-wide surface, and driving it with a 1366 pitch
+     * shears every row a little further than the last. Snap down and use the
+     * size the card really took (read back), never just what was asked. */
+    w &= ~7u;
+    if(!w || !h) return 0;
     dispi_write(DISPI_ENABLE, 0);
     dispi_write(DISPI_XRES, (u16)w);
     dispi_write(DISPI_YRES, (u16)h);
@@ -45,11 +52,69 @@ int fb_bochs_set_mode(u32 w, u32 h, u64 *base, u32 *pitch){
     dispi_write(DISPI_VIRT_H, (u16)h);
     dispi_write(DISPI_XOFF, 0);
     dispi_write(DISPI_YOFF, 0);
-    /* check the card took the size before switching the display on */
-    if(dispi_read(DISPI_XRES) != (u16)w || dispi_read(DISPI_YRES) != (u16)h) return 0;
+    w = dispi_read(DISPI_XRES);
+    h = dispi_read(DISPI_YRES);
+    w &= ~7u;
+    if(!w || !h) return 0;
     dispi_write(DISPI_ENABLE, 0x41);                         /* enabled, linear framebuffer */
     *base = b;
     *pitch = w * 4;
+    if(ow) *ow = w;
+    if(oh) *oh = h;
+    return 1;
+}
+
+/* Cupi virtual GPU (protocol v1, see the Cupi project's docs/spec.md):
+ * PCI 1234:C001, BAR0 = control registers, BAR1 = linear framebuffer,
+ * CONTROL.FLUSH presents the framebuffer. Preferred over Bochs when present;
+ * absent on real hardware, where the Bochs/multiboot paths below still apply. */
+#define CUPI_PCI_VENDOR 0x1234
+#define CUPI_PCI_DEVICE 0xC001
+#define CUPI_REG_MAGIC    0x00
+#define CUPI_REG_WIDTH    0x08
+#define CUPI_REG_HEIGHT   0x0C
+#define CUPI_REG_PITCH    0x10
+#define CUPI_REG_FB_SIZE  0x14
+#define CUPI_REG_CONTROL  0x1C
+#define CUPI_MAGIC_VAL    0x49505543u /* "CUPI" */
+#define CUPI_CTRL_ENABLE  1u
+#define CUPI_CTRL_FLUSH   2u
+
+static volatile u32 *cupi_regs = NULL; /* BAR0, mapped by the mode setter below */
+
+int fb_cupi_set_mode(u32 w, u32 h, u64 *base, u32 *pitch, u32 *ow, u32 *oh){
+    int dev = -1;
+    for(int d = 0; d < 32 && dev < 0; d++){
+        u32 id = pci_cfg_read32(0, (u8)d, 0, 0);
+        if((id & 0xFFFF) == CUPI_PCI_VENDOR && (id >> 16) == CUPI_PCI_DEVICE) dev = d;
+    }
+    if(dev < 0) return 0;
+    u32 bar0 = pci_cfg_read32(0, (u8)dev, 0, 0x10);
+    u32 bar1 = pci_cfg_read32(0, (u8)dev, 0, 0x14);
+    if((bar0 & 1) || (bar1 & 1)) return 0;              /* MMIO BARs only */
+    u64 regs_phys = bar0 & ~0xFULL;
+    u64 fb_phys = bar1 & ~0xFULL;
+    if(!regs_phys || !fb_phys) return 0;               /* firmware left it unassigned */
+    /* memory-space decode on, so the BARs answer */
+    u32 cmd = pci_cfg_read32(0, (u8)dev, 0, 0x04);
+    pci_cfg_write32(0, (u8)dev, 0, 0x04, cmd | 0x2);
+    /* BARs sit above the identity-mapped first 1 GB (like e1000's): map the regs page */
+    if(vmm_map_region(regs_phys, regs_phys, 0x1000) != 0) return 0;
+    volatile u32 *r = (volatile u32 *)(unsigned long)regs_phys;
+    if(r[CUPI_REG_MAGIC/4] != CUPI_MAGIC_VAL) return 0; /* not really a Cupi card */
+    u32 fb_size = r[CUPI_REG_FB_SIZE/4];
+    if(w < 64 || h < 64 || !fb_size || (u64)w * h * 4 > fb_size) return 0;
+    r[CUPI_REG_WIDTH/4] = w;
+    r[CUPI_REG_HEIGHT/4] = h;
+    r[CUPI_REG_CONTROL/4] = CUPI_CTRL_ENABLE | CUPI_CTRL_FLUSH;
+    w = r[CUPI_REG_WIDTH/4];
+    h = r[CUPI_REG_HEIGHT/4];
+    if(!w || !h || (u64)w * h * 4 > fb_size) return 0;
+    cupi_regs = r;
+    *base = fb_phys;
+    *pitch = w * 4;
+    if(ow) *ow = w;
+    if(oh) *oh = h;
     return 1;
 }
 
@@ -248,6 +313,12 @@ void fb_target(u32 *buf, u32 w, u32 h){
     backbuf = buf; fb_w = w; fb_h = h;
     fb_clear_base_clip();
 }
+/* the buffer drawing currently goes to (NULL on the real screen's back buffer is still
+ * returned as-is: callers compositing into a target use it after fb_target_screen pops) */
+u32 *fb_target_buf(void){ return backbuf; }
+/* mark rows as changed (for callers that wrote the target buffer directly) */
+void fb_touch_range(u32 y0, u32 y1){ touch(y0, y1); }
+
 void fb_target_screen(void){
     if(tdepth <= 0) return;
     tdepth--;
@@ -267,7 +338,7 @@ void fb_fill_rect(u32 x, u32 y, u32 w, u32 h, u32 color){
 }
 
 void fb_glass_rect(i32 x, i32 y, u32 w, u32 h, const u8 *mask, const u32 *bd, u32 bp, u32 tint, u32 ta,
-                   i32 panel_y, u32 sheen_h, u32 sheen_a){
+                   i32 panel_y, u32 sheen_h, u32 sheen_a, u32 dim){
     if(!ready || !bd || !w || !h) return;
     u32 x0, y0, x1, y1;
     cut(&x0, &y0, &x1, &y1, x, y, w, h, cx0, cy0, cx1, cy1);
@@ -280,7 +351,8 @@ void fb_glass_rect(i32 x, i32 y, u32 w, u32 h, const u8 *mask, const u32 *bd, u3
         i32 dy = (i32)yy - panel_y;
         if(sheen_a && dy >= 0 && (u32)dy < sheen_h) tr = mix(tint, 0xFFFFFF, sheen_a * (sheen_h - (u32)dy) / sheen_h);
         for(u32 n = x1 - x0; n; n--, b++, p++){
-            u32 c = mix(*b, tr, ta);
+            u32 s0 = dim ? mix(*b, 0, dim) : *b;
+            u32 c = mix(s0, tr, ta);
             if(m){
                 u32 a = *m++;
                 if(!a) continue;
@@ -426,6 +498,7 @@ void fb_present(u32 x, u32 y, u32 w, u32 h){
     if(bright >= 256){
         for(u32 yy = y0; yy < y1; yy++)
             memcpy((u8*)fb_addr + (u64)yy * fb_pitch + (u64)x0 * 4, backbuf + (u64)yy * fb_w + x0, (size_t)(x1 - x0) * 4);
+        if(cupi_regs) cupi_regs[CUPI_REG_CONTROL/4] = CUPI_CTRL_ENABLE | CUPI_CTRL_FLUSH;
         return;
     }
     /* dimmed: every pixel is scaled on its way to the screen; the back buffer stays untouched */
@@ -437,6 +510,7 @@ void fb_present(u32 x, u32 y, u32 w, u32 h){
             *d = ((((p & 0xFF00FF) * bright) >> 8) & 0xFF00FF) | ((((p & 0x00FF00) * bright) >> 8) & 0x00FF00);
         }
     }
+    if(cupi_regs) cupi_regs[CUPI_REG_CONTROL/4] = CUPI_CTRL_ENABLE | CUPI_CTRL_FLUSH;
 }
 
 const u32 *fb_backbuffer(void){ return ready ? backbuf : NULL; }

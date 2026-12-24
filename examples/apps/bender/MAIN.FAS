@@ -1,0 +1,1343 @@
+# Bender - a 3D creation suite in a Fuss .adp (not a built-in app).
+#
+# Modeling (primitives + load .obj/.glb/.gltf/.fbx), Sculpting (brush),
+# Animation (keyframed rotation/location over a 120-frame timeline),
+# Rendering (clean view + RENDER.PPM), Compositing (exposure/vignette)
+# and a Video sequencer strip list. All drawing is real triangles through
+# the m3d subsystem (m3d_tri/m3d_seg); files come in through mesh_load.
+#
+# The layout is computed from fb_width()/fb_height() EVERY frame, so the
+# editor fills its window at any size (maximized, snapped, grip-resized):
+# the m3d internal buffer is aspect-matched to the viewport (capped at
+# the kernel's 1024x768) and stretched to the display rect on present.
+#
+#   drag in viewport ..... orbit camera (sculpt brush in Sculpt mode)
+#   right-drag ........... pan        click object ....... select it
+#   wheel / + - .......... zoom       F .................. frame/reset view
+#   R / G ................ auto-rotate / grid     Del .... delete object
+#   1-6 .................. workspace  Space ...... play/pause timeline
+#   click field, type, Enter = load name
+#
+# Fuss rule that shapes this file: a global assigned inside a fn is a
+# local shadow, so shared mutable state that helpers need lives in
+# arrays (CLICK, EYE, FWV/RTV/UPV, ...) mutated from the main loop;
+# helpers only read arrays/scalars or build return values.
+
+PI = 3.14159265
+neg1 = 0 - 1
+
+bg   = rgb(24, 28, 36)
+bar  = rgb(16, 20, 28)
+panel  = rgb(32, 38, 50)
+panel2 = rgb(42, 50, 66)
+edge = rgb(70, 82, 104)
+txt  = rgb(232, 238, 246)
+dim  = rgb(150, 162, 182)
+acc  = rgb(255, 150, 40)
+accd = rgb(120, 70, 20)
+grn  = rgb(80, 220, 140)
+redc = rgb(240, 80, 90)
+cyanc = rgb(80, 200, 240)
+gridc = rgb(62, 76, 100)
+selc = rgb(255, 195, 75)
+
+# ---------- object store (parallel arrays; mutate elements, never scalars in fns) ----------
+ONAME = []
+OV = []
+OT = []
+OLX = []
+OLY = []
+OLZ = []
+ORX = []
+ORY = []
+ORZ = []
+OSC = []
+OCOL = []
+sel = 0
+pg = 0                    # object-list page
+shade = 2                 # 0 solid, 1 wireframe, 2 both
+grid_on = 1
+autorot = 1
+swatches = [rgb(255,150,40), rgb(80,160,255), rgb(80,220,140), rgb(240,80,90), rgb(200,120,255), rgb(235,238,242)]
+# label arrays live at top level: allocating them every frame churns the task
+# arena until a GC collection dies growing its index (seen live, 2026-12-13)
+SHNAMES = ["SOLID", "WIRE", "BOTH"]
+SMODES = ["INFLATE", "DEFLATE", "SMOOTH"]
+TROWS = ["LOC X", "LOC Y", "LOC Z", "ROT X", "ROT Y", "ROT Z", "SCALE"]
+
+# ---------- keyframes / strips ----------
+KOBJ = []
+KFRAME = []
+KROTZ = []
+KLOCY = []
+STRIPS = []
+
+# ---------- camera + app state ----------
+cama = 0.7
+came = 0.42
+camd = 7.0
+tgtx = 0
+tgty = 0.9
+tgtz = 0
+ws = 0                    # workspace 0..5
+frame = 1
+playing = 0
+playtick = 0
+focus = 0
+fbuf = "CUBE.OBJ"
+status = "Bender: drag to orbit, click an object to select it, right-drag to pan."
+brush = 48
+strength = 35
+smode = 0                 # 0 inflate, 1 deflate, 2 smooth
+exposure = 0
+vignette = 0
+bigres = 0
+didppm = 0
+
+FOV = 0.9
+# layout + camera basis + internal buffer size: arrays so helpers see them
+CLICK = [0, 0, 0]         # [hit, x, y] for this frame
+EYE = [0, 0, 0]
+FWV = [0, 0, 0]
+RTV = [0, 0, 0]
+UPV = [0, 0, 0]
+IBW = 0                   # m3d internal buffer w/h (aspect-matched, capped)
+IBH = 0
+VPX = 8                   # viewport display rect (filled per frame)
+VPY = 66
+VPW = 392
+VPH = 288
+
+# ---------- small helpers (return values / mutate arrays only) ----------
+fn btn(x, y, bw2, bh2, label, active) {
+    col = panel2
+    if active == 1 { col = accd }
+    fb_rect(x, y, bw2, bh2, col)
+    fb_rect(x, y, bw2, 2, edge)
+    fb_rect(x, y, 2, bh2, edge)
+    tc = txt
+    if active == 1 { tc = selc }
+    yfount(x + 6, y + 4, label, tc, 1)
+    if CLICK[0] == 1 {
+        if CLICK[1] >= x and CLICK[1] < x + bw2 and CLICK[2] >= y and CLICK[2] < y + bh2 { ret 1 }
+    }
+    ret 0
+}
+# world point -> display coords [sx, sy, depth] using the per-frame basis
+# arrays (EYE/FWV/RTV/UPV, IBW/IBH, VPX..VPH). Mirrors m3d's own projection:
+# focal = (bh/2)/tan(fov/2), sx = bw/2 + vx*focal/vd, then scaled to the
+# display rect the internal picture is stretched to.
+fn proj(px2, py2, pz2) {
+    rx = px2 - EYE[0]
+    ry = py2 - EYE[1]
+    rz = pz2 - EYE[2]
+    vx = rx * RTV[0] + ry * RTV[1] + rz * RTV[2]
+    vy = rx * UPV[0] + ry * UPV[1] + rz * UPV[2]
+    vd = rx * FWV[0] + ry * FWV[1] + rz * FWV[2]
+    if vd < 0.15 { ret [0 - 9999, 0 - 9999, vd] }
+    if IBW < 1 or IBH < 1 { ret [0 - 9999, 0 - 9999, vd] }
+    foc = (IBH * 0.5) / tan(FOV * 0.5)
+    isx = IBW * 0.5 + vx * foc / vd
+    isy = IBH * 0.5 - vy * foc / vd
+    ret [VPX + isx * VPW / IBW, VPY + isy * VPH / IBH, vd]
+}
+
+fn xform(oi, x, y, z) {
+    s = OSC[oi]
+    x = x * s
+    y = y * s
+    z = z * s
+    cz = cos(ORZ[oi])
+    sz = sin(ORZ[oi])
+    x2 = x * cz - y * sz
+    y2 = x * sz + y * cz
+    cy = cos(ORY[oi])
+    sy = sin(ORY[oi])
+    x3 = x2 * cy + z * sy
+    z3 = 0 - x2 * sy + z * cy
+    cx2 = cos(ORX[oi])
+    sx2 = sin(ORX[oi])
+    y4 = y2 * cx2 - z3 * sx2
+    z4 = y2 * sx2 + z3 * cx2
+    ret [x3 + OLX[oi], y4 + OLY[oi], z4 + OLZ[oi]]
+}
+fn fmt2(v) {
+    # two-decimal-ish readout without printf: value*100 floored, as text parts
+    neg = ""
+    if v < 0 { neg = "-"
+        v = 0 - v }
+    iv = floor(v)
+    fv = floor((v - iv) * 100)
+    fs = str(fv)
+    if fv < 10 { fs = "0" + fs }
+    ret neg + str(iv) + "." + fs
+}
+
+# ---------- primitive builders: return [vertsFlat, trisFlat] ----------
+fn make_cube() {
+    V = [0-1,0-1,0-1, 1,0-1,0-1, 1,1,0-1, 0-1,1,0-1, 0-1,0-1,1, 1,0-1,1, 1,1,1, 0-1,1,1]
+    T = [0,1,2, 0,2,3, 5,4,7, 5,7,6, 1,5,6, 1,6,2, 4,0,3, 4,3,7, 3,2,6, 3,6,7, 1,0,4, 1,4,5]
+    ret [V, T]
+}
+fn make_sphere() {
+    V = []
+    T = []
+    rings = 10
+    segs = 16
+    r = 0
+    while r <= rings {
+        ph = PI * r / rings
+        y = cos(ph)
+        rr = sin(ph)
+        s2 = 0
+        while s2 < segs {
+            th = 2 * PI * s2 / segs
+            push(V, sin(th) * rr)
+            push(V, y)
+            push(V, cos(th) * rr)
+            s2 = s2 + 1
+        }
+        r = r + 1
+    }
+    r = 0
+    while r < rings {
+        s2 = 0
+        while s2 < segs {
+            s3 = (s2 + 1) % segs
+            a = r * segs + s2
+            b = r * segs + s3
+            c2 = (r + 1) * segs + s3
+            d = (r + 1) * segs + s2
+            push(T, a)
+            push(T, b)
+            push(T, c2)
+            push(T, a)
+            push(T, c2)
+            push(T, d)
+            s2 = s2 + 1
+        }
+        r = r + 1
+    }
+    ret [V, T]
+}
+fn make_cyl(cone) {
+    V = []
+    T = []
+    segs = 18
+    i = 0
+    while i < segs {
+        th = 2 * PI * i / segs
+        push(V, cos(th))
+        push(V, 0-1)
+        push(V, sin(th))
+        i = i + 1
+    }
+    i = 0
+    while i < segs {
+        th = 2 * PI * i / segs
+        rt2 = 1
+        if cone == 1 { rt2 = 0.02 }
+        push(V, cos(th) * rt2)
+        push(V, 1)
+        push(V, sin(th) * rt2)
+        i = i + 1
+    }
+    push(V, 0)
+    push(V, 0-1)
+    push(V, 0)
+    push(V, 0)
+    push(V, 1)
+    push(V, 0)
+    cb = segs * 2
+    ct = segs * 2 + 1
+    i = 0
+    while i < segs {
+        j = (i + 1) % segs
+        push(T, i)
+        push(T, j)
+        push(T, segs + j)
+        push(T, i)
+        push(T, segs + j)
+        push(T, segs + i)
+        push(T, cb)
+        push(T, j)
+        push(T, i)
+        push(T, ct)
+        push(T, segs + i)
+        push(T, segs + j)
+        i = i + 1
+    }
+    ret [V, T]
+}
+fn make_torus() {
+    V = []
+    T = []
+    nu = 18
+    nv2 = 10
+    R = 0.75
+    rr2 = 0.32
+    i = 0
+    while i < nu {
+        u = 2 * PI * i / nu
+        j = 0
+        while j < nv2 {
+            v = 2 * PI * j / nv2
+            push(V, (R + rr2 * cos(v)) * cos(u))
+            push(V, rr2 * sin(v))
+            push(V, (R + rr2 * cos(v)) * sin(u))
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < nu {
+        i2 = (i + 1) % nu
+        j = 0
+        while j < nv2 {
+            j2 = (j + 1) % nv2
+            a = i * nv2 + j
+            b = i2 * nv2 + j
+            c2 = i2 * nv2 + j2
+            d = i * nv2 + j2
+            push(T, a)
+            push(T, b)
+            push(T, c2)
+            push(T, a)
+            push(T, c2)
+            push(T, d)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    ret [V, T]
+}
+fn make_plane() {
+    V = []
+    T = []
+    n = 8
+    i = 0
+    while i <= n {
+        j = 0
+        while j <= n {
+            push(V, j / n * 2 - 1)
+            push(V, 0)
+            push(V, i / n * 2 - 1)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        j = 0
+        while j < n {
+            a = i * (n + 1) + j
+            b = a + 1
+            c2 = a + (n + 1)
+            d = c2 + 1
+            push(T, a)
+            push(T, c2)
+            push(T, d)
+            push(T, a)
+            push(T, d)
+            push(T, b)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    ret [V, T]
+}
+fn clear_obj(o) {
+    while len(OV[o]) > 0 { pop(OV[o]) }
+    while len(OT[o]) > 0 { pop(OT[o]) }
+    ret 0
+}
+
+# starting scene: a cube, a sphere and a torus
+mk = make_cube()
+push(ONAME, "Cube")
+push(OV, mk[0])
+push(OT, mk[1])
+push(OLX, 0 - 1.1)
+push(OLY, 1.2)
+push(OLZ, 0)
+push(ORX, 0)
+push(ORY, 0.6)
+push(ORZ, 0)
+push(OSC, 1.1)
+push(OCOL, swatches[0])
+mk = make_sphere()
+push(ONAME, "Sphere")
+push(OV, mk[0])
+push(OT, mk[1])
+push(OLX, 1.3)
+push(OLY, 1.2)
+push(OLZ, 0 - 0.4)
+push(ORX, 0)
+push(ORY, 0)
+push(ORZ, 0)
+push(OSC, 1.15)
+push(OCOL, swatches[1])
+mk = make_torus()
+push(ONAME, "Torus")
+push(OV, mk[0])
+push(OT, mk[1])
+push(OLX, 0)
+push(OLY, 0.55)
+push(OLZ, 0 - 1.9)
+push(ORX, 0.4)
+push(ORY, 0)
+push(ORZ, 0)
+push(OSC, 0.95)
+push(OCOL, swatches[4])
+sel = 0
+
+running = true
+lmx = 0 - 1
+lmy = 0 - 1
+pmdown = 0
+delreq = 0
+
+while running {
+    # ---------- input captured once per frame ----------
+    clicked = 0
+    cx = 0 - 1
+    cy = 0 - 1
+    CLICK[0] = 0
+    if poll_click() == 1 {
+        clicked = 1
+        cx = floor(num(env("CLICK_X")))
+        cy = floor(num(env("CLICK_Y")))
+        CLICK[0] = 1
+        CLICK[1] = cx
+        CLICK[2] = cy
+    }
+    prebig = bigres
+    mx = mouse_x()
+    my = mouse_y()
+    mdown = mouse_down()
+    rdown = mouse_rdown()
+    k = poll_key()
+    while k != neg1 {
+        if focus == 1 {
+            if k == 27 or k == 10 or k == 13 {
+                focus = 0
+            }
+            if k == 8 {
+                if len(fbuf) > 0 { fbuf = substr(fbuf, 0, len(fbuf) - 1) }
+            }
+            isLet = 0
+            code = k
+            if k >= 97 and k <= 122 { code = k - 32 }
+            if k >= 48 and k <= 57 { fbuf = fbuf + substr("0123456789", k - 48, 1) }
+            if code >= 65 and code <= 90 { fbuf = fbuf + substr("ABCDEFGHIJKLMNOPQRSTUVWXYZ", code - 65, 1) }
+            if k == 46 { fbuf = fbuf + "." }
+            if k == 45 { fbuf = fbuf + "-" }
+            if k == 95 { fbuf = fbuf + "_" }
+            if len(fbuf) > 24 { fbuf = substr(fbuf, 0, 24) }
+        } else {
+            if k == 49 { ws = 0 }
+            if k == 50 { ws = 1 }
+            if k == 51 { ws = 2 }
+            if k == 52 { ws = 3 }
+            if k == 53 { ws = 4 }
+            if k == 54 { ws = 5 }
+            if k == 32 { playing = 1 - playing }
+            if k == 43 or k == 61 { camd = camd * 0.9 }
+            if k == 45 and ws != 4 { camd = camd * 1.11 }
+            if k == 150 { camd = camd * 0.9 }
+            if k == 151 { camd = camd * 1.11 }
+            if k == 114 or k == 82 { autorot = 1 - autorot }
+            if k == 103 or k == 71 { grid_on = 1 - grid_on }
+            if k == 102 or k == 70 {
+                cama = 0.7
+                came = 0.42
+                camd = 7
+                tgtx = 0
+                tgty = 0.9
+                tgtz = 0
+            }
+            if k == 135 { delreq = 1 }
+            if k == 27 and bigres == 1 { bigres = 0 }
+        }
+        k = poll_key()
+    }
+    if camd < 2.2 { camd = 2.2 }
+    if camd > 30 { camd = 30 }
+
+    # ---------- delete-selected request (button or Del key) ----------
+    if delreq == 1 {
+        delreq = 0
+        if len(ONAME) > 1 and sel >= 0 and sel < len(ONAME) {
+            NV = []
+            NT = []
+            NN = []
+            NLX = []
+            NLY = []
+            NLZ = []
+            NRX = []
+            NRY = []
+            NRZ = []
+            NS = []
+            NC = []
+            oi = 0
+            while oi < len(ONAME) {
+                if oi != sel {
+                    push(NV, OV[oi])
+                    push(NT, OT[oi])
+                    push(NN, ONAME[oi])
+                    push(NLX, OLX[oi])
+                    push(NLY, OLY[oi])
+                    push(NLZ, OLZ[oi])
+                    push(NRX, ORX[oi])
+                    push(NRY, ORY[oi])
+                    push(NRZ, ORZ[oi])
+                    push(NS, OSC[oi])
+                    push(NC, OCOL[oi])
+                }
+                oi = oi + 1
+            }
+            OV = NV
+            OT = NT
+            ONAME = NN
+            OLX = NLX
+            OLY = NLY
+            OLZ = NLZ
+            ORX = NRX
+            ORY = NRY
+            ORZ = NRZ
+            OSC = NS
+            OCOL = NC
+            # keyframes follow their objects: drop the deleted object's
+            # keys, renumber the ones after it (the old build left them
+            # pointing at the wrong objects)
+            KO = []
+            KF = []
+            KR = []
+            KL = []
+            ki = 0
+            while ki < len(KOBJ) {
+                if KOBJ[ki] < sel {
+                    push(KO, KOBJ[ki])
+                    push(KF, KFRAME[ki])
+                    push(KR, KROTZ[ki])
+                    push(KL, KLOCY[ki])
+                }
+                if KOBJ[ki] > sel {
+                    push(KO, KOBJ[ki] - 1)
+                    push(KF, KFRAME[ki])
+                    push(KR, KROTZ[ki])
+                    push(KL, KLOCY[ki])
+                }
+                ki = ki + 1
+            }
+            KOBJ = KO
+            KFRAME = KF
+            KROTZ = KR
+            KLOCY = KL
+            if sel >= len(ONAME) { sel = len(ONAME) - 1 }
+            status = "Object deleted."
+        }
+    }
+
+    # ---------- responsive layout (every frame) ----------
+    w = fb_width()
+    h = fb_height()
+    PW2 = 232
+    if w > 1000 { PW2 = 270 }
+    if w < 760 { PW2 = 196 }
+    PX = w - 8 - PW2
+    VPX = 8
+    VPY = 94
+    VPW = PX - 8 - VPX
+    if VPW < 240 { VPW = 240 }
+    TLH = 86
+    VPBOT = h - 22 - TLH - 8
+    VPH = VPBOT - VPY
+    if VPH < 170 { VPH = 170 }
+
+    # animation advance (every 3rd loop)
+    playtick = playtick + 1
+    if playing == 1 and playtick >= 3 {
+        playtick = 0
+        frame = frame + 1
+        if frame > 120 { frame = 1 }
+    }
+    # keyframe interpolation for the selected object
+    if sel >= 0 and sel < len(ONAME) {
+        pidx = 0 - 1
+        nidx = 0 - 1
+        i = 0
+        while i < len(KOBJ) {
+            if KOBJ[i] == sel {
+                if KFRAME[i] <= frame { pidx = i }
+                if KFRAME[i] >= frame and nidx == neg1 { nidx = i }
+            }
+            i = i + 1
+        }
+        if pidx >= 0 and nidx >= 0 and pidx != nidx {
+            span = KFRAME[nidx] - KFRAME[pidx]
+            if span > 0 {
+                t = (frame - KFRAME[pidx]) / span
+                ORZ[sel] = KROTZ[pidx] + (KROTZ[nidx] - KROTZ[pidx]) * t
+                OLY[sel] = KLOCY[pidx] + (KLOCY[nidx] - KLOCY[pidx]) * t
+            }
+        }
+        if pidx >= 0 and nidx == pidx {
+            ORZ[sel] = KROTZ[pidx]
+            OLY[sel] = KLOCY[pidx]
+        }
+    }
+
+    # ---------- background + top bars ----------
+    fb_rect(0, 0, w, h, bg)
+    fb_rect(0, 0, w, 30, bar)
+    fb_rect(0, 90, w, 2, edge)
+    yfount_bold(8, 7, "BENDER", acc, 1)
+    tabs = ["MODEL", "SCULPT", "ANIM", "RENDER", "COMP", "VIDEO"]
+    ti = 0
+    while ti < 6 {
+        if btn(72 + ti * 76, 5, 72, 20, tabs[ti], ws == ti) { ws = ti }
+        ti = ti + 1
+    }
+    # primitive row + view toggles row (both span the viewport width, so
+    # labels never truncate at floating-window sizes)
+    prims = ["CUBE", "SPHERE", "CYL", "CONE", "TORUS", "PLANE"]
+    slotw = floor(VPW / 6)
+    pi2 = 0
+    while pi2 < 6 {
+        if btn(8 + pi2 * slotw, 34, slotw - 4, 24, prims[pi2], 0) {
+            if pi2 == 0 { mk = make_cube() }
+            if pi2 == 1 { mk = make_sphere() }
+            if pi2 == 2 { mk = make_cyl(0) }
+            if pi2 == 3 { mk = make_cyl(1) }
+            if pi2 == 4 { mk = make_torus() }
+            if pi2 == 5 { mk = make_plane() }
+            push(ONAME, prims[pi2])
+            push(OV, mk[0])
+            push(OT, mk[1])
+            push(OLX, 0)
+            push(OLY, 1.1)
+            push(OLZ, 0)
+            push(ORX, 0)
+            push(ORY, 0)
+            push(ORZ, 0)
+            push(OSC, 1.1)
+            push(OCOL, swatches[0])
+            sel = len(ONAME) - 1
+            status = "Added " + prims[pi2] + " - drag in viewport to orbit."
+        }
+        pi2 = pi2 + 1
+    }
+    shnames = SHNAMES
+    tw = floor(VPW / 4)
+    if btn(8, 62, tw - 4, 24, "SHADE " + shnames[shade], 0) {
+        shade = (shade + 1) % 3
+        status = "Shade mode: " + shnames[shade]
+    }
+    ato = "AUTO OFF"
+    if autorot == 1 { ato = "AUTO ON" }
+    if btn(8 + tw, 62, tw - 4, 24, ato, autorot == 1) { autorot = 1 - autorot }
+    gto = "GRID OFF"
+    if grid_on == 1 { gto = "GRID ON" }
+    if btn(8 + tw * 2, 62, tw - 4, 24, gto, grid_on == 1) { grid_on = 1 - grid_on }
+    if btn(8 + tw * 3, 62, tw - 4, 24, "RESET CAM", 0) {
+        cama = 0.7
+        came = 0.42
+        camd = 7
+        tgtx = 0
+        tgty = 0.9
+        tgtz = 0
+    }
+
+    # ---------- camera (eye around the pan target) + basis arrays ----------
+    ce = came
+    if ce > 1.35 { ce = 1.35 }
+    if ce < 0 - 1.2 { ce = 0 - 1.2 }
+    eye_x = tgtx + sin(cama) * cos(ce) * camd
+    eye_y = tgty + sin(ce) * camd
+    eye_z = tgtz + cos(cama) * cos(ce) * camd
+    dx = tgtx - eye_x
+    dy = tgty - eye_y
+    dz = tgtz - eye_z
+    cyaw = atan2(dx, 0 - dz)
+    cpitch = atan2(dy, sqrt(dx * dx + dz * dz))
+    EYE[0] = eye_x
+    EYE[1] = eye_y
+    EYE[2] = eye_z
+    cp2 = cos(cpitch)
+    FWV[0] = cp2 * sin(cyaw)
+    FWV[1] = sin(cpitch)
+    FWV[2] = 0 - cp2 * cos(cyaw)
+    RTV[0] = cos(cyaw)
+    RTV[1] = 0
+    RTV[2] = sin(cyaw)
+    UPV[0] = RTV[1] * FWV[2] - RTV[2] * FWV[1]
+    UPV[1] = RTV[2] * FWV[0] - RTV[0] * FWV[2]
+    UPV[2] = RTV[0] * FWV[1] - RTV[1] * FWV[0]
+    ul = sqrt(UPV[0] * UPV[0] + UPV[1] * UPV[1] + UPV[2] * UPV[2])
+    if ul > 0.0001 {
+        UPV[0] = UPV[0] / ul
+        UPV[1] = UPV[1] / ul
+        UPV[2] = UPV[2] / ul
+    }
+    RTV[0] = UPV[1] * FWV[2] - UPV[2] * FWV[1]
+    RTV[1] = UPV[2] * FWV[0] - UPV[0] * FWV[2]
+    RTV[2] = UPV[0] * FWV[1] - UPV[1] * FWV[0]
+    ul = sqrt(RTV[0] * RTV[0] + RTV[1] * RTV[1] + RTV[2] * RTV[2])
+    if ul > 0.0001 {
+        RTV[0] = RTV[0] / ul
+        RTV[1] = RTV[1] / ul
+        RTV[2] = RTV[2] / ul
+    }
+    if autorot == 1 and mdown == 0 and bigres == 0 and ws != 1 { cama = cama + 0.01 }
+
+    # ---------- orbit / sculpt drag / pan / click-select ----------
+    invol = 0
+    if mx >= VPX and mx < VPX + VPW and my >= VPY and my < VPY + VPH { invol = 1 }
+    if bigres == 1 {
+        if clicked == 1 and prebig == 1 {
+            bigres = 0
+            status = "Back to the editor viewport."
+        }
+    } else {
+        if mdown == 1 and invol == 1 and ws == 1 and sel >= 0 {
+            # sculpt: push verts near the pointer, projected with proj()
+            SV = OV[sel]
+            cnx = 0
+            cny = 0
+            cnz = 0
+            vi = 0
+            while vi < len(SV) {
+                cnx = cnx + SV[vi]
+                cny = cny + SV[vi + 1]
+                cnz = cnz + SV[vi + 2]
+                vi = vi + 3
+            }
+            if len(SV) > 0 {
+                cnx = cnx / (len(SV) / 3)
+                cny = cny / (len(SV) / 3)
+                cnz = cnz / (len(SV) / 3)
+            }
+            vi = 0
+            while vi < len(SV) {
+                wp = xform(sel, SV[vi], SV[vi + 1], SV[vi + 2])
+                sp = proj(wp[0], wp[1], wp[2])
+                if sp[2] > 0.15 {
+                    ddx = sp[0] - mx
+                    ddy = sp[1] - my
+                    dist2 = sqrt(ddx * ddx + ddy * ddy)
+                    if dist2 < brush {
+                        fall = 1 - dist2 / brush
+                        amt = fall * strength * 0.006
+                        if smode == 0 {
+                            SV[vi] = SV[vi] + (SV[vi] - cnx) * amt
+                            SV[vi + 1] = SV[vi + 1] + (SV[vi + 1] - cny) * amt
+                            SV[vi + 2] = SV[vi + 2] + (SV[vi + 2] - cnz) * amt
+                        }
+                        if smode == 1 {
+                            SV[vi] = SV[vi] - (SV[vi] - cnx) * amt
+                            SV[vi + 1] = SV[vi + 1] - (SV[vi + 1] - cny) * amt
+                            SV[vi + 2] = SV[vi + 2] - (SV[vi + 2] - cnz) * amt
+                        }
+                        if smode == 2 {
+                            SV[vi] = SV[vi] + (cnx - SV[vi]) * amt * 0.7
+                            SV[vi + 1] = SV[vi + 1] + (cny - SV[vi + 1]) * amt * 0.7
+                            SV[vi + 2] = SV[vi + 2] + (cnz - SV[vi + 2]) * amt * 0.7
+                        }
+                    }
+                }
+                vi = vi + 3
+            }
+        } else if rdown == 1 and invol == 1 and lmx >= 0 {
+            pansc = camd * 0.0016
+            pdx = (mx - lmx) * pansc
+            pdy = (my - lmy) * pansc
+            tgtx = tgtx - RTV[0] * pdx + UPV[0] * pdy
+            tgty = tgty - RTV[1] * pdx + UPV[1] * pdy
+            tgtz = tgtz - RTV[2] * pdx + UPV[2] * pdy
+        } else if mdown == 1 and invol == 1 and lmx >= 0 {
+            cama = cama - (mx - lmx) * 0.01
+            came = came + (my - lmy) * 0.01
+        }
+        # click an object in the viewport to select the nearest centroid
+        if clicked == 1 and invol == 1 and ws != 1 and len(ONAME) > 0 {
+            best = 0 - 1
+            bestd = 90
+            oi = 0
+            while oi < len(ONAME) {
+                SV = OV[oi]
+                cnx = 0
+                cny = 0
+                cnz = 0
+                vi = 0
+                while vi < len(SV) {
+                    cnx = cnx + SV[vi]
+                    cny = cny + SV[vi + 1]
+                    cnz = cnz + SV[vi + 2]
+                    vi = vi + 3
+                }
+                if len(SV) > 0 {
+                    cnx = cnx / (len(SV) / 3)
+                    cny = cny / (len(SV) / 3)
+                    cnz = cnz / (len(SV) / 3)
+                    wp = xform(oi, cnx, cny, cnz)
+                    sp = proj(wp[0], wp[1], wp[2])
+                    if sp[2] > 0.15 {
+                        ddx = sp[0] - mx
+                        ddy = sp[1] - my
+                        dcur = sqrt(ddx * ddx + ddy * ddy)
+                        if dcur < bestd {
+                            bestd = dcur
+                            best = oi
+                        }
+                    }
+                }
+                oi = oi + 1
+            }
+            if best >= 0 {
+                sel = best
+                status = "Selected " + ONAME[sel] + " (click, viewport)."
+            }
+        }
+    }
+    if mdown == 1 or rdown == 1 {
+        lmx = mx
+        lmy = my
+    } else {
+        lmx = 0 - 1
+        lmy = 0 - 1
+    }
+    pmdown = mdown
+
+    # ---------- m3d internal buffer: aspect-matched, reinit on change ----------
+    if bigres == 1 {
+        nbw = w
+        if nbw > 1024 { nbw = 1024 }
+        nbh = floor(nbw * h / w)
+        if nbh > 768 {
+            nbh = 768
+            nbw = floor(nbh * w / h)
+        }
+    } else {
+        nbw = VPW
+        if nbw > 1024 { nbw = 1024 }
+        nbh = floor(nbw * VPH / VPW)
+        if nbh > 768 {
+            nbh = 768
+            nbw = floor(nbh * VPW / VPH)
+        }
+    }
+    if nbw < 16 { nbw = 16 }
+    if nbh < 16 { nbh = 16 }
+    if nbw != IBW or nbh != IBH {
+        m3d_init(nbw, nbh)
+        IBW = nbw
+        IBH = nbh
+    }
+
+    # ---------- draw the 3D scene ----------
+    m3d_sky(rgb(28, 34, 48))
+    m3d_light(0.42, 0.4, 0.85, 0.35, 0.015)
+    m3d_cam(eye_x, eye_y, eye_z, cyaw, cpitch, FOV)
+    m3d_plight(2.5, 3.5, 2.5, rgb(255, 170, 90), 14, 0.8)
+    if grid_on == 1 {
+        gi = 0 - 6
+        while gi <= 6 {
+            m3d_seg(gi, 0, 0 - 6, gi, 0, 6, gridc)
+            m3d_seg(0 - 6, 0, gi, 6, 0, gi, gridc)
+            gi = gi + 1
+        }
+    }
+    m3d_seg(tgtx, 0.02, tgtz, tgtx + 2.6, 0.02, tgtz, redc)
+    m3d_seg(tgtx, 0, tgtz, tgtx, 2.6, tgtz, grn)
+    m3d_seg(tgtx, 0.02, tgtz, tgtx, 0.02, tgtz + 2.6, cyanc)
+    oi = 0
+    while oi < len(ONAME) {
+        V = OV[oi]
+        T = OT[oi]
+        oc = OCOL[oi]
+        wc = oc
+        if oi == sel { wc = selc }
+        ti3 = 0
+        while ti3 < len(T) {
+            a1 = xform(oi, V[T[ti3] * 3], V[T[ti3] * 3 + 1], V[T[ti3] * 3 + 2])
+            a2 = xform(oi, V[T[ti3 + 1] * 3], V[T[ti3 + 1] * 3 + 1], V[T[ti3 + 1] * 3 + 2])
+            a3 = xform(oi, V[T[ti3 + 2] * 3], V[T[ti3 + 2] * 3 + 1], V[T[ti3 + 2] * 3 + 2])
+            if shade != 1 {
+                m3d_tri(a1[0], a1[1], a1[2], a2[0], a2[1], a2[2], a3[0], a3[1], a3[2], oc, 0)
+            }
+            if shade != 0 {
+                m3d_seg(a1[0], a1[1], a1[2], a2[0], a2[1], a2[2], wc)
+                m3d_seg(a2[0], a2[1], a2[2], a3[0], a3[1], a3[2], wc)
+                m3d_seg(a3[0], a3[1], a3[2], a1[0], a1[1], a1[2], wc)
+            }
+            ti3 = ti3 + 3
+        }
+        oi = oi + 1
+    }
+    if ws == 4 and bigres == 0 {
+        if exposure > 0 { m3d_rect(0, 0, IBW, IBH, rgb(255, 250, 235), floor(exposure * 1.1)) }
+        if vignette == 1 {
+            vb = floor(IBH / 10)
+            if vb < 10 { vb = 10 }
+            m3d_rect(0, 0, IBW, vb, rgb(0, 0, 0), 110)
+            m3d_rect(0, IBH - vb, IBW, vb, rgb(0, 0, 0), 110)
+            m3d_rect(0, 0, vb, IBH, rgb(0, 0, 0), 110)
+            m3d_rect(IBW - vb, 0, vb, IBH, rgb(0, 0, 0), 110)
+        }
+    }
+    if bigres == 1 {
+        m3d_present(0, 0, w, h)
+        if didppm == 0 {
+            m3d_write_ppm("RENDER.PPM")
+            didppm = 1
+        }
+        yfount(12, h - 24, "RENDER VIEW - RENDER.PPM saved. Click anywhere to return to editing.", txt, 1)
+    } else {
+        m3d_present(VPX, VPY, VPW, VPH)
+        # viewport overlay: selected object chip + hint line
+        if sel >= 0 and sel < len(ONAME) {
+            fb_rect(VPX + 6, VPY + 6, 230, 18, panel)
+            yfount(VPX + 10, VPY + 10, ONAME[sel] + " v" + str(len(OV[sel]) / 3) + " t" + str(len(OT[sel]) / 3), txt, 1)
+        }
+        hint = "drag: orbit - right-drag: pan - click object: select - wheel: zoom"
+        if ws == 1 { hint = "sculpt: drag on the selected object to push its verts" }
+        yfount(VPX + 6, VPY + VPH - 16, hint, dim, 1)
+    }
+
+    if bigres == 0 {
+    # ---------- right panel ----------
+    fb_rect(PX, VPY, PW2, h - 22 - VPY, panel)   # right column runs the full height
+    fb_rect(PX, VPY, PW2, 2, edge)
+    py = VPY + 8
+    halfw = floor((PW2 - 24) / 2)
+    if ws == 0 {
+        yfount_bold(PX + 8, py, "MODELING", acc, 1)
+        py = py + 18
+        if sel >= 0 and sel < len(ONAME) {
+            yfount(PX + 8, py, ONAME[sel] + "  v" + str(len(OV[sel]) / 3) + " t" + str(len(OT[sel]) / 3), txt, 1)
+        }
+        py = py + 16
+        # object list: as many rows as fit, paged, page follows selection
+        listtop = py
+        rowsfit = floor((h - 22 - listtop - 292) / 22)
+        if rowsfit < 1 { rowsfit = 1 }
+        if rowsfit > 9 { rowsfit = 9 }
+        maxpg = floor((len(ONAME) - 1) / rowsfit)
+        if maxpg < 0 { maxpg = 0 }
+        if sel >= 0 {
+            if sel < pg * rowsfit { pg = floor(sel / rowsfit) }
+            if sel >= (pg + 1) * rowsfit { pg = floor(sel / rowsfit) }
+        }
+        if pg > maxpg { pg = maxpg }
+        if pg < 0 { pg = 0 }
+        if btn(PX + PW2 - 100, listtop, 92, 20, "DEL OBJ", 0) { delreq = 1 }
+        lstart = pg * rowsfit
+        lend = lstart + rowsfit
+        if lend > len(ONAME) { lend = len(ONAME) }
+        oi = lstart
+        while oi < lend {
+            if btn(PX + 8, py, PW2 - 116, 20, ONAME[oi], oi == sel) { sel = oi }
+            py = py + 22
+            oi = oi + 1
+        }
+        if len(ONAME) > rowsfit {
+            if btn(PX + 8, py, 40, 20, "<", 0) {
+                pg = pg - 1
+                if pg < 0 { pg = 0 }
+            }
+            yfount(PX + 54, py + 4, "PAGE " + str(pg + 1) + "/" + str(maxpg + 1), dim, 1)
+            if btn(PX + 150, py, 40, 20, ">", 0) {
+                pg = pg + 1
+                if pg > maxpg { pg = maxpg }
+            }
+            py = py + 22
+        }
+        py = py + 2
+        # transform steppers: label, value, - + R
+        rows = TROWS
+        ri = 0
+        while ri < 7 and sel >= 0 {
+            if ri == 0 { vv = OLX[sel] }
+            if ri == 1 { vv = OLY[sel] }
+            if ri == 2 { vv = OLZ[sel] }
+            if ri == 3 { vv = ORX[sel] }
+            if ri == 4 { vv = ORY[sel] }
+            if ri == 5 { vv = ORZ[sel] }
+            if ri == 6 { vv = OSC[sel] }
+            yfount(PX + 8, py + 3, rows[ri], dim, 1)
+            yfount(PX + 58, py + 3, fmt2(vv), txt, 1)
+            if btn(PX + PW2 - 96, py, 26, 20, "-", 0) {
+                if ri == 0 { OLX[sel] = OLX[sel] - 0.25 }
+                if ri == 1 { OLY[sel] = OLY[sel] - 0.25 }
+                if ri == 2 { OLZ[sel] = OLZ[sel] - 0.25 }
+                if ri == 3 { ORX[sel] = ORX[sel] - 0.15 }
+                if ri == 4 { ORY[sel] = ORY[sel] - 0.15 }
+                if ri == 5 { ORZ[sel] = ORZ[sel] - 0.15 }
+                if ri == 6 { OSC[sel] = OSC[sel] / 1.12 }
+            }
+            if btn(PX + PW2 - 66, py, 26, 20, "+", 0) {
+                if ri == 0 { OLX[sel] = OLX[sel] + 0.25 }
+                if ri == 1 { OLY[sel] = OLY[sel] + 0.25 }
+                if ri == 2 { OLZ[sel] = OLZ[sel] + 0.25 }
+                if ri == 3 { ORX[sel] = ORX[sel] + 0.15 }
+                if ri == 4 { ORY[sel] = ORY[sel] + 0.15 }
+                if ri == 5 { ORZ[sel] = ORZ[sel] + 0.15 }
+                if ri == 6 { OSC[sel] = OSC[sel] * 1.12 }
+            }
+            if ri == 6 {
+                if OSC[sel] < 0.05 { OSC[sel] = 0.05 }
+                if OSC[sel] > 8 { OSC[sel] = 8 }
+            }
+            if btn(PX + PW2 - 36, py, 26, 20, "R", 0) {
+                if ri == 0 { OLX[sel] = 0 }
+                if ri == 1 { OLY[sel] = 1 }
+                if ri == 2 { OLZ[sel] = 0 }
+                if ri == 3 { ORX[sel] = 0 }
+                if ri == 4 { ORY[sel] = 0 }
+                if ri == 5 { ORZ[sel] = 0 }
+                if ri == 6 { OSC[sel] = 1 }
+            }
+            py = py + 20
+            ri = ri + 1
+        }
+        # colour swatches
+        yfount(PX + 8, py + 2, "COLOUR", dim, 1)
+        sww = floor((PW2 - 72) / 6)
+        si = 0
+        while si < 6 {
+            fb_rect(PX + 64 + si * sww, py, sww - 4, 20, swatches[si])
+            if clicked == 1 and cx >= PX + 64 + si * sww and cx < PX + 64 + si * sww + sww - 4 and cy >= py and cy < py + 20 {
+                if sel >= 0 { OCOL[sel] = swatches[si] }
+            }
+            si = si + 1
+        }
+        py = py + 24
+        # file loading: field + presets + LOAD + SAVE OBJ (label rides in the status line)
+        if btn(PX + 8, py, PW2 - 16, 22, fbuf, focus == 1) { focus = 1 }
+        py = py + 26
+        pbw = floor((PW2 - 16) / 3)
+        if btn(PX + 8, py, pbw - 4, 20, "RIFLE.OBJ", 0) { fbuf = "RIFLE.OBJ" }
+        if btn(PX + 8 + pbw, py, pbw - 4, 20, "PISTOL.OBJ", 0) { fbuf = "PISTOL.OBJ" }
+        if btn(PX + 8 + pbw * 2, py, pbw - 4, 20, "SHOTGUN.OBJ", 0) { fbuf = "SHOTGUN.OBJ" }
+        py = py + 24
+        if btn(PX + 8, py, pbw - 4, 20, "M4.OBJ", 0) { fbuf = "M4.OBJ" }
+        if btn(PX + 8 + pbw, py, pbw - 4, 20, "BULLET.OBJ", 0) { fbuf = "BULLET.OBJ" }
+        if btn(PX + 8 + pbw * 2, py, pbw - 4, 20, "FLASH.OBJ", 0) { fbuf = "FLASH.OBJ" }
+        py = py + 24
+        if btn(PX + 8, py, pbw - 4, 20, "SHULKER.OBJ", 0) { fbuf = "SHULKER.OBJ" }
+        py = py + 24
+        if btn(PX + 8, py, halfw + 8, 22, "LOAD MESH", 0) {
+            focus = 0
+            if mesh_load(fbuf) {
+                NV2 = []
+                NT2 = []
+                vi = 0
+                mxv = 0 - 9999
+                mnv = 9999
+                while vi < mesh_nv() {
+                    vx2 = mesh_v(vi, 0)
+                    vy2 = mesh_v(vi, 1)
+                    vz2 = mesh_v(vi, 2)
+                    push(NV2, vx2)
+                    push(NV2, vy2)
+                    push(NV2, vz2)
+                    if vx2 > mxv { mxv = vx2 }
+                    if vx2 < mnv { mnv = vx2 }
+                    if vy2 > mxv { mxv = vy2 }
+                    if vy2 < mnv { mnv = vy2 }
+                    if vz2 > mxv { mxv = vz2 }
+                    if vz2 < mnv { mnv = vz2 }
+                    vi = vi + 1
+                }
+                tix = 0
+                while tix < mesh_nt() {
+                    push(NT2, mesh_t(tix, 0))
+                    push(NT2, mesh_t(tix, 1))
+                    push(NT2, mesh_t(tix, 2))
+                    tix = tix + 1
+                }
+                ext2 = mxv - mnv
+                sc2 = 1
+                if ext2 > 0.01 { sc2 = 2.4 / ext2 }
+                push(ONAME, fbuf)
+                push(OV, NV2)
+                push(OT, NT2)
+                push(OLX, 0)
+                push(OLY, 1.3)
+                push(OLZ, 0)
+                push(ORX, 0)
+                push(ORY, 0.5)
+                push(ORZ, 0)
+                push(OSC, sc2)
+                push(OCOL, swatches[0])
+                sel = len(ONAME) - 1
+                status = "Loaded " + fbuf + " (" + str(mesh_nv()) + " verts)."
+            } else {
+                status = "Load failed: " + mesh_msg()
+            }
+        }
+        if btn(PX + 16 + halfw, py, halfw + 8, 22, "SAVE .OBJ", 0) {
+            if sel >= 0 {
+                out = ""
+                SV = OV[sel]
+                vi = 0
+                while vi < len(SV) {
+                    out = out + "v " + str(SV[vi]) + " " + str(SV[vi + 1]) + " " + str(SV[vi + 2]) + "\n"
+                    vi = vi + 3
+                }
+                TV = OT[sel]
+                ti4 = 0
+                while ti4 < len(TV) {
+                    out = out + "f " + str(TV[ti4] + 1) + " " + str(TV[ti4 + 1] + 1) + " " + str(TV[ti4 + 2] + 1) + "\n"
+                    ti4 = ti4 + 3
+                }
+                write_file("EXPORT.OBJ", out)
+                status = "Saved EXPORT.OBJ on the disk root."
+            }
+        }
+    }
+    if ws == 1 {
+        yfount_bold(PX + 8, py, "SCULPTING", acc, 1)
+        py = py + 24
+        if sel >= 0 {
+            yfount(PX + 8, py, ONAME[sel] + " selected", txt, 1)
+        }
+        py = py + 22
+        yfount(PX + 8, py + 3, "BRUSH " + str(brush), dim, 1)
+        if btn(PX + 96, py, 30, 20, "-", 0) { brush = brush - 8 }
+        if btn(PX + 130, py, 30, 20, "+", 0) { brush = brush + 8 }
+        if brush < 12 { brush = 12 }
+        if brush > 160 { brush = 160 }
+        py = py + 26
+        yfount(PX + 8, py + 3, "STRENGTH " + str(strength), dim, 1)
+        if btn(PX + 96, py, 30, 20, "-", 0) { strength = strength - 5 }
+        if btn(PX + 130, py, 30, 20, "+", 0) { strength = strength + 5 }
+        if strength < 0 { strength = 0 }
+        if strength > 100 { strength = 100 }
+        py = py + 30
+        yfount(PX + 8, py, "BRUSH MODE", dim, 1)
+        py = py + 18
+        smodes = SMODES
+        mbw = floor((PW2 - 16) / 3)
+        si = 0
+        while si < 3 {
+            if btn(PX + 8 + si * mbw, py, mbw - 4, 22, smodes[si], smode == si) { smode = si }
+            si = si + 1
+        }
+        py = py + 30
+        yfount(PX + 8, py, "Drag inside the viewport:", txt, 1)
+        py = py + 18
+        yfount(PX + 8, py, "verts near the pointer are pushed", dim, 1)
+        py = py + 16
+        yfount(PX + 8, py, "along the surface. Camera orbit", dim, 1)
+        py = py + 16
+        yfount(PX + 8, py, "is off while sculpting (right-drag pans).", dim, 1)
+        py = py + 18
+        if btn(PX + 8, py, PW2 - 16, 22, "ROUND SPHERE (reset sculpt)", 0) {
+            mk = make_sphere()
+            if sel >= 0 {
+                OV[sel] = mk[0]
+                OT[sel] = mk[1]
+                status = "Sculpt reset to a clean sphere mesh."
+            }
+        }
+    }
+    if ws == 2 {
+        yfount_bold(PX + 8, py, "ANIMATION", acc, 1)
+        py = py + 24
+        yfount(PX + 8, py, "FRAME " + str(frame) + " / 120", txt, 1)
+        py = py + 22
+        if btn(PX + 8, py, halfw + 8, 24, "PLAY", playing == 1) { playing = 1 }
+        if btn(PX + 16 + halfw, py, halfw + 8, 24, "PAUSE", playing == 0) { playing = 0 }
+        py = py + 30
+        tbw = floor((PW2 - 16) / 3)
+        if btn(PX + 8, py, tbw - 4, 22, "-1 FRAME", 0) { frame = frame - 1 }
+        if btn(PX + 8 + tbw, py, tbw - 4, 22, "+1 FRAME", 0) { frame = frame + 1 }
+        if btn(PX + 8 + tbw * 2, py, tbw - 4, 22, "FIRST", 0) { frame = 1 }
+        if frame < 1 { frame = 1 }
+        if frame > 120 { frame = 120 }
+        py = py + 30
+        yfount(PX + 8, py, "KEYFRAME (selected object):", dim, 1)
+        py = py + 20
+        if btn(PX + 8, py, halfw + 8, 22, "KEY ROT Z", 0) {
+            if sel >= 0 {
+                push(KOBJ, sel)
+                push(KFRAME, frame)
+                push(KROTZ, ORZ[sel])
+                push(KLOCY, OLY[sel])
+                status = "Keyframed ROT Z at frame " + str(frame)
+            }
+        }
+        if btn(PX + 16 + halfw, py, halfw + 8, 22, "KEY LOC Y", 0) {
+            if sel >= 0 {
+                push(KOBJ, sel)
+                push(KFRAME, frame)
+                push(KROTZ, ORZ[sel])
+                push(KLOCY, OLY[sel])
+                status = "Keyframed LOC Y at frame " + str(frame)
+            }
+        }
+        py = py + 28
+        if btn(PX + 8, py, PW2 - 16, 22, "DELETE KEYS (selected)", 0) {
+            nn2 = 0
+            i2 = 0
+            while i2 < len(KOBJ) {
+                if KOBJ[i2] != sel { nn2 = nn2 + 1 }
+                i2 = i2 + 1
+            }
+            KO = []
+            KF = []
+            KR = []
+            KL = []
+            i2 = 0
+            while i2 < len(KOBJ) {
+                if KOBJ[i2] != sel {
+                    push(KO, KOBJ[i2])
+                    push(KF, KFRAME[i2])
+                    push(KR, KROTZ[i2])
+                    push(KL, KLOCY[i2])
+                }
+                i2 = i2 + 1
+            }
+            KOBJ = KO
+            KFRAME = KF
+            KROTZ = KR
+            KLOCY = KL
+            status = "Deleted keys for the selected object."
+        }
+        py = py + 28
+        nk = 0
+        nki = 0
+        while nki < len(KOBJ) {
+            if KOBJ[nki] == sel { nk = nk + 1 }
+            nki = nki + 1
+        }
+        yfount(PX + 8, py, "Keys on selected: " + str(nk) + " (all: " + str(len(KOBJ)) + ")", dim, 1)
+        py = py + 18
+        yfount(PX + 8, py, "Move ROT Z / LOC Y in MODEL,", dim, 1)
+        py = py + 16
+        yfount(PX + 8, py, "RETURN to a keyed frame, KEY it,", dim, 1)
+        py = py + 16
+        yfount(PX + 8, py, "play: values interpolate.", dim, 1)
+    }
+    if ws == 3 {
+        yfount_bold(PX + 8, py, "RENDERING", acc, 1)
+        py = py + 24
+        yfount(PX + 8, py, "Editor viewport: " + str(VPW) + "x" + str(VPH), dim, 1)
+        py = py + 18
+        yfount(PX + 8, py, "Render frame: whole window,", dim, 1)
+        py = py + 16
+        yfount(PX + 8, py, "saved to RENDER.PPM on the root.", dim, 1)
+        py = py + 26
+        if btn(PX + 8, py, PW2 - 16, 28, "RENDER FRAME", 0) {
+            bigres = 1
+            didppm = 0
+            status = "Rendering clean view..."
+        }
+        py = py + 36
+        yfount(PX + 8, py, "While rendering, panel/timeline", dim, 1)
+        py = py + 16
+        yfount(PX + 8, py, "hide. Click anywhere to exit.", dim, 1)
+        py = py + 16
+        yfount(PX + 8, py, "Lighting: sun + warm point light,", dim, 1)
+        py = py + 16
+        yfount(PX + 8, py, "fog, per-face Lambert shading.", dim, 1)
+    }
+    if ws == 4 {
+        yfount_bold(PX + 8, py, "COMPOSITING", acc, 1)
+        py = py + 26
+        yfount(PX + 8, py + 3, "EXPOSURE " + str(exposure), dim, 1)
+        if btn(PX + 96, py, 30, 20, "-", 0) { exposure = exposure - 10 }
+        if btn(PX + 130, py, 30, 20, "+", 0) { exposure = exposure + 10 }
+        if exposure < 0 { exposure = 0 }
+        if exposure > 100 { exposure = 100 }
+        py = py + 28
+        if btn(PX + 8, py, 120, 22, "VIGNETTE", vignette == 1) { vignette = 1 - vignette }
+        py = py + 30
+        yfount(PX + 8, py, "Applied live over the 3D view:", dim, 1)
+        py = py + 16
+        yfount(PX + 8, py, "bright wash for exposure,", dim, 1)
+        py = py + 16
+        yfount(PX + 8, py, "darkened edges for vignette.", dim, 1)
+    }
+    if ws == 5 {
+        yfount_bold(PX + 8, py, "VIDEO EDITING", acc, 1)
+        py = py + 24
+        yfount(PX + 8, py, "Sequencer strips (from animation):", dim, 1)
+        py = py + 20
+        si = 0
+        while si < len(STRIPS) and si < 6 {
+            yfount(PX + 8, py, STRIPS[si], txt, 1)
+            py = py + 16
+            si = si + 1
+        }
+        if len(STRIPS) == 0 {
+            yfount(PX + 8, py, "(no strips yet)", dim, 1)
+            py = py + 16
+        }
+        py = py + 8
+        if btn(PX + 8, py, PW2 - 16, 24, "ADD STRIP FROM FRAME", 0) {
+            a1f = frame - 12
+            if a1f < 1 { a1f = 1 }
+            b1 = frame + 12
+            if b1 > 120 { b1 = 120 }
+            push(STRIPS, "STRIP f" + str(a1f) + "-" + str(b1) + " obj" + str(sel))
+            status = "Strip added. Press PLAY in ANIM to preview."
+        }
+        py = py + 32
+        if btn(PX + 8, py, PW2 - 16, 22, "CLEAR STRIPS", 0) {
+            while len(STRIPS) > 0 { pop(STRIPS) }
+            status = "Sequencer cleared."
+        }
+        py = py + 30
+        yfount(PX + 8, py, "Render frames to PPMs, then", dim, 1)
+        py = py + 16
+        yfount(PX + 8, py, "cut them together outside Bender", dim, 1)
+        py = py + 16
+        yfount(PX + 8, py, "with the OS video tools.", dim, 1)
+    }
+
+    # ---------- bottom timeline (spans the viewport column) ----------
+    tly = VPBOT + 8
+    fb_rect(VPX, tly, VPW, h - 22 - tly, panel)
+    fb_rect(VPX, tly, VPW, 2, edge)
+    if btn(VPX + 8, tly + 8, 64, 22, "PLAY", playing == 1) { playing = 1 }
+    if btn(VPX + 76, tly + 8, 64, 22, "PAUSE", playing == 0) { playing = 0 }
+    yfount(VPX + 148, tly + 12, "FRAME " + str(frame) + "/120", txt, 1)
+    TLX = VPX + 8
+    TLW = VPW - 16
+    rly = tly + 38
+    fb_rect(TLX, rly, TLW, 14, panel2)
+    ti5 = 0
+    while ti5 <= 12 {
+        txp = TLX + ti5 * TLW / 12
+        fb_rect(txp, rly, 1, 14, edge)
+        ti5 = ti5 + 1
+    }
+    if clicked == 1 and cx >= TLX and cx < TLX + TLW and cy >= rly and cy < rly + 14 {
+        frame = 1 + floor((cx - TLX) * 119 / TLW)
+        if frame < 1 { frame = 1 }
+        if frame > 120 { frame = 120 }
+    }
+    playx = TLX + floor((frame - 1) * TLW / 119)
+    fb_rect(playx, rly - 4, 2, 22, acc)
+    yfount(VPX + 8, tly + 56, "ROT Z", dim, 1)
+    yfount(VPX + 8, tly + 72, "LOC Y", dim, 1)
+    ki = 0
+    while ki < len(KOBJ) {
+        if KOBJ[ki] == sel {
+            kx = TLX + floor((KFRAME[ki] - 1) * TLW / 119)
+            fb_rect(kx - 4, tly + 58, 8, 8, selc)
+            fb_rect(kx - 4, tly + 74, 8, 8, cyanc)
+        }
+        ki = ki + 1
+    }
+    # status line
+    fb_rect(8, h - 22, w - 16, 18, bar)
+    yfount(12, h - 19, status, txt, 1)
+
+    }
+    fb_present()
+    sleep_ms(16)
+}

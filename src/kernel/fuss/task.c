@@ -21,7 +21,8 @@
 #define TASK_CSTACK   (256u * 1024u)   /* C stack */
 #define TASK_VALS     (16u * 1024u)    /* value stack: call frames */
 #define TASK_DEPTH    200              /* Fuss calls deep */
-#define TASK_ARENA    (2u << 20)       /* heap for strings, arrays and structs */
+int fz_task_arena_mb = 90;             /* Settings: Developer options (prefs.arena_mb); arena_init falls back by halving toward 2 MiB if the kernel heap is full */
+#define TASK_ARENA    ((u32)(fz_task_arena_mb >= 2 && fz_task_arena_mb <= 90 ? fz_task_arena_mb : 90) << 20)
 #define SLICE_MS      4                /* a slice, when the program does not yield by itself */
 #define KEYQ          64
 #define CLICKQ        16
@@ -40,8 +41,11 @@ struct fz_task {
     u64 wake;                    /* ticks: do not run before this */
     int frame;                   /* presented a frame since the last fuss_task_frame() */
     int keys[KEYQ]; int kh, kt;
+    int kback;                        /* one key pushed back (the ui scroll drain) */
     int cx[CLICKQ], cy[CLICKQ]; int ch, ct;
     int lastx, lasty;
+    int mx, my, mdown;                  /* the pointer right now, in canvas coords (x < 0: away) */
+    int hide_cursor;                    /* the program asked to hide the pointer (cursor_hide) */
     u64 key_at;                  /* ticks of the last key this window was given (it has the focus if recent) */
 };
 
@@ -72,6 +76,10 @@ static void yield(void){
     fz_coro_switch(&t->sp, outer_sp);
 }
 
+const char *fz_task_prog_path(void){
+    return fz_task_cur ? fz_task_cur->path : "";
+}
+
 static void entry(void){
     struct fz_task *t = fz_task_cur;
     int code = fuss_run_file(t->path);
@@ -97,10 +105,15 @@ void fz_task_sleep(u32 ms){
 void fz_task_wait(void){ fz_task_cur->wake = timer_ticks() + 1; yield(); }
 int fz_task_key(void){
     struct fz_task *t = fz_task_cur;
+    if(t->kback >= 0){ int k = t->kback; t->kback = -1; return k; }
     if(t->kh == t->kt) return -1;
     int k = t->keys[t->kh];
     t->kh = (t->kh + 1) % KEYQ;
     return k;
+}
+void fz_task_key_unget(int c){
+    struct fz_task *t = fz_task_cur;
+    if(t && t->kback < 0) t->kback = c;
 }
 int fz_task_click(void){
     struct fz_task *t = fz_task_cur;
@@ -136,6 +149,7 @@ fz_task_t *fuss_task_new(const char *path, u32 *canvas, u32 w, u32 h){
     while(path[n] && n < sizeof t->path - 1){ t->path[n] = path[n]; n++; }
     t->path[n] = 0;
     t->canvas = canvas; t->w = w; t->h = h;
+    t->kback = -1; t->mx = -1;
     /* a fresh interpreter: its own value stack, C stack top and a small heap */
     t->st.stack = t->vals;
     t->st.stack_cap = TASK_VALS;
@@ -177,6 +191,15 @@ int fuss_task_run(fz_task_t *t){
     return t->state == T_DONE;
 }
 
+/* The desktop resized the window: retarget the program at the new canvas. Safe between
+ * slices (the program is switched out then); the next fuss_task_run points fb_target at
+ * the new buffer, so fb_width()/fb_height() report the new size to programs that ask
+ * per frame. Killing the old buffer is the caller's job, after this. */
+void fuss_task_resize(fz_task_t *t, u32 *canvas, u32 w, u32 h){
+    if(!t || !canvas || !w || !h) return;
+    t->canvas = canvas; t->w = w; t->h = h;
+}
+
 int fuss_task_frame(fz_task_t *t){ int f = t->frame; t->frame = 0; return f; }
 int fuss_task_done(fz_task_t *t){ return !t || t->state == T_DONE; }
 int fuss_task_code(fz_task_t *t){ return t ? t->code : 0; }
@@ -193,6 +216,20 @@ void fuss_task_click(fz_task_t *t, int x, int y){
     int nt = (t->ct + 1) % CLICKQ;
     if(nt == t->ch) return;
     t->cx[t->ct] = x; t->cy[t->ct] = y; t->ct = nt;
+}
+/* the desktop feeds the pointer state every tick (hover for ui.* widgets) */
+void fuss_task_mouse(fz_task_t *t, int x, int y, int down){
+    t->mx = x; t->my = y; t->mdown = down & 3;   /* button bits: 1 left, 2 right */
+}
+/* the program's side, used by the ui.* builtins */
+int fuss_task_hide_cursor(fz_task_t *t){ return t ? t->hide_cursor : 0; }
+void fz_task_set_hide_cursor(int on){
+    struct fz_task *t = fz_task_cur;
+    if(t) t->hide_cursor = on ? 1 : 0;
+}
+void fz_task_mouse_state(int *x, int *y, int *down){
+    struct fz_task *t = fz_task_cur;
+    *x = t ? t->mx : -1; *y = t ? t->my : -1; *down = t ? t->mdown : 0;
 }
 
 void fuss_task_free(fz_task_t *t){

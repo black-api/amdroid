@@ -1,0 +1,9 @@
+id=GREP
+name=Grep
+version=1.0.0
+author=Porter
+icon=4
+desc=Searches text lines in every file on the disk root, case-insensitive
+perms=framebuffer,input,storage
+requires=amdroid1+
+entry=MAIN.FAS

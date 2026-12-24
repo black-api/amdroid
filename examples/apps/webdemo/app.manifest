@@ -1,0 +1,9 @@
+id=WEBDEMO
+name=Web Demo
+version=1.0.0
+author=Am-Droid
+icon=13
+desc=A web page (HTML/CSS/JS) hosted in Husser inside an AW window — the Porter package-webview route
+perms=framebuffer,input,storage,system
+requires=amdroid1+
+entry=MAIN.FAS

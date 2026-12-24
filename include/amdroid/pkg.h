@@ -14,7 +14,7 @@
 /* This build's platform version. A package's "requires" field is checked
  * against it (e.g. "amdroid1+", "amdroid.any", "amdroid2.5"). */
 #define AMD_VER_MAJOR  1
-#define AMD_VER_MINOR  0
+#define AMD_VER_MINOR  10   /* platform version = OS version without the leading 0 (OS 0.1.10 = amdroid1.10), bumped together in version.h. History: 1.4 (OS 0.1.4) first had m3d_*; 1.5 adds fullscreen windows + cursor_hide; 1.6 adds m3d_tri/m3d_seg + the mesh_* file loader; 1.7 adds the Linux ABI (static ELFs + dynamic loader handoff via run_linux) and streaming installs; 1.8 adds Linux threads (clone/futex, FS/GS + FXSAVE on the syscall path); 1.9 adds the Fuss GUI upgrade (fb_line/fb_disc/fb_ring/fb_rrect/fb_arc/fb_bezier curves + ui_tween/ui_glide/ui_ease/ui_gauge/ui_spinner animations). 1.10 adds Fuss GUI freedom (per-widget styles and fb_grad/fb_rrect_b/fb_shadow/fb_clip/fb_alpha_rect + ui_style/ui_clip/ui_canvas). Packages pin their floor (Longshot: amdroid1.5+, Bender: amdroid1.6+) so older kernels refuse at install instead of dying on an unknown function */
 
 typedef struct {
     char id[PKG_ID_MAX];           /* 8.3 dir name, e.g. "HELLO" */
@@ -24,6 +24,7 @@ typedef struct {
     char desc[96];
     char perms[64];                /* comma-separated, e.g. "framebuffer,storage" */
     char requires[16];             /* platform version, e.g. "amdroid1+" */
+    char devices[32];              /* build flavours it targets, comma list e.g. "e6430,touch"; "" = any */
     char entry[16];                /* 8.3 program file, e.g. "MAIN.FAS" */
     int  icon;                     /* UI_ICO_* index to show */
     u32  color;                    /* its tile colour from the store, 0 if it never had one */
@@ -71,6 +72,13 @@ int pkg_entry_path(const char *id, char *out, u32 n);
 
 /* 1 if an app with this id is installed. */
 int pkg_installed(const char *id);
+
+/* This build's flavour — its machine version, beside the platform version:
+ * "e6430" (1366x768 Dell build), "touch" (phone), else "generic". Mirrors
+ * the asset-name mapping in net/update.c. The store compares a catalog
+ * entry's device= against this when listing, the same way requires= is
+ * checked against AMD_VER at install. */
+const char *pkg_flavour(void);
 
 /* The colour of an installed app's tile, the same wherever it is shown. */
 u32 pkg_color(const pkg_meta_t *m);

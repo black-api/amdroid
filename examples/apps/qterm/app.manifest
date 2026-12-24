@@ -1,0 +1,9 @@
+id=QTERM
+name=QTerminal
+version=1.0.0
+author=Porter
+icon=10
+desc=VT102 terminal in Fuss: QTermWidget Konsole core ported by Porter, shell via shell_run
+perms=framebuffer,input,system
+requires=amdroid1.10+
+entry=MAIN.FAS

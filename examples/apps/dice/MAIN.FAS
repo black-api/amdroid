@@ -1,0 +1,79 @@
+# Dice - any key or tap rolls two dice. Esc leaves.
+fn rgb(r, g, b) { ret r * 65536 + g * 256 + b }
+fn die(x, y, s, v, face, pip) {
+    q = s / 4
+    fb_rect(x, y, s, s, face)
+    if v == 2 or v == 3 {
+        fb_disc(x + q, y + q, s / 10, pip)
+        fb_disc(x + s - q, y + s - q, s / 10, pip)
+    }
+    if v >= 4 {
+        fb_disc(x + q, y + q, s / 10, pip)
+        fb_disc(x + s - q, y + q, s / 10, pip)
+        fb_disc(x + q, y + s - q, s / 10, pip)
+        fb_disc(x + s - q, y + s - q, s / 10, pip)
+    }
+    if v == 6 {
+        fb_disc(x + q, y + s / 2, s / 10, pip)
+        fb_disc(x + s - q, y + s / 2, s / 10, pip)
+    }
+    if v == 1 or v == 3 or v == 5 { fb_disc(x + s / 2, y + s / 2, s / 10, pip) }
+}
+
+bg     = rgb(16, 20, 24)
+white  = rgb(242, 245, 247)
+muted  = rgb(154, 167, 176)
+accent = rgb(255, 92, 108)
+face   = rgb(238, 242, 245)
+ink    = rgb(22, 28, 34)
+
+w = fb_width()
+h = fb_height()
+phone = env("PHONE") == "1"
+none = 0 - 1
+
+d1 = randbelow(6) + 1
+d2 = randbelow(6) + 1
+rolls = 1
+doubles = 0
+if d1 == d2 { doubles = 1 }
+
+alive = true
+while alive {
+    k = poll_key()
+    while k != none {
+        if k == 27 or k == 113 or k == 81 { alive = false }
+        else {
+            d1 = randbelow(6) + 1
+            d2 = randbelow(6) + 1
+            rolls = rolls + 1
+            if d1 == d2 { doubles = doubles + 1 }
+        }
+        k = poll_key()
+    }
+    if poll_click() == 1 {
+        d1 = randbelow(6) + 1
+        d2 = randbelow(6) + 1
+        rolls = rolls + 1
+        if d1 == d2 { doubles = doubles + 1 }
+    }
+
+    s = w / 4
+    if h / 4 < s { s = h / 4 }
+    gap = 40
+    x0 = (w - (2 * s + gap)) / 2
+    y0 = (h - s) / 2 - 20
+    pip = ink
+    if d1 == d2 { pip = accent }
+
+    fb_clear(bg)
+    if phone { fb_text(24, 24, "Dice", white, bg) }
+    else { fb_text(80, 60, "Dice - any key or a click rolls, Esc exits", white, bg) }
+    die(x0, y0, s, d1, face, pip)
+    die(x0 + s + gap, y0, s, d2, face, pip)
+    fb_text(x0, y0 + s + 40, "Rolls: " + str(rolls) + "   Doubles: " + str(doubles), muted, bg)
+    fb_text(x0, y0 + s + 76, "Last roll: " + str(d1) + " + " + str(d2) + " = " + str(d1 + d2), white, bg)
+    if d1 == d2 { fb_text(x0, y0 + s + 112, "Doubles!", accent, bg) }
+    fb_present()
+    sleep_ms(16)
+}

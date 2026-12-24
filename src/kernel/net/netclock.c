@@ -9,6 +9,7 @@
 #include "amdroid/timer.h"
 #include "amdroid/sched.h"
 #include "amdroid/serial.h"
+#include "amdroid/fat32.h"
 #include "string.h"
 
 /* the year this file was compiled: the BIOS clock cannot honestly say an earlier one */
@@ -87,7 +88,7 @@ static u32 rx_n;
 static volatile int rx_got;
 static u32 want_ip;
 
-static void on_reply(u32 src, u16 sport, const u8 *d, u32 n){
+static void on_reply(u32 src, u16 sport, u16 dport, const u8 *d, u32 n){ (void)dport;
     if(rx_got || sport != 123 || src != want_ip || n < 48 || n > sizeof rx) return;
     memcpy(rx, d, n);
     rx_n = n;
@@ -181,6 +182,61 @@ i64 clock_real_unix(void){
     i64 rtc = clock_rtc_unix();
     if(!synced && timer_ticks() >= retry_after && net_up()) clock_sync();
     return synced ? rtc + offset : rtc;
+}
+
+/* ---- the time zone and the time the user sees ---- */
+static int tz_loaded, tz_secs = 2 * 3600;            /* default UTC+2 (this machine's home zone) */
+
+static int tz_parse(const char *s){
+    while(*s == ' ') s++;
+    int sign = 1;
+    if(*s == '-'){ sign = -1; s++; } else if(*s == '+') s++;
+    if(*s < '0' || *s > '9') return 2 * 3600;
+    int h = 0;
+    while(*s >= '0' && *s <= '9'){ h = h * 10 + (*s++ - '0'); if(h > 14) return 2 * 3600; }
+    int m = 0;
+    if(*s == ':'){ s++; while(*s >= '0' && *s <= '9'){ m = m * 10 + (*s++ - '0'); if(m > 59) m = 59; } }
+    return sign * (h * 3600 + m * 60);
+}
+
+int clock_tz_seconds(void){
+    if(!tz_loaded){
+        tz_loaded = 1;
+        char buf[16]; u32 n = 0;
+        if(fat32_ready() && fat32_read_path("TZ.CFG", buf, sizeof buf - 1, &n) == 0){
+            buf[n < sizeof buf ? n : sizeof buf - 1] = 0;
+            tz_secs = tz_parse(buf);
+        }
+    }
+    return tz_secs;
+}
+
+void clock_set_tz(int seconds){
+    tz_secs = seconds; tz_loaded = 1;
+    static const char hx[] = "0123456789";
+    char buf[16]; int n = 0, a = seconds < 0 ? -seconds : seconds;
+    buf[n++] = seconds < 0 ? '-' : '+';
+    int h = a / 3600, m = (a % 3600) / 60;
+    if(h >= 10) buf[n++] = hx[h / 10];
+    buf[n++] = hx[h % 10];
+    if(m){ buf[n++] = ':'; buf[n++] = hx[m / 10]; buf[n++] = hx[m % 10]; }
+    buf[n++] = '\n';
+    if(fat32_ready()) fat32_write_path("TZ.CFG", buf, (u32)n);
+}
+
+i64 clock_display_unix(void){
+    i64 rtc = clock_rtc_unix();
+    if(!synced && !rtc_plausible(rtc) && timer_ticks() >= retry_after && net_up()) clock_sync();
+    return synced ? rtc + offset + clock_tz_seconds() : rtc;
+}
+
+void clock_display_time(rtc_time_t *t){
+    int y, mo, d, h, mi, s;
+    clock_civil_of(clock_display_unix(), &y, &mo, &d, &h, &mi, &s);
+    t->year = (u16)(y < 0 ? 0 : y > 65535 ? 65535 : y);
+    t->month = (u8)(mo < 1 ? 1 : mo > 12 ? 12 : mo);
+    t->day = (u8)(d < 1 ? 1 : d > 31 ? 31 : d);
+    t->hour = (u8)h; t->min = (u8)mi; t->sec = (u8)s;
 }
 
 int clock_date_failed(void){

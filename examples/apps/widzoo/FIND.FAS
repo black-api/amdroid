@@ -1,0 +1,130 @@
+# FIND.FAS — GuiFind: find & replace dialog (part of the Fuss GUI parts;
+# THEME + FIELD + DIALOG). The app owns the text (e.g. a SrcView) and
+# acts on the returned codes: 1 find-next, 2 replace, 3 replace-all,
+# 4 closed. fd.find_f.text / fd.repl_f.text / fd.case_on are the inputs;
+# set fd.status after acting ("3 matches", ...).
+
+import "THEME.FAS"
+import "FIELD.FAS"
+import "DIALOG.FAS"
+
+struct GuiFind { dlg, find_f, repl_f, focus, case_on, status }
+
+fn gui_find_new() {
+  ret GuiFind(gui_dialog_new("Find and Replace", 440, 220),
+              gui_field_new(""), gui_field_new(""), 0, false, "")
+}
+
+fn gui_find_sync(fd) {
+  fd.find_f.focused = fd.focus == 0
+  fd.repl_f.focused = fd.focus == 1
+}
+
+fn gui_find_open(fd) {
+  fd.dlg.open = true
+  fd.focus = 0
+  gui_find_sync(fd)
+}
+
+fn gui_find_rects(fd) {
+  d = fd.dlg
+  fx = d.x + 92
+  fw = d.w - 106
+  by = d.y + d.h - 46
+  # buttons right-aligned: Find Next 92, Replace 76, Replace All 98, Close 64
+  bx = d.x + d.w - 12 - (92 + 76 + 98 + 64 + 24)
+  ret [[fx, d.y + 40, fw, 24],
+       [fx, d.y + 74, fw, 24],
+       [d.x + 14, d.y + 110, 180, 20],
+       [bx, by, 92, 28],
+       [bx + 100, by, 76, 28],
+       [bx + 184, by, 98, 28],
+       [bx + 290, by, 64, 28]]
+}
+
+fn gui_find_draw(fd, sw, sh, mx, my) {
+  if fd.dlg.open == false { ret 0 }
+  gui_dialog_draw(fd.dlg, sw, sh)
+  gui_find_sync(fd)
+  d = fd.dlg
+  r = gui_find_rects(fd)
+  fb_text(d.x + 14, d.y + 44, "Find:", GK_FG, GK_PANEL)
+  fb_text(d.x + 14, d.y + 78, "Replace:", GK_FG, GK_PANEL)
+  gui_field_draw(fd.find_f, r[0][0], r[0][1], r[0][2])
+  gui_field_draw(fd.repl_f, r[1][0], r[1][1], r[1][2])
+  # case-sensitive checkbox
+  fb_rrect(d.x + 14, d.y + 112, 16, 16, 3, GK_BORDER)
+  fb_rrect(d.x + 15, d.y + 113, 14, 14, 2, GK_INPUT_BG)
+  if fd.case_on { fb_rect(d.x + 18, d.y + 116, 8, 8, GK_ACCENT) }
+  fb_text(d.x + 38, d.y + 114, "Case sensitive", GK_FG, GK_PANEL)
+  if fd.status != "" {
+    fb_text(d.x + 14, d.y + d.h - 68, fd.status, GK_DIM, GK_PANEL)
+  }
+  labels = ["Find Next", "Replace", "Replace All", "Close"]
+  i = 0
+  while i < 4 {
+    b = r[3 + i]
+    state = 0
+    if gui_hit(b[0], b[1], b[2], b[3], mx, my) { state = 1 }
+    gui_button(b[0], b[1], b[2], b[3], labels[i], state)
+    i++
+  }
+  ret 1
+}
+
+# 1 find-next, 2 replace, 3 replace-all, 4 closed, 0 nothing/action-internal
+fn gui_find_click(fd, px, py) {
+  if fd.dlg.open == false { ret 0 }
+  if gui_dialog_close_hit(fd.dlg, px, py) {
+    fd.dlg.open = false
+    ret 4
+  }
+  r = gui_find_rects(fd)
+  if gui_hit(r[0][0], r[0][1], r[0][2], r[0][3], px, py) {
+    fd.focus = 0
+    gui_find_sync(fd)
+    gui_field_click(fd.find_f, px, py, r[0][0], r[0][1], r[0][2])
+    ret 0
+  }
+  if gui_hit(r[1][0], r[1][1], r[1][2], r[1][3], px, py) {
+    fd.focus = 1
+    gui_find_sync(fd)
+    gui_field_click(fd.repl_f, px, py, r[1][0], r[1][1], r[1][2])
+    ret 0
+  }
+  if gui_hit(r[2][0], r[2][1], r[2][2], r[2][3], px, py) {
+    fd.case_on = fd.case_on == false
+    ret 0
+  }
+  i = 0
+  while i < 4 {
+    b = r[3 + i]
+    if gui_hit(b[0], b[1], b[2], b[3], px, py) {
+      if i == 3 { fd.dlg.open = false }
+      ret i + 1
+    }
+    i++
+  }
+  ret 0
+}
+
+fn gui_find_key(fd, code) {
+  if fd.dlg.open == false { ret 0 }
+  gui_find_sync(fd)
+  if code == 27 {
+    fd.dlg.open = false
+    ret 4
+  }
+  if code == 9 {
+    fd.focus = 1 - fd.focus
+    gui_find_sync(fd)
+    ret 0
+  }
+  if code == 13 {
+    if fd.focus == 0 { ret 1 }
+    ret 2
+  }
+  if fd.focus == 0 { gui_field_key(fd.find_f, code) }
+  if fd.focus == 1 { gui_field_key(fd.repl_f, code) }
+  ret 0
+}

@@ -1,0 +1,37 @@
+# WebDemo — the package-webview route: the original page (INDEX.HTM +
+# STYLE.CSS + APP.JS, packaged flat beside this file) runs unchanged in
+# the Husser renderer inside an AW window. Local assets only.
+root = aw_col()
+wv = aw_webview("wv", "INDEX.HTM")
+aw_weight(wv, 1)
+aw_add(root, wv)
+
+running = true
+none = 0 - 1
+while running {
+    aw_show(root)
+
+    # bridge: builtin channels (storage/dialog) are answered by the host;
+    # custom channels from the page land here for the app to answer.
+    while aw_web_pending() > 0 {
+        aw_web_next()
+        ch = aw_web_channel()
+        if ch == "score" {
+            aw_web_reply(200, "{\"points\": 42}")
+        } else if ch == "ipc:add" {
+            # the electron shim sends primitive args space-joined: "2 3"
+            p = split(aw_web_payload(), " ")
+            aw_web_reply(200, str(num(p[0]) + num(p[1])))
+        } else {
+            aw_web_reply_err("unknown channel")
+        }
+    }
+
+    fb_present()
+    k = poll_key()
+    while k != none {
+        if k == 27 or k == 113 or k == 81 { running = false }
+        k = poll_key()
+    }
+    sleep_ms(16)
+}

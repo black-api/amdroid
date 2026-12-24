@@ -30,6 +30,24 @@ static u64 user_hint = 0;
 extern int vmm_map_alias(u64 start, u64 end, u64 alias);
 extern int vmm_map_huge(u64 start, u64 end);
 
+/* Allocator lock: bitmap test+set must be atomic against timer preemption
+ * and other CPUs, or two allocations can be handed the same page (seen as
+ * intermittent corruption when a long loader run allocated thousands of
+ * pages: the loader task got preempted mid-scan and another task took the
+ * page being allocated). IRQ-saving spinlock; never held across calls into
+ * other locked allocators (alloc_user_page drops it before the fallback). */
+static volatile int pmm_lock_v;
+static u64 pmm_lock_acquire(void){
+    u64 f;
+    __asm__ volatile("pushf; pop %0; cli":"=r"(f));
+    while(__sync_lock_test_and_set(&pmm_lock_v, 1)) __asm__ volatile("pause");
+    return f;
+}
+static void pmm_lock_release(u64 f){
+    __sync_lock_release(&pmm_lock_v);
+    __asm__ volatile("push %0; popf"::"r"(f):"memory");
+}
+
 static void bitmap_set(u64 i){ bitmap[i/8] |= (1<<(i%8)); }
 static void bitmap_clear(u64 i){ bitmap[i/8] &= ~(1<<(i%8)); }
 static int bitmap_test(u64 i){ return bitmap[i/8] & (1<<(i%8)); }
@@ -170,27 +188,35 @@ void pmm_init(u32 mbi){
 /* The search starts where the last one ended (alloc_hint) and skips full bytes of the
  * bitmap, so handing out thousands of pages for a new process stays quick. */
 void *pmm_alloc_page(void){
-    if(!free_pages) return NULL;
-    for(int pass = 0; pass < 2; pass++){
-        u64 i = pass ? 0 : alloc_hint, stop = pass ? alloc_hint : total_pages;
-        while(i < stop){
-            if(i >= LOW_PG && i < HIGH_PG){ i = HIGH_PG; continue; }      /* the user pool is not for the kernel */
-            if((i & 7) == 0 && bitmap[i / 8] == 0xFF){ i += 8; continue; }
-            if(!bitmap_test(i)){
-                bitmap_set(i);
-                free_pages--;
-                alloc_hint = i + 1;
-                return (void*)(i*PAGE_SIZE);
+    u64 f = pmm_lock_acquire();
+    void *res = NULL;
+    if(free_pages){
+        for(int pass = 0; pass < 2 && !res; pass++){
+            u64 i = pass ? 0 : alloc_hint, stop = pass ? alloc_hint : total_pages;
+            while(i < stop){
+                if(i >= LOW_PG && i < HIGH_PG){ i = HIGH_PG; continue; }      /* the user pool is not for the kernel */
+                if((i & 7) == 0 && bitmap[i / 8] == 0xFF){ i += 8; continue; }
+                if(!bitmap_test(i)){
+                    bitmap_set(i);
+                    free_pages--;
+                    alloc_hint = i + 1;
+                    res = (void*)(i*PAGE_SIZE);
+                    break;
+                }
+                i++;
             }
-            i++;
         }
     }
-    return NULL;
+    pmm_lock_release(f);
+    return res;
 }
 
 /* A page for a process's own memory: from the user pool when it has one, else like pmm_alloc_page.
  * Returns the PHYSICAL address (0 if none); reach it with pmm_phys_ptr(). */
 u64 pmm_alloc_user_page(void){
+    u64 res = 0;
+    int have = 0;
+    u64 f = pmm_lock_acquire();
     if(user_free){
         u64 n = HIGH_PG - LOW_PG;
         for(u64 k = 0; k < n; k++){
@@ -199,10 +225,14 @@ u64 pmm_alloc_user_page(void){
                 bitmap_set(i);
                 user_free--;
                 user_hint = i - LOW_PG + 1;
-                return i * PAGE_SIZE;
+                res = i * PAGE_SIZE;
+                have = 1;
+                break;
             }
         }
     }
+    pmm_lock_release(f);
+    if(have) return res;
     return (u64)(unsigned long)pmm_alloc_page();
 }
 
@@ -215,27 +245,33 @@ void *pmm_phys_ptr(u64 pa){
  * For devices that DMA into one ring (the Wi-Fi card's queues). Never freed. NULL if no such run is free. */
 void *pmm_alloc_contig(u64 n, u64 align){
     if(!n || !align) return NULL;
+    u64 f = pmm_lock_acquire();
     u64 top = total_pages < LOW_PG ? total_pages : LOW_PG;
+    u64 found = 0;
     for(u64 i = 256; i + n <= top; i += align){            /* above the first MB */
         u64 k = 0;
         while(k < n && !bitmap_test(i + k)) k++;
         if(k < n) continue;
         for(k = 0; k < n; k++){ bitmap_set(i + k); if(free_pages) free_pages--; }
-        u8 *p = (u8*)(i * PAGE_SIZE);
-        for(u64 b = 0; b < n * PAGE_SIZE; b++) p[b] = 0;
-        return p;
+        found = i;
+        break;
     }
-    return NULL;
+    pmm_lock_release(f);
+    if(!found) return NULL;
+    u8 *p = (u8*)(found * PAGE_SIZE);
+    for(u64 b = 0; b < n * PAGE_SIZE; b++) p[b] = 0;
+    return p;
 }
 
 void pmm_free_page(void *p){
+    u64 f = pmm_lock_acquire();
     u64 i = (u64)p / PAGE_SIZE;
     if(i < total_pages && bitmap_test(i)){
         bitmap_clear(i);
-        if(i >= LOW_PG && i < HIGH_PG){ user_free++; return; }
-        free_pages++;
-        if(i < alloc_hint) alloc_hint = i;
+        if(i >= LOW_PG && i < HIGH_PG){ user_free++; }
+        else { free_pages++; if(i < alloc_hint) alloc_hint = i; }
     }
+    pmm_lock_release(f);
 }
 
 u64 pmm_total_pages(void){ return usable_pages; }

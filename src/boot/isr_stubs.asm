@@ -18,6 +18,7 @@ isr_\num:
 .endm
 
 isr_common:
+    cld                           /* kernel string ops assume DF=0; interrupted rflags are restored by iretq */
     pushq %rax
     pushq %rbx
     pushq %rcx

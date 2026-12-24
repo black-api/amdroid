@@ -1,0 +1,8 @@
+body { font-family: sans-serif; background: #101418; color: #e8eef4; }
+.card { background: #1b232e; padding: 18px; border-radius: 10px; }
+h1 { font-size: 26px; color: #7cc4ff; }
+.row { display: flex; gap: 10px; }
+button { background: #2b6cb0; color: white; padding: 8px 16px; border-radius: 6px; }
+button.danger { background: #b02b2b; }
+.hint { color: #9fb2c3; font-size: 13px; }
+#out { font-size: 17px; }

@@ -1,0 +1,109 @@
+# COMBOBOX.FAS — GuiCombo: a dropdown combo box (part of the Fuss GUI
+# parts; see THEME.FAS — the GtkComboBoxText equivalent).
+# gui_combo_click returns the newly selected index, or -1 (toggle/none).
+# While open, gui_combo_key handles up/down/enter/esc and returns 1.
+
+import "THEME.FAS"
+
+struct GuiCombo { items, sel, open, scroll, lx, ly, lw, lh }
+
+fn gui_combo_new(items) {
+  sel = -1
+  if len(items) > 0 { sel = 0 }
+  ret GuiCombo(items, sel, false, 0, 0, 0, 0, 0)
+}
+
+fn gui_combo_set(c, i) {
+  if i >= 0 and i < len(c.items) { c.sel = i }
+}
+
+fn gui_combo_sel(c) { ret c.sel }
+
+fn gui_combo_text(c) {
+  if c.sel >= 0 and c.sel < len(c.items) { ret c.items[c.sel] }
+  ret ""
+}
+
+fn gui_combo_draw(c, x, y, w, mx, my) {
+  c.lx = x
+  c.ly = y
+  c.lw = w
+  c.lh = 24
+  border = GK_BORDER
+  if c.open { border = GK_ACCENT }
+  fb_rrect(x, y, w, 24, 4, border)
+  fb_rrect(x + 1, y + 1, w - 2, 22, 3, GK_INPUT_BG)
+  fb_text(x + 6, y + 4, gui_combo_text(c), GK_INPUT_FG, GK_INPUT_BG)
+  # dropdown arrow button at the right edge
+  fb_rrect(x + w - 24, y + 2, 20, 20, 3, GK_BG)
+  gui_tri_down(x + w - 14, y + 12, 6, 4, GK_FG)
+  if c.open and len(c.items) > 0 {
+    vis = len(c.items)
+    if vis > 8 { vis = 8 }
+    if c.sel >= 0 {
+      if c.sel < c.scroll { c.scroll = c.sel }
+      if c.sel >= c.scroll + vis { c.scroll = c.sel - vis + 1 }
+    }
+    max_extra = len(c.items) - vis
+    if c.scroll > max_extra { c.scroll = max_extra }
+    if c.scroll < 0 { c.scroll = 0 }
+    dy = y + 26
+    dh = vis * 20 + 6
+    fb_rrect(x + 3, dy + 5, w, dh, 8, GK_SHADOW)
+    fb_rrect(x, dy, w, dh, 8, GK_BORDER)
+    fb_rrect(x + 1, dy + 1, w - 2, dh - 2, 7, GK_INPUT_BG)
+    j = 0
+    while j < vis {
+      idx = c.scroll + j
+      ry = dy + 3 + j * 20
+      bgc = GK_INPUT_BG
+      fg = GK_INPUT_FG
+      if idx == c.sel { bgc = GK_SEL_BG }
+      if gui_hit(x + 3, ry, w - 6, 18, mx, my) and idx != c.sel { bgc = GK_HOVER fg = GK_FG }
+      if bgc != GK_INPUT_BG { fb_rrect(x + 3, ry, w - 6, 18, 4, bgc) }
+      fb_text(x + 10, ry + 2, c.items[idx], fg, bgc)
+      j++
+    }
+    c.lh = 24 + dh
+  }
+}
+
+fn gui_combo_click(c, px, py) {
+  if gui_hit(c.lx, c.ly, c.lw, 24, px, py) {
+    c.open = c.open == false
+    ret -1
+  }
+  if c.open and len(c.items) > 0 {
+    dy = c.ly + 26
+    idx = c.scroll + floor((py - dy - 3) / 20)
+    if gui_hit(c.lx, dy, c.lw, len(c.items) * 20, px, py) and idx >= c.scroll and idx < c.scroll + 8 and idx < len(c.items) {
+      c.sel = idx
+      c.open = false
+      ret idx
+    }
+    c.open = false
+  }
+  ret -1
+}
+
+fn gui_combo_key(c, code) {
+  if c.open == false { ret 0 }
+  if code == 27 { c.open = false ret 1 }
+  if code == 13 { c.open = false ret 1 }
+  if code == 129 {
+    if c.sel > 0 { c.sel = c.sel - 1 }
+    ret 1
+  }
+  if code == 130 {
+    if c.sel + 1 < len(c.items) { c.sel = c.sel + 1 }
+    ret 1
+  }
+  ret 0
+}
+
+# ---- Gtk compat shims ----
+fn gtk_combo_box_text_new() { ret gui_combo_new([]) }
+fn gtk_combo_box_text_append_text(cb, text) {
+  push(cb.items, text)
+  if cb.sel == -1 { cb.sel = 0 }
+}

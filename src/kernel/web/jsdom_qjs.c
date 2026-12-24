@@ -33,7 +33,7 @@ static JSValue g_elem_proto, g_elem_proto_video;
 static u32 g_nroots = 0;
 static u32 g_heap_bytes = 8u << 20;
 
-static JSClassID dom_class_id, style_class_id, ptr_class_id;
+static JSClassID dom_class_id, style_class_id, ptr_class_id, canvas_ctx_class_id, canvas_grad_class_id, canvas_pat_class_id;
 
 static int dirty = 0;
 static int g_prevented = 0;
@@ -70,6 +70,8 @@ static wnode_t *node_of(JSValueConst v){ return (wnode_t *)JS_GetOpaque(v, dom_c
 /* ---- forward decls ---- */
 static JSValue wrap(wnode_t *n);
 static void request_nav(const char *url);
+static void submit_form(wnode_t *box);
+static void activate_submit(wnode_t *n);
 
 /* ---- text / tree helpers ---- */
 static void text_of(wnode_t *n, char *out, u32 cap, u32 *len){
@@ -133,11 +135,78 @@ enum {
     EG_TEXTCONTENT, EG_INNERHTML, EG_INNERTEXT, EG_ID, EG_CLASSNAME, EG_VALUE, EG_TAGNAME,
     EG_NODENAME, EG_NODETYPE, EG_SRC, EG_HREF, EG_STYLE, EG_CLASSLIST, EG_PARENT, EG_PARENTEL,
     EG_CHILDREN, EG_CHILDNODES, EG_FIRSTCHILD, EG_LASTCHILD, EG_NEXTSIB, EG_PREVSIB, EG_PREVEL,
-    EG_NEXTEL, EG_FIRSTEL, EG_LASTEL, EG_CHILDCOUNT, EG_OWNERDOC, EG_LOCALNAME
+    EG_NEXTEL, EG_FIRSTEL, EG_LASTEL, EG_CHILDCOUNT, EG_OWNERDOC, EG_LOCALNAME,
+    EG_ELEMENTS, EG_OPTIONS, EG_SELECTEDINDEX, EG_HIDDEN, EG_CANVASW, EG_CANVASH
 };
-enum { ES_TEXTCONTENT, ES_INNERHTML, ES_INNERTEXT, ES_ID, ES_CLASSNAME, ES_VALUE, ES_STYLE, ES_SRC };
+enum { ES_TEXTCONTENT, ES_INNERHTML, ES_INNERTEXT, ES_ID, ES_CLASSNAME, ES_VALUE, ES_STYLE, ES_SRC, ES_HIDDEN, ES_HREF, ES_CANVASW, ES_CANVASH };
 
 static JSValue class_list(wnode_t *n);
+
+
+/* descendant walkers for form.elements / select.options */
+static int is_control(wnode_t *n){
+    return eq(n->tag, "input") || eq(n->tag, "select") || eq(n->tag, "textarea") ||
+           eq(n->tag, "button") || eq(n->tag, "output") || eq(n->tag, "fieldset");
+}
+static void collect_controls(wnode_t *n, JSValue arr, u32 *k){
+    for(wnode_t *c = n->first; c; c = c->next){
+        if(c->text) continue;
+        if(is_control(c)){
+            JSValue w = wrap(c);
+            JS_SetPropertyUint32(ctx, arr, *k, JS_DupValue(ctx, w));
+            const char *nm = wnode_attr_get(c, "name");
+            if(nm && nm[0]) JS_SetPropertyStr(ctx, arr, nm, JS_DupValue(ctx, w));
+            else if(c->id && c->id[0]) JS_SetPropertyStr(ctx, arr, c->id, JS_DupValue(ctx, w));
+            (*k)++;
+            JS_FreeValue(ctx, w);
+        }
+        collect_controls(c, arr, k);
+    }
+}
+static void collect_options(wnode_t *n, JSValue arr, u32 *k){
+    for(wnode_t *c = n->first; c; c = c->next){
+        if(c->text) continue;
+        if(eq(c->tag, "option")) JS_SetPropertyUint32(ctx, arr, (*k)++, wrap(c));
+        collect_options(c, arr, k);
+    }
+}
+static wnode_t *selected_option(wnode_t *n){
+    wnode_t *first = NULL;
+    /* iterative over descendants via recursion would need a helper; options are direct
+     * children or inside optgroup: walk both levels */
+    for(wnode_t *c = n->first; c; c = c->next){
+        if(c->text) continue;
+        if(eq(c->tag, "option")){
+            if(!first) first = c;
+            if(wnode_attr_get(c, "selected")) return c;
+        } else if(eq(c->tag, "optgroup")){
+            for(wnode_t *o = c->first; o; o = o->next){
+                if(o->text || !eq(o->tag, "option")) continue;
+                if(!first) first = o;
+                if(wnode_attr_get(o, "selected")) return o;
+            }
+        }
+    }
+    return first;
+}
+static int selected_index(wnode_t *n){
+    wnode_t *sel = selected_option(n);
+    if(!sel) return -1;
+    int idx = 0;
+    for(wnode_t *c = n->first; c; c = c->next){
+        if(c->text) continue;
+        if(eq(c->tag, "option")){ if(c == sel) return idx; idx++; }
+        else if(eq(c->tag, "optgroup"))
+            for(wnode_t *o = c->first; o; o = o->next)
+                if(!o->text && eq(o->tag, "option")){ if(o == sel) return idx; idx++; }
+    }
+    return idx;
+}
+static const char *option_value(wnode_t *o, char *buf, u32 cap){
+    if(o->value && o->value[0]) return o->value;
+    u32 len = 0; text_of(o, buf, cap, &len);
+    return buf;
+}
 
 static JSValue elem_get(JSContext *c, JSValueConst self, int magic){
     (void)c;
@@ -150,7 +219,11 @@ static JSValue elem_get(JSContext *c, JSValueConst self, int magic){
         len = 0; text_of(n, buf, sizeof buf, &len); return jstr(buf);
     case EG_ID:        return jstr(n->id ? n->id : "");
     case EG_CLASSNAME: return jstr(n->cls ? n->cls : "");
-    case EG_VALUE:     return jstr(n->value ? n->value : "");
+    case EG_VALUE: {
+        if(eq(n->tag, "option")){ char b[256]; return jstr(option_value(n, b, sizeof b)); }
+        if(eq(n->tag, "select")){ wnode_t *o = selected_option(n); if(o){ char b[256]; return jstr(option_value(o, b, sizeof b)); } return jstr(""); }
+        return jstr(n->value ? n->value : "");
+    }
     case EG_HREF:      return jstr(n->href ? n->href : "");
     case EG_LOCALNAME: return jstr(n->tag);
     case EG_SRC: { const char *v = wnode_attr_get(n, "src"); return jstr(v ? v : ""); }
@@ -164,6 +237,11 @@ static JSValue elem_get(JSContext *c, JSValueConst self, int magic){
     case EG_STYLE: { JSValue st = JS_NewObjectClass(ctx, style_class_id); JS_SetOpaque(st, n); return st; }
     case EG_CLASSLIST: return class_list(n);
     case EG_OWNERDOC:  return JS_DupValue(ctx, g_document);
+    case EG_CANVASW: case EG_CANVASH: {
+        int w = 0, h = 0;
+        if(eq(n->tag, "canvas")) cv_dims(n, &w, &h);
+        return JS_NewInt32(ctx, magic == EG_CANVASW ? w : h);
+    }
     case EG_PARENT: case EG_PARENTEL: return n->parent ? wrap(n->parent) : JS_NULL;
     case EG_CHILDREN: case EG_CHILDNODES: {
         JSValue a = JS_NewArray(ctx); u32 k = 0;
@@ -188,6 +266,23 @@ static JSValue elem_get(JSContext *c, JSValueConst self, int magic){
     case EG_FIRSTEL: { wnode_t *ch = n->first; while(ch && ch->text) ch = ch->next; return ch ? wrap(ch) : JS_NULL; }
     case EG_LASTEL: { wnode_t *last = NULL; for(wnode_t *ch = n->first; ch; ch = ch->next) if(!ch->text) last = ch; return last ? wrap(last) : JS_NULL; }
     case EG_CHILDCOUNT: { int k = 0; for(wnode_t *ch = n->first; ch; ch = ch->next) if(!ch->text) k++; return JS_NewInt32(ctx, k); }
+    case EG_ELEMENTS: {
+        if(!eq(n->tag, "form")) return JS_UNDEFINED;
+        JSValue a = JS_NewArray(ctx); u32 k = 0;
+        collect_controls(n, a, &k);
+        return a;
+    }
+    case EG_OPTIONS: {
+        if(!eq(n->tag, "select")) return JS_UNDEFINED;
+        JSValue a = JS_NewArray(ctx); u32 k = 0;
+        collect_options(n, a, &k);
+        return a;
+    }
+    case EG_HIDDEN: return JS_NewBool(ctx, n->hidden);
+    case EG_SELECTEDINDEX: {
+        if(!eq(n->tag, "select")) return JS_UNDEFINED;
+        return JS_NewInt32(ctx, selected_index(n));
+    }
     }
     return JS_UNDEFINED;
 }
@@ -206,6 +301,19 @@ static JSValue elem_set(JSContext *c, JSValueConst self, JSValueConst val, int m
     case ES_VALUE: { char *s = kmalloc((u32)strlen(v) + 1); if(s){ strcpy(s, v); n->value = s; } dirty = 1; break; }
     case ES_CLASSNAME: { char *s = kmalloc((u32)strlen(v) + 1); if(s){ strcpy(s, v); n->cls = s; } dirty = 1; break; }
     case ES_SRC: if(!eq(n->tag, "script")) set_src(n, v); break;
+    case ES_HIDDEN: n->hidden = JS_ToBool(c, val); dirty = 1; break;
+    case ES_HREF: { char *s = kmalloc((u32)strlen(v) + 1); if(s){ strcpy(s, v); n->href = s; } break; }
+    case ES_CANVASW: case ES_CANVASH: {
+        if(eq(n->tag, "canvas")){
+            int w = 0, h = 0;
+            cv_dims(n, &w, &h);
+            double dv = 0;
+            JS_ToFloat64(ctx, &dv, val);
+            if(magic == ES_CANVASW) w = (int)dv; else h = (int)dv;
+            cv_resize(n, w, h);
+        }
+        break;
+    }
     }
     JS_FreeCString(ctx, v);
     return JS_UNDEFINED;
@@ -215,7 +323,7 @@ static JSValue elem_set(JSContext *c, JSValueConst self, JSValueConst val, int m
 enum {
     EM_APPENDCHILD, EM_REMOVECHILD, EM_INSERTBEFORE, EM_REMOVE, EM_GETATTR, EM_SETATTR,
     EM_HASATTR, EM_REMOVEATTR, EM_ADDLISTENER, EM_NOOP, EM_QS, EM_QSA, EM_BYTAG, EM_BYCLASS,
-    EM_CLONENODE, EM_GETELEMBYID
+    EM_CLONENODE, EM_GETELEMBYID, EM_MATCHES, EM_CLOSEST, EM_CLICK, EM_GETCTX, EM_TODATAURL
 };
 
 #define MAX_LISTENERS 2048
@@ -270,6 +378,7 @@ static wnode_t *clone_tree(const wnode_t *n, int deep, int depth){
     return c;
 }
 
+static JSValue make_canvas_ctx(wnode_t *n);   /* defined with the canvas binding below */
 static JSValue elem_method(JSContext *c, JSValueConst self, int argc, JSValueConst *argv, int magic){
     (void)c;
     wnode_t *n = node_of(self);
@@ -325,6 +434,7 @@ static JSValue elem_method(JSContext *c, JSValueConst self, int argc, JSValueCon
         else if(eq(name, "alt") || eq(name, "placeholder")) n->alt = keep;
         else if(eq(name, "style")){ n->style = keep; dirty = 1; }
         else if(eq(name, "value")){ n->value = keep; dirty = 1; }
+        else if(eq(name, "hidden")){ n->hidden = 1; dirty = 1; }
         else if(eq(name, "src")){ if(keep) set_src(n, keep); }
         else { wnode_attr_set(n, name, val, (u32)strlen(val)); dirty = 1; if(keep) kfree(keep); }
         JS_FreeCString(ctx, name); JS_FreeCString(ctx, val);
@@ -342,7 +452,8 @@ static JSValue elem_method(JSContext *c, JSValueConst self, int argc, JSValueCon
     case EM_REMOVEATTR: {
         if(!n || argc < 1) return JS_UNDEFINED;
         const char *name = cstr(argv[0]);
-        if(eq(name, "id")) n->id = NULL;
+        if(eq(name, "hidden")){ n->hidden = 0; dirty = 1; }
+        else if(eq(name, "id")) n->id = NULL;
         else if(eq(name, "class") || eq(name, "className")){ n->cls = NULL; dirty = 1; }
         else { wattr_t **pp = &n->attrs; while(*pp){ if(eq((*pp)->name, name)){ *pp = (*pp)->next; break; } pp = &(*pp)->next; } }
         JS_FreeCString(ctx, name);
@@ -358,6 +469,21 @@ static JSValue elem_method(JSContext *c, JSValueConst self, int argc, JSValueCon
         l->fn = JS_DupValue(ctx, argv[1]);
         return JS_UNDEFINED;
     }
+    case EM_GETCTX: {
+        if(!n || n->text || !eq(n->tag, "canvas")) return JS_NULL;
+        const char *kind = argc > 0 ? cstr(argv[0]) : "2d";
+        int is2d = kind && eq(kind, "2d");
+        if(kind) JS_FreeCString(ctx, kind);
+        return is2d ? make_canvas_ctx(n) : JS_NULL;
+    }
+    case EM_TODATAURL: {
+        if(!n || n->text || !eq(n->tag, "canvas")) return JS_NewString(ctx, "data:,");
+        char *url = cv_ctx(n) ? cv_to_bmp_data_url(n, NULL) : NULL;
+        if(!url) return JS_NewString(ctx, "data:,");
+        JSValue r = JS_NewString(ctx, url);
+        kfree(url);
+        return r;
+    }
     case EM_QS:  return find_impl(n ? n : web_root, argc, argv, 0, 1);
     case EM_QSA: return find_impl(n ? n : web_root, argc, argv, 0, 0);
     case EM_BYTAG:   return find_impl(n ? n : web_root, argc, argv, 1, 0);
@@ -367,6 +493,47 @@ static JSValue elem_method(JSContext *c, JSValueConst self, int argc, JSValueCon
         if(!src) return JS_NULL;
         wnode_t *cp = clone_tree(src, argc > 0 && JS_ToBool(ctx, argv[0]), 0);
         return cp ? wrap(cp) : JS_NULL;
+    }
+    case EM_CLICK: {
+        /* el.click(): dispatch, then the anchor default the mouse path does in the
+         * husser shell — follow the href, or save the Blob behind a blob: URL */
+        if(!n || n->text) return JS_UNDEFINED;
+        g_prevented = 0;
+        web_dispatch(n, "click", NULL);
+        if(g_prevented){ g_prevented = 0; return JS_UNDEFINED; }
+        if(eq(n->tag, "a")){
+            const char *href = n->href ? n->href : wnode_attr_get(n, "href");
+            if(href && href[0] && href[0] != '#' && strncmp(href, "javascript:", 11) != 0 && strncmp(href, "mailto:", 7) != 0){
+                if(strncmp(href, "blob:", 5) == 0){
+                    JSValue fn = JS_GetPropertyStr(ctx, g_global, "__amdroidBlobClick");
+                    if(JS_IsFunction(ctx, fn)){
+                        JSValue w = wrap(n);
+                        JSValueConst a1 = w;
+                        JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &a1);
+                        JS_FreeValue(ctx, r); JS_FreeValue(ctx, w);
+                    }
+                    JS_FreeValue(ctx, fn);
+                } else request_nav(href);
+            }
+        }
+        activate_submit(n);
+        return JS_UNDEFINED;
+    }
+    case EM_MATCHES: {
+        if(!n || argc < 1) return JS_FALSE;
+        const char *sel = cstr(argv[0]);
+        int m = sel && !n->text && css_matches_q(n, sel);
+        JS_FreeCString(ctx, sel);
+        return JS_NewBool(ctx, m);
+    }
+    case EM_CLOSEST: {
+        if(!n || argc < 1) return JS_NULL;
+        const char *sel = cstr(argv[0]);
+        JSValue r = JS_NULL;
+        for(wnode_t *x = n; x && sel; x = x->parent)
+            if(!x->text && css_matches_q(x, sel)){ r = wrap(x); break; }
+        JS_FreeCString(ctx, sel);
+        return r;
     }
     case EM_GETELEMBYID: {
         if(!web_root || argc < 1) return JS_NULL;
@@ -513,14 +680,19 @@ static JSValue wrap(wnode_t *n){
 }
 
 /* ---- events ---- */
+static JSValue prevent_default(JSContext *c, JSValueConst self, int argc, JSValueConst *argv);
 int web_dispatch(const void *node, const char *type, const char *key){
     if(!ctx) return 0;
     int ran = 0;
     JSValue ev = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, ev, "type", jstr(type));
     if(key) JS_SetPropertyStr(ctx, ev, "key", jstr(key));
-    JS_SetPropertyStr(ctx, ev, "preventDefault", JS_NewCFunction(ctx, style_noop, "preventDefault", 0));
-    /* preventDefault that actually marks: a tiny closure via a C function reading a flag */
+    if(node) JS_SetPropertyStr(ctx, ev, "target", wrap((wnode_t *)node));
+    if(eq(type, "click") || eq(type, "mousedown") || eq(type, "mouseup") || eq(type, "mouseover") || eq(type, "mouseout") || eq(type, "dblclick")){
+        JS_SetPropertyStr(ctx, ev, "button", JS_NewInt32(ctx, 0));
+        JS_SetPropertyStr(ctx, ev, "buttons", JS_NewInt32(ctx, 0));
+    }
+    JS_SetPropertyStr(ctx, ev, "preventDefault", JS_NewCFunction(ctx, prevent_default, "preventDefault", 0));
     if(!node){
         for(int i = 0; i < nlisteners; i++){
             if(listeners[i].n || !eq(listeners[i].type, type)) continue;
@@ -532,6 +704,7 @@ int web_dispatch(const void *node, const char *type, const char *key){
     for(wnode_t *n = (wnode_t *)node; n; n = n->parent){
         if(n->text) continue;
         JSValue self = wrap(n);
+        JS_SetPropertyStr(ctx, ev, "currentTarget", JS_DupValue(ctx, self));
         for(int i = 0; i < nlisteners; i++){
             if(listeners[i].n != n || !eq(listeners[i].type, type)) continue;
             JSValue r = JS_Call(ctx, listeners[i].fn, self, 1, (JSValueConst *)&ev);
@@ -551,6 +724,16 @@ int web_dispatch(const void *node, const char *type, const char *key){
         }
         JS_FreeValue(ctx, self);
     }
+    if(node){
+        /* the end of the bubble: document/window listeners (registered with no node) */
+        JS_SetPropertyStr(ctx, ev, "currentTarget", JS_DupValue(ctx, g_global));
+        for(int i = 0; i < nlisteners; i++){
+            if(listeners[i].n || !eq(listeners[i].type, type)) continue;
+            JSValue r = JS_Call(ctx, listeners[i].fn, g_global, 1, (JSValueConst *)&ev);
+            if(JS_IsBool(r) && !JS_ToBool(ctx, r)) g_prevented = 1;
+            JS_FreeValue(ctx, r); ran++;
+        }
+    }
     JS_FreeValue(ctx, ev);
     return ran;
 }
@@ -559,10 +742,42 @@ static JSValue prevent_default(JSContext *c, JSValueConst self, int argc, JSValu
     (void)c; (void)self; (void)argc; (void)argv; g_prevented = 1; return JS_UNDEFINED;
 }
 
+/* ---- form submission activation ---- */
+static wnode_t *form_of(wnode_t *n){
+    while(n && (n->text || !eq(n->tag, "form"))) n = n->parent;
+    return n;
+}
+/* fire the form's submit event (a handler may preventDefault); otherwise submit for real */
+static void form_submit(wnode_t *f, wnode_t *via){
+    int was = g_prevented;
+    g_prevented = 0;
+    web_dispatch(f, "submit", NULL);
+    if(!g_prevented) submit_form(via);
+    g_prevented = was;
+}
+/* a clicked submit control (button with no/invalid type, type=submit, input submit/image)
+ * submits its form; the click handler may have prevented the default already */
+static void activate_submit(wnode_t *n){
+    if(g_prevented || !n) return;
+    for(wnode_t *b = n; b; b = b->parent){
+        if(b->text) continue;
+        const char *t = wnode_attr_get(b, "type");
+        if(eq(b->tag, "button")){
+            if(!t || eq(t, "submit")){ wnode_t *f = form_of(b->parent); if(f) form_submit(f, b); }
+            return;
+        }
+        if(eq(b->tag, "input")){
+            if(t && (eq(t, "submit") || eq(t, "image"))){ wnode_t *f = form_of(b->parent); if(f) form_submit(f, b); }
+            return;
+        }
+    }
+}
+
 int web_click(const void *node){
     if(!ctx) return 0;
     JS_SetPropertyStr(ctx, g_global, "__amdroidGesture", JS_TRUE);
     int r = web_dispatch(node, "click", NULL);
+    activate_submit((wnode_t *)node);
     JS_SetPropertyStr(ctx, g_global, "__amdroidGesture", JS_FALSE);
     return r;
 }
@@ -690,7 +905,7 @@ int web_key_input(const void *node, int c){
     char *v = kmalloc(len + 2); if(!v) return 1;
     if(n->value) memcpy(v, n->value, len); v[len] = 0;
     if(c == '\b'){ if(len) v[len - 1] = 0; }
-    else if(c == '\n' || c == '\r'){ kfree(v); web_take_prevented(); web_dispatch(n, "keydown", "Enter"); if(!web_take_prevented()) submit_form(n); return 1; }
+    else if(c == '\n' || c == '\r'){ kfree(v); web_take_prevented(); web_dispatch(n, "keydown", "Enter"); if(!web_take_prevented()){ wnode_t *f = form_of(n); if(f) form_submit(f, n); else submit_form(n); } return 1; }
     else if(c >= 32 && c <= 126){ v[len] = (char)c; v[len + 1] = 0; key[0] = (char)c; }
     else { kfree(v); return 0; }
     n->value = v; dirty = 1;
@@ -740,8 +955,8 @@ static JSValue clear_timer(JSContext *c, JSValueConst self, int argc, JSValueCon
     return JS_UNDEFINED;
 }
 int web_tick(void){
-    if(!ctx) return 0;
-    int ran = 0;
+    int ran = anim_tick() ? 1 : 0;   /* CSS animations run even on scriptless pages */
+    if(!ctx){ if(ran) dirty = 1; return ran; }
     u64 now = timer_ticks();
     for(int i = 0; i < ntimers; i++){
         timer_t *t = &timers[i];
@@ -756,6 +971,7 @@ int web_tick(void){
         ran++;
     }
     JSContext *cc; int rc; while((rc = JS_ExecutePendingJob(rt, &cc)) > 0) ran++;
+    if(anim_tick()) ran = 1;
     if(ran) dirty = 1;
     return ran;
 }
@@ -1139,6 +1355,32 @@ static JSValue m_done(JSContext *c, JSValueConst self, int argc, JSValueConst *a
     if(sb < 0 || sb > 1) return JS_TRUE;
     return JS_NewBool(c, wm_acked[sb] >= since && (i32)(last_state_seq - ack_state[sb]) > 0 && last_pending[sb] == 0);
 }
+/* M.blob(name, type, bytes): save a Blob the page generated into the Downloads folder.
+ * One BEGIN command (header "type\0name\0" in the media area, total in t0), then the
+ * payload in <=4 MB chunks; the browser puts it together and writes the file. */
+static JSValue m_blob(JSContext *c, JSValueConst self, int argc, JSValueConst *argv){
+    (void)self;
+    if(argc < 3) return JS_FALSE;
+    const char *name = cstr(argv[0]), *type = cstr(argv[1]);
+    JSValue hold; u32 len = 0; const u8 *raw = val_bytes(argv[2], &len, &hold);
+    if(!name || !type || (!raw && len)){ JS_FreeCString(c, name); JS_FreeCString(c, type); JS_FreeValue(c, hold); return JS_FALSE; }
+    u32 tl = (u32)strlen(type), nl = (u32)strlen(name);
+    u8 *h = kmalloc(tl + nl + 2);
+    if(!h){ JS_FreeCString(c, name); JS_FreeCString(c, type); JS_FreeValue(c, hold); return JS_FALSE; }
+    memcpy(h, type, tl); h[tl] = 0; memcpy(h + tl + 1, name, nl); h[tl + nl + 1] = 0;
+    if(!wm_push(M_CMD_BLOBBEGIN, 0, (i64)len, 0, h, tl + nl + 2)) kfree(h);
+    u32 off = 0;
+    while(off < len){
+        u32 nn = len - off > HUSSER_MEDIA_BYTES ? HUSSER_MEDIA_BYTES : len - off;
+        u8 *p = kmalloc(nn);
+        if(!p) break;
+        memcpy(p, raw + off, nn);
+        wm_push(M_CMD_BLOBDATA, 0, 0, 0, p, nn);
+        off += nn;
+    }
+    JS_FreeCString(c, name); JS_FreeCString(c, type); JS_FreeValue(c, hold);
+    return JS_NewBool(c, off == len);
+}
 static JSValue m_dispatch(JSContext *c, JSValueConst self, int argc, JSValueConst *argv){
     (void)self;
     if(argc < 2 || !JS_IsObject(argv[0])) return JS_UNDEFINED;
@@ -1212,6 +1454,7 @@ static void media_setup(void){
     JS_SetPropertyStr(ctx, m, "append", JS_NewCFunction(ctx, m_append, "append", 2));
     JS_SetPropertyStr(ctx, m, "sent", JS_NewCFunction(ctx, m_sent, "sent", 1));
     JS_SetPropertyStr(ctx, m, "done", JS_NewCFunction(ctx, m_done, "done", 2));
+    JS_SetPropertyStr(ctx, m, "blob", JS_NewCFunction(ctx, m_blob, "blob", 3));
     JS_SetPropertyStr(ctx, m, "dispatch", JS_NewCFunction(ctx, m_dispatch, "dispatch", 2));
     JS_SetPropertyStr(ctx, m, "text", JS_NewCFunction(ctx, m_text, "text", 1));
     JS_SetPropertyStr(ctx, g_global, "__media", m);
@@ -1235,9 +1478,13 @@ static void install_elem_proto(JSValue proto){
     def_prop(proto, "id", EG_ID, ES_ID);
     def_prop(proto, "className", EG_CLASSNAME, ES_CLASSNAME);
     def_prop(proto, "value", EG_VALUE, ES_VALUE);
+    def_prop(proto, "elements", EG_ELEMENTS, -1);
+    def_prop(proto, "options", EG_OPTIONS, -1);
+    def_prop(proto, "selectedIndex", EG_SELECTEDINDEX, -1);
     def_prop(proto, "style", EG_STYLE, ES_STYLE);
     def_prop(proto, "src", EG_SRC, ES_SRC);
-    def_prop(proto, "href", EG_HREF, -1);
+    def_prop(proto, "href", EG_HREF, ES_HREF);
+    def_prop(proto, "hidden", EG_HIDDEN, ES_HIDDEN);
     def_prop(proto, "tagName", EG_TAGNAME, -1);
     def_prop(proto, "nodeName", EG_NODENAME, -1);
     def_prop(proto, "nodeType", EG_NODETYPE, -1);
@@ -1272,9 +1519,16 @@ static void install_elem_proto(JSValue proto){
     def_method(proto, "scrollIntoView", 0, EM_NOOP);
     def_method(proto, "querySelector", 1, EM_QS);
     def_method(proto, "querySelectorAll", 1, EM_QSA);
+    def_method(proto, "click", 0, EM_CLICK);
+    def_method(proto, "matches", 1, EM_MATCHES);
+    def_method(proto, "closest", 1, EM_CLOSEST);
     def_method(proto, "getElementsByTagName", 1, EM_BYTAG);
     def_method(proto, "getElementsByClassName", 1, EM_BYCLASS);
     def_method(proto, "cloneNode", 1, EM_CLONENODE);
+    def_prop(proto, "width", EG_CANVASW, ES_CANVASW);
+    def_prop(proto, "height", EG_CANVASH, ES_CANVASH);
+    def_method(proto, "getContext", 1, EM_GETCTX);
+    def_method(proto, "toDataURL", 1, EM_TODATAURL);
 }
 static void doc_def_get(JSValue doc, const char *name, int gmagic, int smagic){
     JSAtom a = JS_NewAtom(ctx, name);
@@ -1406,12 +1660,486 @@ static void attach_attributes(wnode_t *n){
     for(wnode_t *c = n->first; c; c = c->next) attach_attributes(c);
 }
 
+/* ---- <canvas> 2d binding (canvas.c) ---- */
+enum { CV_FILLRECT, CV_STROKERECT, CV_CLEARRECT, CV_FILLTEXT, CV_STROKETEXT, CV_MEASURETEXT,
+       CV_BEGINPATH, CV_CLOSEPATH, CV_MOVETO, CV_LINETO, CV_RECT, CV_ARC, CV_ELLIPSE,
+       CV_FILL, CV_STROKE, CV_SAVE, CV_RESTORE, CV_TRANSLATE, CV_SCALE, CV_ROTATE,
+       CV_SETTRANSFORM, CV_RESETTRANSFORM, CV_GRADIENT, CV_RADIALGRADIENT,
+       CV_GETIMGDATA, CV_PUTIMGDATA, CV_DRAWIMAGE, CV_GRADSTOP,
+       CV_QUADTO, CV_BEZIERTO, CV_ROUNDRECT, CV_SETLINEDASH, CV_CREATEPATTERN, CV_GETLINEDASH };
+enum { CVP_FILL, CVP_STROKE, CVP_LINEWIDTH, CVP_ALPHA, CVP_FONT, CVP_ALIGN,
+       CVP_LINEDASHOFFSET, CVP_SHADOWCOLOR, CVP_SHADOWBLUR, CVP_SHADOWX, CVP_SHADOWY };
+
+static void canvas_ctx_finalizer(JSRuntime *rt, JSValue v){
+    (void)rt; (void)v;    /* ctx structs are freed by cv_release_all at page unload */
+}
+static void canvas_grad_finalizer(JSRuntime *rt, JSValue v){
+    (void)rt;
+    cvgrad_t *g = JS_GetOpaque(v, canvas_grad_class_id);
+    if(g) cv_grad_free(g);
+}
+static void canvas_pat_finalizer(JSRuntime *rt, JSValue v){
+    (void)rt;
+    cvpat_t *p = JS_GetOpaque(v, canvas_pat_class_id);
+    if(p) cv_pattern_free(p);
+}
+
+static double cvnum(JSValueConst v){ double d = 0; JS_ToFloat64(ctx, &d, v); return d; }
+static float cvfont_px(JSValueConst self){
+    JSValue f = JS_GetPropertyStr(ctx, self, "__font");
+    if(JS_IsUndefined(f)){ JS_FreeValue(ctx, f); return 10; }
+    const char *s = cstr(f);
+    float px = 10;
+    if(s){
+        for(const char *p = s; *p; p++){
+            if((*p >= '0' && *p <= '9') || *p == '.'){
+                double v = 0, div = 1;
+                int dot = 0;
+                const char *q = p;
+                for(; *q >= '0' && *q <= '9' || (*q == '.' && !dot); q++){
+                    if(*q == '.') dot = 1;
+                    else if(dot){ div *= 10; v += (*q - '0') / div; }
+                    else v = v * 10 + (*q - '0');
+                }
+                while(*q == ' ') q++;
+                if(q[0] == 'p' && q[1] == 'x'){ px = (float)v; break; }
+                p = q - 1;
+            }
+        }
+    }
+    JS_FreeCString(ctx, s);
+    JS_FreeValue(ctx, f);
+    return px > 0 ? px : 10;
+}
+static int cvalign(JSValueConst self){
+    JSValue f = JS_GetPropertyStr(ctx, self, "__align");
+    if(JS_IsUndefined(f)){ JS_FreeValue(ctx, f); return 0; }
+    const char *s = cstr(f);
+    int r = 0;
+    if(s){
+        if(eq(s, "center")) r = 1;
+        else if(eq(s, "right") || eq(s, "end")) r = 2;
+        JS_FreeCString(ctx, s);
+    }
+    JS_FreeValue(ctx, f);
+    return r;
+}
+static int cv_parse_color(JSValueConst v, u32 *rgb){
+    const char *s = cstr(v);
+    if(!s) return 0;
+    char low[96];
+    int i = 0;
+    for(; s[i] && i < 95; i++) low[i] = (char)(s[i] >= 'A' && s[i] <= 'Z' ? s[i] + 32 : s[i]);
+    low[i] = 0;
+    int r = css_parse_color(low, (u32)strlen(low), rgb);
+    JS_FreeCString(ctx, s);
+    return r;
+}
+static JSValue cv_get(JSContext *c, JSValueConst self, int magic){
+    (void)c;
+    void *cx = JS_GetOpaque(self, canvas_ctx_class_id);
+    if(!cx) return JS_UNDEFINED;
+    switch(magic){
+    case CVP_FILL: case CVP_STROKE: {
+        u32 col = magic == CVP_FILL ? cv_fill_color(cx) : cv_stroke_color(cx);
+        static const char hexd[] = "0123456789abcdef";
+        char buf[8];
+        buf[0] = '#';
+        for(int i = 0; i < 6; i++) buf[1 + i] = hexd[(col >> (20 - 4 * i)) & 15];
+        buf[7] = 0;
+        return JS_NewString(ctx, buf);
+    }
+    case CVP_LINEWIDTH: return JS_NewFloat64(ctx, cv_line_width(cx));
+    case CVP_ALPHA: return JS_NewFloat64(ctx, cv_alpha(cx));
+    case CVP_FONT: {
+        JSValue v = JS_GetPropertyStr(ctx, self, "__font");
+        if(JS_IsUndefined(v)){ JS_FreeValue(ctx, v); return JS_NewString(ctx, "10px sans-serif"); }
+        return v;
+    }
+    case CVP_ALIGN: {
+        JSValue v = JS_GetPropertyStr(ctx, self, "__align");
+        if(JS_IsUndefined(v)){ JS_FreeValue(ctx, v); return JS_NewString(ctx, "start"); }
+        return v;
+    }
+    case CVP_LINEDASHOFFSET: return JS_NewFloat64(ctx, cv_dash_offset(cx));
+    case CVP_SHADOWCOLOR: {
+        u32 col = cv_shadow_color(cx);
+        static const char hexd[] = "0123456789abcdef";
+        char buf[8];
+        buf[0] = '#';
+        for(int i = 0; i < 6; i++) buf[1 + i] = hexd[(col >> (20 - 4 * i)) & 15];
+        buf[7] = 0;
+        return JS_NewString(ctx, buf);
+    }
+    case CVP_SHADOWBLUR: return JS_NewFloat64(ctx, cv_shadow_blur(cx));
+    case CVP_SHADOWX: return JS_NewFloat64(ctx, cv_shadow_dx(cx));
+    case CVP_SHADOWY: return JS_NewFloat64(ctx, cv_shadow_dy(cx));
+    }
+    return JS_UNDEFINED;
+}
+static JSValue cv_set(JSContext *c, JSValueConst self, JSValueConst val, int magic){
+    (void)c;
+    void *cx = JS_GetOpaque(self, canvas_ctx_class_id);
+    if(!cx) return JS_UNDEFINED;
+    switch(magic){
+    case CVP_FILL: {
+        cvgrad_t *g = JS_GetOpaque(val, canvas_grad_class_id);
+        if(g){ cv_set_fill_grad(cx, g); break; }
+        cvpat_t *p = JS_GetOpaque(val, canvas_pat_class_id);
+        if(p){ cv_set_fill_pattern(cx, p); break; }
+        u32 rgb;
+        int r = cv_parse_color(val, &rgb);
+        if(r == 1) cv_set_fill(cx, rgb);
+        else if(r == 2) cv_set_alpha(cx, 0);
+        break;
+    }
+    case CVP_STROKE: {
+        u32 rgb;
+        if(cv_parse_color(val, &rgb) == 1) cv_set_stroke(cx, rgb);
+        break;
+    }
+    case CVP_LINEWIDTH: cv_set_line_width(cx, (float)cvnum(val)); break;
+    case CVP_ALPHA: cv_set_alpha(cx, (float)cvnum(val)); break;
+    case CVP_FONT: {
+        JSValue old = JS_GetPropertyStr(ctx, self, "__font");
+        JS_SetPropertyStr(ctx, self, "__font", JS_DupValue(ctx, val));
+        JS_FreeValue(ctx, old);
+        break;
+    }
+    case CVP_ALIGN: {
+        JSValue old = JS_GetPropertyStr(ctx, self, "__align");
+        JS_SetPropertyStr(ctx, self, "__align", JS_DupValue(ctx, val));
+        JS_FreeValue(ctx, old);
+        break;
+    }
+    case CVP_LINEDASHOFFSET: cv_set_dash_offset(cx, (float)cvnum(val)); break;
+    case CVP_SHADOWCOLOR: {
+        u32 rgb = 0;
+        int alpha = 255;
+        const char *s = cstr(val);
+        if(s){
+            if(!cv_parse_rgba(s, &rgb, &alpha) && cv_parse_color(val, &rgb) != 1) rgb = 0;
+            JS_FreeCString(ctx, s);
+        }
+        cv_set_shadow(cx, rgb, alpha, cv_shadow_dx(cx), cv_shadow_dy(cx), cv_shadow_blur(cx));
+        break;
+    }
+    case CVP_SHADOWBLUR:
+        cv_set_shadow(cx, cv_shadow_color(cx), cv_shadow_alpha(cx), cv_shadow_dx(cx), cv_shadow_dy(cx), (float)cvnum(val));
+        break;
+    case CVP_SHADOWX:
+        cv_set_shadow(cx, cv_shadow_color(cx), cv_shadow_alpha(cx), (float)cvnum(val), cv_shadow_dy(cx), cv_shadow_blur(cx));
+        break;
+    case CVP_SHADOWY:
+        cv_set_shadow(cx, cv_shadow_color(cx), cv_shadow_alpha(cx), cv_shadow_dx(cx), (float)cvnum(val), cv_shadow_blur(cx));
+        break;
+    }
+    return JS_UNDEFINED;
+}
+static JSValue cv_grad_method(JSContext *c, JSValueConst self, int argc, JSValueConst *argv, int magic){
+    (void)c; (void)magic;
+    cvgrad_t *g = JS_GetOpaque(self, canvas_grad_class_id);
+    if(g && argc >= 2){
+        u32 rgb;
+        if(cv_parse_color(argv[1], &rgb) == 1)
+            cv_grad_stop(g, (float)cvnum(argv[0]), rgb);
+    }
+    return JS_UNDEFINED;
+}
+static JSValue make_gradient(float x0, float y0, float x1, float y1){
+    cvgrad_t *g = cv_grad_new(x0, y0, x1, y1);
+    if(!g) return JS_NULL;
+    JSValue o = JS_NewObjectClass(ctx, canvas_grad_class_id);
+    JS_SetOpaque(o, g);
+    JS_SetPropertyStr(ctx, o, "addColorStop",
+                      JS_NewCFunctionMagic(ctx, cv_grad_method, "addColorStop", 2, JS_CFUNC_generic_magic, CV_GRADSTOP));
+    return o;
+}
+static JSValue cv_method(JSContext *c, JSValueConst self, int argc, JSValueConst *argv, int magic){
+    (void)c;
+    void *cx = JS_GetOpaque(self, canvas_ctx_class_id);
+    if(!cx) return JS_UNDEFINED;
+    #define CVARG(i) (i < argc ? cvnum(argv[i]) : 0)
+    switch(magic){
+    case CV_FILLRECT: cv_fill_rect(cx, CVARG(0), CVARG(1), CVARG(2), CVARG(3)); break;
+    case CV_STROKERECT: cv_stroke_rect(cx, CVARG(0), CVARG(1), CVARG(2), CVARG(3)); break;
+    case CV_CLEARRECT: cv_clear_rect(cx, CVARG(0), CVARG(1), CVARG(2), CVARG(3)); break;
+    case CV_FILLTEXT: case CV_STROKETEXT: {
+        const char *t = argc > 0 ? cstr(argv[0]) : "";
+        if(t){
+            if(magic == CV_FILLTEXT) cv_fill_text(cx, t, (float)CVARG(1), (float)CVARG(2), cvfont_px(self), cvalign(self));
+            else { /* strokeText: reuse fill path in the stroke colour, approximating */
+                u32 keep = cv_fill_color(cx);
+                cv_set_fill(cx, cv_stroke_color(cx));
+                cv_fill_text(cx, t, (float)CVARG(1), (float)CVARG(2), cvfont_px(self), cvalign(self));
+                cv_set_fill(cx, keep);
+            }
+            JS_FreeCString(ctx, t);
+        }
+        break;
+    }
+    case CV_MEASURETEXT: {
+        const char *t = argc > 0 ? cstr(argv[0]) : "";
+        JSValue o = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, o, "width", JS_NewFloat64(ctx, t ? cv_text_width(t, cvfont_px(self)) : 0));
+        if(t) JS_FreeCString(ctx, t);
+        return o;
+    }
+    case CV_BEGINPATH: cv_begin_path(cx); break;
+    case CV_CLOSEPATH: cv_close_path(cx); break;
+    case CV_MOVETO: cv_move_to(cx, (float)CVARG(0), (float)CVARG(1)); break;
+    case CV_LINETO: cv_line_to(cx, (float)CVARG(0), (float)CVARG(1)); break;
+    case CV_RECT: cv_rect_path(cx, CVARG(0), CVARG(1), CVARG(2), CVARG(3)); break;
+    case CV_ARC: cv_arc(cx, CVARG(0), CVARG(1), CVARG(2), CVARG(3), CVARG(4), argc > 5 && JS_ToBool(ctx, argv[5])); break;
+    case CV_ELLIPSE: cv_ellipse(cx, CVARG(0), CVARG(1), CVARG(2), CVARG(3), CVARG(4), CVARG(5), CVARG(6), argc > 7 && JS_ToBool(ctx, argv[7])); break;
+    case CV_FILL: cv_fill(cx); break;
+    case CV_STROKE: cv_stroke(cx); break;
+    case CV_SAVE: cv_save(cx); break;
+    case CV_RESTORE: cv_restore(cx); break;
+    case CV_TRANSLATE: cv_translate(cx, (float)CVARG(0), (float)CVARG(1)); break;
+    case CV_SCALE: cv_scale_op(cx, (float)CVARG(0), (float)CVARG(1)); break;
+    case CV_ROTATE: cv_rotate(cx, (float)CVARG(0)); break;
+    case CV_SETTRANSFORM:
+        if(argc >= 6) cv_transform(cx, CVARG(0), CVARG(1), CVARG(2), CVARG(3), CVARG(4), CVARG(5));
+        else cv_reset_transform(cx);
+        break;
+    case CV_RESETTRANSFORM: cv_reset_transform(cx); break;
+    case CV_GRADIENT: return make_gradient(CVARG(0), CVARG(1), CVARG(2), CVARG(3));
+    case CV_RADIALGRADIENT: {
+        cvgrad_t *g = cv_grad_radial((float)CVARG(3), (float)CVARG(4), (float)CVARG(2), (float)CVARG(5));
+        if(!g) return JS_NULL;
+        JSValue o = JS_NewObjectClass(ctx, canvas_grad_class_id);
+        JS_SetOpaque(o, g);
+        JS_SetPropertyStr(ctx, o, "addColorStop",
+                          JS_NewCFunctionMagic(ctx, cv_grad_method, "addColorStop", 2, JS_CFUNC_generic_magic, CV_GRADSTOP));
+        return o;
+    }
+    case CV_QUADTO: cv_quad_to(cx, (float)CVARG(0), (float)CVARG(1), (float)CVARG(2), (float)CVARG(3)); break;
+    case CV_BEZIERTO: cv_bezier_to(cx, (float)CVARG(0), (float)CVARG(1), (float)CVARG(2), (float)CVARG(3), (float)CVARG(4), (float)CVARG(5)); break;
+    case CV_ROUNDRECT: cv_round_rect(cx, (float)CVARG(0), (float)CVARG(1), (float)CVARG(2), (float)CVARG(3), (float)CVARG(4)); break;
+    case CV_SETLINEDASH: {
+        float dash[16];
+        int n = 0;
+        if(argc > 0 && JS_IsArray(argv[0])){
+            JSValue lv = JS_GetPropertyStr(ctx, argv[0], "length");
+            int len = (int)cvnum(lv);
+            JS_FreeValue(ctx, lv);
+            for(int i = 0; i < len && i < 16; i++){
+                JSValue e = JS_GetPropertyUint32(ctx, argv[0], (u32)i);
+                dash[n++] = (float)cvnum(e);
+                JS_FreeValue(ctx, e);
+            }
+        }
+        cv_set_dash(cx, dash, n, cv_dash_offset(cx));
+        break;
+    }
+    case CV_GETLINEDASH: {
+        int n = cv_dash_count(cx);
+        JSValue arr = JS_NewArray(ctx);
+        for(int i = 0; i < n; i++)
+            JS_SetPropertyUint32(ctx, arr, (u32)i, JS_NewFloat64(ctx, cv_dash_at(cx, i)));
+        return arr;
+    }
+    case CV_CREATEPATTERN: {
+        wnode_t *src = argc > 0 ? node_of(argv[0]) : NULL;
+        if(!src || !src->canvas_px) return JS_NULL;
+        const char *rep = argc > 1 ? cstr(argv[1]) : NULL;
+        int rx = 1, ry = 1;
+        if(rep){
+            if(eq(rep, "no-repeat")){ rx = ry = 0; }
+            else if(eq(rep, "repeat-x")) ry = 0;
+            else if(eq(rep, "repeat-y")) rx = 0;
+            JS_FreeCString(ctx, rep);
+        }
+        cvpat_t *p = cv_pattern_new(src->canvas_px, src->canvas_w, src->canvas_h, rx, ry);
+        if(!p) return JS_NULL;
+        JSValue o = JS_NewObjectClass(ctx, canvas_pat_class_id);
+        JS_SetOpaque(o, p);
+        return o;
+    }
+    case CV_GETIMGDATA: {
+        wnode_t *n = cv_ctx_node(cx);
+        int x = (int)CVARG(0), y = (int)CVARG(1), w = (int)CVARG(2), h = (int)CVARG(3);
+        JSValue o = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, o, "width", JS_NewInt32(ctx, w > 0 ? w : 0));
+        JS_SetPropertyStr(ctx, o, "height", JS_NewInt32(ctx, h > 0 ? h : 0));
+        u32 total = (w > 0 && h > 0) ? (u32)w * (u32)h * 4 : 0;
+        u8 *data = total ? kmalloc(total) : NULL;
+        if(data) memset(data, 0, total);
+        for(int j = 0; j < h; j++)
+            for(int i = 0; i < w; i++){
+                u32 px = 0;
+                if(!cv_get_pixel_raw(n, x + i, y + j, &px)) continue;
+                u8 *d = data + ((u32)j * (u32)w + (u32)i) * 4;
+                d[0] = (u8)((px >> 16) & 255);
+                d[1] = (u8)((px >> 8) & 255);
+                d[2] = (u8)(px & 255);
+                d[3] = (u8)(255 - (px >> 24));
+            }
+        JSValue ab = data ? JS_NewArrayBufferCopy(ctx, data, total)
+                          : JS_NewArrayBufferCopy(ctx, (const u8 *)"", 0);
+        if(data) kfree(data);
+        JSValue ta = JS_NewTypedArray(ctx, 1, &ab, JS_TYPED_ARRAY_UINT8C);
+        JS_FreeValue(ctx, ab);
+        JS_SetPropertyStr(ctx, o, "data", ta);
+        return o;
+    }
+    case CV_PUTIMGDATA: {
+        if(argc < 3) break;
+        wnode_t *n = cv_ctx_node(cx);
+        int dx = (int)CVARG(1), dy = (int)CVARG(2);
+        JSValue img = argv[0];
+        JSValue dw = JS_GetPropertyStr(ctx, img, "width");
+        JSValue dh = JS_GetPropertyStr(ctx, img, "height");
+        JSValue data = JS_GetPropertyStr(ctx, img, "data");
+        int w = (int)cvnum(dw), h = (int)cvnum(dh);
+        size_t blen = 0, boff = 0, bpe = 0;
+        u8 *bytes = NULL;
+        {
+            JSValue abv = JS_GetTypedArrayBuffer(ctx, data, &boff, &blen, &bpe);
+            if(!JS_IsException(abv)){
+                size_t sz = 0;
+                u8 *p = JS_GetArrayBuffer(ctx, &sz, abv);
+                if(p && boff <= sz){ bytes = p + boff; blen = sz - boff; }
+                JS_FreeValue(ctx, abv);
+            } else JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+        for(int j = 0; j < h; j++)
+            for(int i = 0; i < w; i++){
+                int r, g, b, a;
+                if(bytes){
+                    u32 at = ((u32)j * (u32)w + (u32)i) * 4;
+                    if(at + 3 >= blen) continue;
+                    r = bytes[at]; g = bytes[at + 1]; b = bytes[at + 2]; a = bytes[at + 3];
+                } else {
+                    JSValue e0 = JS_GetPropertyUint32(ctx, data, (u32)j * (u32)w * 4 + (u32)i * 4);
+                    JSValue e1 = JS_GetPropertyUint32(ctx, data, (u32)j * (u32)w * 4 + (u32)i * 4 + 1);
+                    JSValue e2 = JS_GetPropertyUint32(ctx, data, (u32)j * (u32)w * 4 + (u32)i * 4 + 2);
+                    JSValue e3 = JS_GetPropertyUint32(ctx, data, (u32)j * (u32)w * 4 + (u32)i * 4 + 3);
+                    r = (int)cvnum(e0); g = (int)cvnum(e1); b = (int)cvnum(e2); a = (int)cvnum(e3);
+                    JS_FreeValue(ctx, e0); JS_FreeValue(ctx, e1);
+                    JS_FreeValue(ctx, e2); JS_FreeValue(ctx, e3);
+                }
+                u32 stored = ((u32)(255 - (a & 255)) << 24) | ((u32)(r & 255) << 16) |
+                             ((u32)(g & 255) << 8) | (u32)(b & 255);
+                cv_put_pixel_raw(n, dx + i, dy + j, stored);
+            }
+        JS_FreeValue(ctx, dw); JS_FreeValue(ctx, dh);
+        JS_FreeValue(ctx, data);
+        dirty = 1;
+        break;
+    }
+    case CV_DRAWIMAGE: {
+        if(argc < 3) break;
+        wnode_t *src = node_of(argv[0]);
+        if(!src) break;
+        float sx = 0, sy = 0, sw, sh, dx, dy, dw, dh;
+        if(src->canvas_px){ sw = src->canvas_w; sh = src->canvas_h; }
+        else if(src->img){
+            u32 iw = 0, ih = 0;
+            if(!web_image_pixels(src->img - 1, &iw, &ih)) break;
+            sw = iw; sh = ih;
+        } else break;
+        dx = CVARG(1); dy = CVARG(2); dw = sw; dh = sh;
+        int a = 3;
+        if(argc >= 5 && !(argc >= 9)){ dw = CVARG(3); dh = CVARG(4); a = 5; }
+        if(argc >= 9){ sx = CVARG(3); sy = CVARG(4); sw = CVARG(5); sh = CVARG(6); dx = CVARG(7); dy = CVARG(8); dw = sw; dh = sh; a = 9; }
+        (void)a;
+        if(src->canvas_px)
+            cv_draw_canvas(cx, src, sx, sy, sw, sh, dx, dy, dw, dh);
+        else {
+            u32 iw = 0, ih = 0;
+            const u32 *px = web_image_pixels(src->img - 1, &iw, &ih);
+            if(px) cv_draw_pixels(cx, px, (int)iw, (int)ih, sx, sy, sw, sh, dx, dy, dw, dh);
+        }
+        break;
+    }
+    }
+    #undef CVARG
+    return JS_UNDEFINED;
+}
+static JSValue make_canvas_ctx(wnode_t *n){
+    void *cx = cv_ctx(n);
+    if(!cx) return JS_NULL;
+    JSValue o = JS_NewObjectClass(ctx, canvas_ctx_class_id);
+    JS_SetOpaque(o, cx);
+    #define CVM(name, magic, argn) \
+        JS_SetPropertyStr(ctx, o, name, JS_NewCFunctionMagic(ctx, cv_method, name, argn, JS_CFUNC_generic_magic, magic))
+    CVM("fillRect", CV_FILLRECT, 4); CVM("strokeRect", CV_STROKERECT, 4);
+    CVM("clearRect", CV_CLEARRECT, 4);
+    CVM("fillText", CV_FILLTEXT, 2); CVM("strokeText", CV_STROKETEXT, 2);
+    CVM("measureText", CV_MEASURETEXT, 1);
+    CVM("beginPath", CV_BEGINPATH, 0); CVM("closePath", CV_CLOSEPATH, 0);
+    CVM("moveTo", CV_MOVETO, 2); CVM("lineTo", CV_LINETO, 2);
+    CVM("rect", CV_RECT, 4); CVM("arc", CV_ARC, 5); CVM("ellipse", CV_ELLIPSE, 7);
+    CVM("fill", CV_FILL, 0); CVM("stroke", CV_STROKE, 0);
+    CVM("save", CV_SAVE, 0); CVM("restore", CV_RESTORE, 0);
+    CVM("translate", CV_TRANSLATE, 2); CVM("scale", CV_SCALE, 2); CVM("rotate", CV_ROTATE, 1);
+    CVM("setTransform", CV_SETTRANSFORM, 6); CVM("resetTransform", CV_RESETTRANSFORM, 0);
+    CVM("createLinearGradient", CV_GRADIENT, 4); CVM("createRadialGradient", CV_RADIALGRADIENT, 6);
+    CVM("getImageData", CV_GETIMGDATA, 4); CVM("putImageData", CV_PUTIMGDATA, 3);
+    CVM("drawImage", CV_DRAWIMAGE, 3);
+    CVM("quadraticCurveTo", CV_QUADTO, 4); CVM("bezierCurveTo", CV_BEZIERTO, 6);
+    CVM("roundRect", CV_ROUNDRECT, 5); CVM("setLineDash", CV_SETLINEDASH, 1);
+    CVM("createPattern", CV_CREATEPATTERN, 2);
+    CVM("getLineDash", CV_GETLINEDASH, 0);
+    #undef CVM
+    JS_DefinePropertyGetSet(ctx, o, JS_NewAtom(ctx, "fillStyle"),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_get, "fillStyle", 0, JS_CFUNC_getter_magic, CVP_FILL),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_set, "fillStyle", 1, JS_CFUNC_setter_magic, CVP_FILL),
+        JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_DefinePropertyGetSet(ctx, o, JS_NewAtom(ctx, "strokeStyle"),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_get, "strokeStyle", 0, JS_CFUNC_getter_magic, CVP_STROKE),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_set, "strokeStyle", 1, JS_CFUNC_setter_magic, CVP_STROKE),
+        JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_DefinePropertyGetSet(ctx, o, JS_NewAtom(ctx, "lineWidth"),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_get, "lineWidth", 0, JS_CFUNC_getter_magic, CVP_LINEWIDTH),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_set, "lineWidth", 1, JS_CFUNC_setter_magic, CVP_LINEWIDTH),
+        JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_DefinePropertyGetSet(ctx, o, JS_NewAtom(ctx, "globalAlpha"),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_get, "globalAlpha", 0, JS_CFUNC_getter_magic, CVP_ALPHA),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_set, "globalAlpha", 1, JS_CFUNC_setter_magic, CVP_ALPHA),
+        JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_DefinePropertyGetSet(ctx, o, JS_NewAtom(ctx, "font"),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_get, "font", 0, JS_CFUNC_getter_magic, CVP_FONT),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_set, "font", 1, JS_CFUNC_setter_magic, CVP_FONT),
+        JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_DefinePropertyGetSet(ctx, o, JS_NewAtom(ctx, "lineDashOffset"),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_get, "lineDashOffset", 0, JS_CFUNC_getter_magic, CVP_LINEDASHOFFSET),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_set, "lineDashOffset", 1, JS_CFUNC_setter_magic, CVP_LINEDASHOFFSET),
+        JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_DefinePropertyGetSet(ctx, o, JS_NewAtom(ctx, "shadowColor"),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_get, "shadowColor", 0, JS_CFUNC_getter_magic, CVP_SHADOWCOLOR),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_set, "shadowColor", 1, JS_CFUNC_setter_magic, CVP_SHADOWCOLOR),
+        JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_DefinePropertyGetSet(ctx, o, JS_NewAtom(ctx, "shadowBlur"),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_get, "shadowBlur", 0, JS_CFUNC_getter_magic, CVP_SHADOWBLUR),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_set, "shadowBlur", 1, JS_CFUNC_setter_magic, CVP_SHADOWBLUR),
+        JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_DefinePropertyGetSet(ctx, o, JS_NewAtom(ctx, "shadowOffsetX"),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_get, "shadowOffsetX", 0, JS_CFUNC_getter_magic, CVP_SHADOWX),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_set, "shadowOffsetX", 1, JS_CFUNC_setter_magic, CVP_SHADOWX),
+        JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_DefinePropertyGetSet(ctx, o, JS_NewAtom(ctx, "shadowOffsetY"),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_get, "shadowOffsetY", 0, JS_CFUNC_getter_magic, CVP_SHADOWY),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_set, "shadowOffsetY", 1, JS_CFUNC_setter_magic, CVP_SHADOWY),
+        JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_DefinePropertyGetSet(ctx, o, JS_NewAtom(ctx, "textAlign"),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_get, "textAlign", 0, JS_CFUNC_getter_magic, CVP_ALIGN),
+        JS_NewCFunction2(ctx, (JSCFunction *)cv_set, "textAlign", 1, JS_CFUNC_setter_magic, CVP_ALIGN),
+        JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    return o;
+}
+
 /* ---- class registration ---- */
 static JSClassExoticMethods style_exotic = { .get_own_property = style_get_own, .set_property = style_set_prop };
 static void register_classes(void){
     JS_NewClassID(rt, &dom_class_id);
     JS_NewClassID(rt, &style_class_id);
     JS_NewClassID(rt, &ptr_class_id);
+    JS_NewClassID(rt, &canvas_ctx_class_id);
+    JS_NewClassID(rt, &canvas_grad_class_id);
+    JS_NewClassID(rt, &canvas_pat_class_id);
     JSClassDef dom_def = { "DOMNode", 0 };
     JS_NewClass(rt, dom_class_id, &dom_def);
     JSClassDef ptr_def = { "DOMBound", 0 };
@@ -1419,6 +2147,15 @@ static void register_classes(void){
     JSClassDef style_def = { "CSSStyleDeclaration", 0 };
     style_def.exotic = &style_exotic;
     JS_NewClass(rt, style_class_id, &style_def);
+    JSClassDef cctx_def = { "CanvasRenderingContext2D", 0 };
+    cctx_def.finalizer = canvas_ctx_finalizer;
+    JS_NewClass(rt, canvas_ctx_class_id, &cctx_def);
+    JSClassDef cgrad_def = { "CanvasGradient", 0 };
+    cgrad_def.finalizer = canvas_grad_finalizer;
+    JS_NewClass(rt, canvas_grad_class_id, &cgrad_def);
+    JSClassDef cpat_def = { "CanvasPattern", 0 };
+    cpat_def.finalizer = canvas_pat_finalizer;
+    JS_NewClass(rt, canvas_pat_class_id, &cpat_def);
 }
 
 /* ---- error capture ---- */

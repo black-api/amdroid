@@ -90,7 +90,7 @@ function bodyOf(b, ctype){
     return [parts.join('&'), ctype || 'application/x-www-form-urlencoded;charset=UTF-8'];
   }
   if(b instanceof ArrayBuffer || ArrayBuffer.isView(b)) return [b, ctype || ''];
-  if(w.Blob && b instanceof w.Blob && b.__parts) return [b.__parts.join(''), ctype || b.type || ''];
+  if(w.Blob && b instanceof w.Blob && b.__isBlob) return [b.__u8(), ctype || b.type || ''];
   return [String(b), ctype || 'text/plain;charset=UTF-8'];
 }
 
@@ -294,14 +294,90 @@ SourceBuffer.prototype.abort = function(){
 SourceBuffer.prototype.changeType = function(t){ if(!typeOk(t)) throw new Error('NotSupportedError: ' + t); this.type = t; };
 w.SourceBuffer = SourceBuffer;
 
-/* ---- object URLs: a MediaSource becomes a video's src ---- */
+/* ---- Worker: same-context shim. There is one JS thread here, so the worker's script
+ * runs in a scope whose `self` is its own object (postMessage/onmessage/importScripts
+ * wired by hand); fetch()/Blob/DOM come from the page, which is exactly what the
+ * file-generator style of worker needs. importScripts cannot fetch synchronously,
+ * so the shim preloads the first task's libs (task.libs) before delivering it. ---- */
+function Worker(url){
+  var self = this;
+  this.onmessage = null; this.onerror = null;
+  var dead = false, loaded = false, started = false, busy = false, queue = [], libCache = {};
+  var wself = { onmessage: null };
+  wself.self = wself; wself.globalThis = wself;
+  wself.crypto = w.crypto;
+  wself.postMessage = function(msg){
+    if(dead || !self.onmessage) return;
+    try { self.onmessage({data: msg}); } catch(e) { err(e); }
+  };
+  wself.importScripts = function(){
+    for(var i = 0; i < arguments.length; i++){
+      var c = libCache[arguments[i]];
+      if(c != null) evalIn(c);
+    }
+  };
+  function err(e){
+    if(dead || !self.onerror) return;
+    try { self.onerror({message: String(e && e.message || e)}); } catch(x) {}
+  }
+  function evalIn(code){
+    (function(self, importScripts, postMessage){ eval(code); })(wself, wself.importScripts, wself.postMessage);
+  }
+  function invoke(task){
+    if(wself.onmessage){ try { wself.onmessage({data: task}); } catch(e) { err(e); } }
+  }
+  function pump(){
+    if(!loaded || dead || busy || !queue.length) return;
+    var task = queue[0];
+    if(task && task.libs && !started){
+      /* preload the worker's libraries, then deliver this first task */
+      started = true; busy = true;
+      var libs = task.libs.slice(), i = 0;
+      (function next(){
+        if(i >= libs.length || dead){
+          busy = false; queue.shift();
+          for(var k = 0; k < libs.length; k++) if(libCache[libs[k]] != null) evalIn(libCache[libs[k]]);
+          invoke(task); pump();
+          return;
+        }
+        var u = libs[i++];
+        if(libCache[u] != null){ next(); return; }
+        w.fetch(u).then(function(r){ return r.text(); }).then(function(t){ libCache[u] = t; next(); }, function(e){ busy = false; err(e); });
+      })();
+      return;
+    }
+    queue.shift();
+    invoke(task);
+    pump();
+  }
+  this.postMessage = function(msg){ if(!dead){ queue.push(msg); pump(); } };
+  this.terminate = function(){ dead = true; queue = []; };
+  w.fetch(String(url)).then(function(r){ return r.text(); }).then(function(code){
+    if(dead) return;
+    try { evalIn(code); } catch(e) { err(e); return; }
+    loaded = true; pump();
+  }, err);
+}
+w.Worker = Worker;
+
+/* ---- object URLs: a MediaSource becomes a video's src; a Blob becomes a download ---- */
 var objs = {}, nextObj = 1;
 var oldCreate = w.URL.createObjectURL;
 w.URL.createObjectURL = function(o){
   if(o instanceof MediaSource){ var u = 'blob:' + (w.location.origin || 'null') + '/mediasource-' + (nextObj++); objs[u] = o; return u; }
+  if(o && o.__isBlob){ var u2 = 'blob:' + (w.location.origin || 'null') + '/blob-' + (nextObj++); objs[u2] = o; return u2; }
   return oldCreate ? oldCreate(o) : 'blob:null';
 };
 w.URL.revokeObjectURL = function(u){ delete objs[u]; };
+/* called by the native anchor click default for blob: hrefs: save the Blob to Downloads */
+w.__amdroidBlobClick = function(el){
+  var href = el.getAttribute ? (el.getAttribute('href') || el.href || '') : (el.href || '');
+  var b = objs[href];
+  if(!b || !b.__isBlob) return false;
+  var name = el.download || (el.getAttribute && el.getAttribute('download')) || 'download';
+  if(M.blob) M.blob(String(name), b.type || '', b.__u8());
+  return true;
+};
 
 /* ---- <video> (and <audio>) ---- */
 var cur = null;                       /* the element playing (one at a time) */

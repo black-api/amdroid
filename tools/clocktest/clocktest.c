@@ -40,6 +40,10 @@ int udp_bind(u16 port, void (*fn)(u32, u16, const u8 *, u32)){ binds++; bound_po
 void udp_unbind(u16 port){ (void)port; unbinds++; handler = 0; }
 void rand_fill(void *b, u32 n){ for(u32 i = 0; i < n; i++) ((u8 *)b)[i] = (u8)(0x40 + i * 7 + sends); }
 void serial_putc(char c){ (void)c; }
+/* no disk in the test: the time zone stays at its default unless a scenario sets it in memory */
+int fat32_ready(void){ return 0; }
+int fat32_read_path(const char *p, void *b, u32 m, u32 *o){ (void)p; (void)b; (void)m; (void)o; return -1; }
+int fat32_write_path(const char *p, const void *d, u32 n){ (void)p; (void)d; (void)n; return -1; }
 
 static void put32(u8 *p, u32 v){ p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16); p[2] = (u8)(v >> 8); p[3] = (u8)v; }
 
@@ -265,6 +269,23 @@ static void t_real_offline(void){
     CHECK(sends == s1, "and not asked again for two minutes");
 }
 
+static void t_display(void){
+    /* the Dell in December: BIOS date years wrong, time-of-day kept local. Once synced the
+     * displayed clock must show the corrected local time (real UTC + the +2 zone). */
+    server_unix = clock_unix_of(BUILD_YEAR, 12, 9, 13, 30, 0);
+    set_rtc(2013, 1, 1, 15, 30, 0);
+    reply_kind = R_GOOD;
+    CHECK(clock_tz_seconds() == 7200, "the default zone is UTC+2 (%d)", clock_tz_seconds());
+    rtc_time_t t;
+    clock_display_time(&t);
+    CHECK(t.year == BUILD_YEAR && t.month == 12 && t.day == 9 && t.hour == 15 && t.min == 30,
+          "display shows the corrected local time (%d-%02d-%02d %02d:%02d)", t.year, t.month, t.day, t.hour, t.min);
+    clock_set_tz(-5 * 3600);
+    clock_display_time(&t);
+    CHECK(t.hour == 8 && t.min == 30, "after UTC-5 the display moves with the zone (%02d:%02d)", t.hour, t.min);
+    clock_set_tz(7200);
+}
+
 int main(int argc, char **argv){
     int sc = argc > 1 ? atoi(argv[1]) : 0;
     switch(sc){
@@ -277,6 +298,7 @@ int main(int argc, char **argv){
         case 6: t_late(); break;
         case 7: t_real(); break;
         case 8: t_real_offline(); break;
+        case 9: t_display(); break;
     }
     printf("scenario %d: %d checks, %d failed\n", sc, checks, failed);
     return failed ? 1 : 0;

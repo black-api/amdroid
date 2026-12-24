@@ -1,0 +1,102 @@
+# DIALOG.FAS — GuiDialog (modal panel) + GuiMsgBox (message box with
+# buttons) (part of the Fuss GUI parts; see THEME.FAS — the GtkDialog /
+# GtkMessageDialog equivalent). Drawn last in the app's frame so it
+# stacks over the app instead of replacing it. msgbox click returns the
+# button index, -1 = nothing, -2 = closed via the title x.
+
+import "THEME.FAS"
+
+struct GuiDialog { title, open, x, y, w, h }
+struct GuiMsgBox { title, msg, buttons, open, x, y, w, h }
+
+fn gui_dialog_new(title, w, h) { ret GuiDialog(title, false, 0, 0, w, h) }
+
+fn gui_dialog_center(d, sw, sh) {
+  d.x = floor((sw - d.w) / 2)
+  d.y = floor((sh - d.h) / 2)
+  if d.x < 4 { d.x = 4 }
+  if d.y < 4 { d.y = 4 }
+}
+
+fn gui_dialog_draw(d, sw, sh) {
+  if d.open == false { ret 0 }
+  gui_dialog_center(d, sw, sh)
+  gui_panel(d.x, d.y, d.w, d.h, d.title)
+  ret 1
+}
+
+fn gui_dialog_close_hit(d, px, py) {
+  ret gui_panel_close_hit(d.x, d.y, d.w, px, py)
+}
+
+fn gui_dialog_close(d) { d.open = false }
+
+fn gui_msgbox_new(title, msg, buttons_csv) {
+  ret GuiMsgBox(title, msg, split(buttons_csv, ","), false, 0, 0, 440, 200)
+}
+
+fn gui_msgbox_open(mb) { mb.open = true }
+
+fn gui_msgbox_rects(mb) {
+  total = 0
+  i = 0
+  while i < len(mb.buttons) {
+    total = total + len(mb.buttons[i]) * GK_CELL_W + 24
+    i++
+  }
+  if len(mb.buttons) > 0 { total = total + (len(mb.buttons) - 1) * 8 }
+  by = mb.y + mb.h - 44
+  cx = mb.x + mb.w - 12 - total
+  rects = []
+  i = 0
+  while i < len(mb.buttons) {
+    bw = len(mb.buttons[i]) * GK_CELL_W + 24
+    push(rects, [cx, by, bw, 28])
+    cx = cx + bw + 8
+    i++
+  }
+  ret rects
+}
+
+fn gui_msgbox_draw(mb, sw, sh, mx, my) {
+  if mb.open == false { ret 0 }
+  mb.x = floor((sw - mb.w) / 2)
+  mb.y = floor((sh - mb.h) / 2)
+  if mb.x < 4 { mb.x = 4 }
+  if mb.y < 4 { mb.y = 4 }
+  gui_panel(mb.x, mb.y, mb.w, mb.h, mb.title)
+  maxc = floor((mb.w - 32) / GK_CELL_W)
+  lines = gui_wrap(mb.msg, maxc)
+  yy = mb.y + 44
+  for ln in lines {
+    fb_text(mb.x + 16, yy, ln, GK_FG, GK_PANEL)
+    yy = yy + 16
+  }
+  rects = gui_msgbox_rects(mb)
+  i = 0
+  while i < len(mb.buttons) {
+    state = 0
+    if gui_hit(rects[i][0], rects[i][1], rects[i][2], rects[i][3], mx, my) { state = 1 }
+    gui_button(rects[i][0], rects[i][1], rects[i][2], rects[i][3], mb.buttons[i], state)
+    i++
+  }
+  ret 1
+}
+
+fn gui_msgbox_click(mb, px, py) {
+  if mb.open == false { ret -1 }
+  if gui_panel_close_hit(mb.x, mb.y, mb.w, px, py) {
+    mb.open = false
+    ret -2
+  }
+  rects = gui_msgbox_rects(mb)
+  i = 0
+  while i < len(mb.buttons) {
+    if gui_hit(rects[i][0], rects[i][1], rects[i][2], rects[i][3], px, py) {
+      mb.open = false
+      ret i
+    }
+    i++
+  }
+  ret -1
+}

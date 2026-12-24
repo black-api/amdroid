@@ -1,0 +1,9 @@
+id=GALLERY
+name=Widget Gallery
+version=1.0.0
+author=Am-Droid
+icon=9
+desc=Every ui.* widget live on one screen; fork MAIN.FAS to start your own app
+perms=framebuffer,input
+requires=amdroid1+
+entry=MAIN.FAS

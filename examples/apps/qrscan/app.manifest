@@ -1,0 +1,9 @@
+id=QRSCAN
+name=QR Scanner
+version=1.0.0
+author=Porter
+icon=4
+desc=Reads QR codes from picture files (PNG/JPG/GIF/WebP/BMP/SVG) with drag-to-crop; saves QRRESULT.TXT
+perms=framebuffer,input,storage
+requires=amdroid1+
+entry=MAIN.FAS

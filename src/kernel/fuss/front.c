@@ -98,7 +98,9 @@ typedef enum {
     K_STRUCT, K_BREAK, K_CONTINUE, K_AND, K_OR, K_NOT, K_TRUE, K_FALSE, K_IMPORT,
     K_ASSIGN, K_EQ, K_NE, K_LT, K_LE, K_GT, K_GE,
     K_PLUS, K_MINUS, K_STAR, K_SLASH, K_PCT,
-    K_LP, K_RP, K_LB, K_RB, K_LBK, K_RBK, K_COMMA, K_DOT
+    K_LP, K_RP, K_LB, K_RB, K_LBK, K_RBK, K_COMMA, K_DOT, K_COLON,
+    K_INC, K_DEC, K_PLUSEQ, K_MINUSEQ, K_STAREQ, K_SLASHEQ, K_PCTEQ,
+    K_QUEST, K_SWITCH, K_CASE, K_DEFAULT, K_GLOBAL
 } TK;
 
 typedef struct { TK t; const char *s; double n; int line; } Tok;
@@ -109,6 +111,7 @@ static const struct { const char *w; TK t; } KEYWORDS[] = {
     {"for", K_FOR}, {"in", K_IN}, {"struct", K_STRUCT}, {"break", K_BREAK},
     {"continue", K_CONTINUE}, {"and", K_AND}, {"or", K_OR}, {"not", K_NOT},
     {"true", K_TRUE}, {"false", K_FALSE}, {"import", K_IMPORT},
+    {"switch", K_SWITCH}, {"case", K_CASE}, {"default", K_DEFAULT}, {"global", K_GLOBAL},
 };
 
 static Tok *lex(const char *s, const char *file, int *outn){
@@ -140,11 +143,28 @@ static Tok *lex(const char *s, const char *file, int *outn){
             for(size_t k = 0; k < sizeof KEYWORDS / sizeof KEYWORDS[0]; k++)
                 if(!strcmp(t.s, KEYWORDS[k].w)){ t.t = KEYWORDS[k].t; break; }
         } else if(isdig(c) || (c == '.' && isdig(s[i + 1]))){
-            const char *end;
-            double v;
-            if(!kstrtod(s + i, &v, &end)){ fz_report(file, line, "bad number"); v = 0; end = s + i + 1; }
-            i = (int)(end - s);
-            t.t = K_NUM; t.n = v;
+            if(c == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X')){
+                double v = 0;
+                i += 2;
+                int any = 0;
+                for(;;){
+                    char h = s[i];
+                    int d = (h >= '0' && h <= '9') ? h - '0'
+                          : (h >= 'a' && h <= 'f') ? h - 'a' + 10
+                          : (h >= 'A' && h <= 'F') ? h - 'A' + 10 : -1;
+                    if(d < 0) break;
+                    v = v * 16.0 + (double)d;
+                    i++; any = 1;
+                }
+                if(!any) fz_report(file, line, "bad number");
+                t.t = K_NUM; t.n = v;
+            } else {
+                const char *end;
+                double v;
+                if(!kstrtod(s + i, &v, &end)){ fz_report(file, line, "bad number"); v = 0; end = s + i + 1; }
+                i = (int)(end - s);
+                t.t = K_NUM; t.n = v;
+            }
         } else if(c == '"'){
             int startline = line;
             i++;
@@ -163,9 +183,24 @@ static Tok *lex(const char *s, const char *file, int *outn){
                     if(!e || e == '\n'){ fz_report(file, line, "unterminated string literal"); break; }
                     i++;
                     if(e == 'n') ch = '\n';
+                    else if(e == 'r') ch = '\r';
                     else if(e == 't') ch = '\t';
                     else if(e == '"') ch = '"';
                     else if(e == '\\') ch = '\\';
+                    else if(e == 'e') ch = '\033';
+                    else if(e == 'x'){
+                        int v = 0, ok = 1;
+                        for(int k = 0; k < 2; k++){
+                            char h = s[i + k];
+                            int d = (h >= '0' && h <= '9') ? h - '0'
+                                  : (h >= 'a' && h <= 'f') ? h - 'a' + 10
+                                  : (h >= 'A' && h <= 'F') ? h - 'A' + 10 : -1;
+                            if(d < 0){ ok = 0; break; }
+                            v = v * 16 + d;
+                        }
+                        if(!ok){ fz_report(file, line, "bad \\x escape (needs two hex digits)"); ch = 'x'; }
+                        else { ch = (char)v; i += 2; }
+                    }
                     else { fz_report(file, line, "unknown escape sequence '\\%c' (try \\n \\t \\\" \\\\)", e); ch = e; }
                 }
                 if(blen + 2 > bcap){ bcap *= 2; bbuf = krealloc(bbuf, (size_t)bcap); if(!bbuf) fz_die("out of memory"); }
@@ -184,11 +219,27 @@ static Tok *lex(const char *s, const char *file, int *outn){
                     continue;   /* skip the character and keep lexing */
                 case '<': if(s[i] == '='){ i++; t.t = K_LE; } else t.t = K_LT; break;
                 case '>': if(s[i] == '='){ i++; t.t = K_GE; } else t.t = K_GT; break;
-                case '+': t.t = K_PLUS; break;
-                case '-': t.t = K_MINUS; break;
-                case '*': t.t = K_STAR; break;
-                case '/': t.t = K_SLASH; break;
-                case '%': t.t = K_PCT; break;
+                case '+':
+                    if(s[i] == '+'){ i++; t.t = K_INC; }
+                    else if(s[i] == '='){ i++; t.t = K_PLUSEQ; }
+                    else t.t = K_PLUS;
+                    break;
+                case '-':
+                    if(s[i] == '-'){ i++; t.t = K_DEC; }
+                    else if(s[i] == '='){ i++; t.t = K_MINUSEQ; }
+                    else t.t = K_MINUS;
+                    break;
+                case '*':
+                    if(s[i] == '='){ i++; t.t = K_STAREQ; } else t.t = K_STAR;
+                    break;
+                case '/':
+                    if(s[i] == '='){ i++; t.t = K_SLASHEQ; } else t.t = K_SLASH;
+                    break;
+                case '%':
+                    if(s[i] == '='){ i++; t.t = K_PCTEQ; } else t.t = K_PCT;
+                    break;
+                case ':': t.t = K_COLON; break;
+                case '?': t.t = K_QUEST; break;
                 case '(': t.t = K_LP; break;
                 case ')': t.t = K_RP; break;
                 case '{': t.t = K_LB; break;
@@ -240,6 +291,9 @@ static void expect(TK t, const char *msg){
 static Node *parse_expr(void);
 static Node *parse_block(void);
 static Node *parse_statement(void);
+static Node *make_incdec(Node *lhs, int op);
+static Node *make_compound(Node *lhs, int op, Node *rhs);
+static int compound_op(TK t);   /* returns OP_* or -1 */
 
 static Node *parse_call(const char *name, int line){
     adv();   /* '(' */
@@ -286,6 +340,31 @@ static Node *parse_primary(void){
             adv();
             return a;
         }
+        case K_LB: {
+            /* dict literal: {"key": value, name: value} */
+            adv();
+            Node *d = mk(N_DICTLIT, line);
+            skipnl();
+            if(peek() != K_RB){
+                for(;;){
+                    if(peek() != K_STR && peek() != K_IDENT) perr("expected a string or name as dict key");
+                    Node *key = mk(N_STR, cur()->line);
+                    key->sval = cur()->s;
+                    adv();
+                    if(!accept(K_COLON)) perr("expected ':' after dict key");
+                    skipnl();
+                    add_kid(d, key);
+                    add_kid(d, parse_expr());
+                    skipnl();
+                    if(!accept(K_COMMA)) break;
+                    skipnl();
+                    if(peek() == K_RB) break;
+                }
+            }
+            if(peek() != K_RB) perr("expected '}' to close dict literal");
+            adv();
+            return d;
+        }
         case K_IDENT: {
             const char *name = t->s;
             adv();
@@ -322,18 +401,45 @@ static Node *parse_postfix(Node *n){
         if(peek() == K_DOT){
             adv();
             if(peek() != K_IDENT) perr("expected field name after '.'");
-            Node *f = mk(N_FIELD, cur()->line);
-            f->l = n;
-            f->sval = cur()->s;
+            const char *fname = cur()->s;
+            int fline = cur()->line;
             adv();
+            if(peek() == K_LP){
+                /* method call: recv.name(args) — dispatch by receiver type */
+                adv();
+                Node *m = mk(N_METHOD, fline);
+                m->l = n;
+                m->sval = fname;
+                skipnl();
+                if(peek() != K_RP){
+                    for(;;){
+                        add_kid(m, parse_expr());
+                        skipnl();
+                        if(!accept(K_COMMA)) break;
+                        skipnl();
+                        if(peek() == K_RP) break;
+                    }
+                }
+                if(peek() != K_RP) perr("expected ')' to close method call");
+                adv();
+                n = m;
+                continue;
+            }
+            Node *f = mk(N_FIELD, fline);
+            f->l = n;
+            f->sval = fname;
             n = f;
             continue;
         }
+        if(peek() == K_INC){ adv(); n = make_incdec(n, OP_ADD); continue; }
+        if(peek() == K_DEC){ adv(); n = make_incdec(n, OP_SUB); continue; }
         return n;
     }
 }
 
 static Node *parse_unary(void){
+    if(peek() == K_INC){ adv(); return make_incdec(parse_unary(), OP_ADD); }
+    if(peek() == K_DEC){ adv(); return make_incdec(parse_unary(), OP_SUB); }
     if(peek() == K_MINUS){
         int line = cur()->line; adv();
         Node *n = mk(N_UN, line); n->op = OP_NEG; n->l = parse_unary(); return n;
@@ -352,52 +458,113 @@ static Node *bin(int op, Node *l, Node *r){
     return n;
 }
 
+/* ++/-- and compound assignment desugar to plain assignment nodes.
+   FUSS semantics: postfix and prefix both return the NEW value. */
+static Node *clone_node(Node *n){
+    Node *c = mk(n->t, n->line);
+    *c = *n;   /* shallow: kids/l/r shared, resolver/eval only read */
+    return c;
+}
+static Node *make_assign(Node *lhs, Node *rhs){
+    if(lhs->t == N_IDENT){
+        Node *a = mk(N_ASSIGN, lhs->line);
+        a->sval = lhs->sval;
+        a->l = rhs;
+        return a;
+    }
+    if(lhs->t == N_INDEX){
+        Node *s = mk(N_SETINDEX, lhs->line);
+        s->l = lhs->l; s->r = lhs->r; s->els = rhs;
+        return s;
+    }
+    if(lhs->t == N_FIELD){
+        Node *f = clone_node(lhs);
+        f->t = N_SETFIELD;
+        f->r = rhs;
+        return f;
+    }
+    perr("'++'/'--'/'+=' needs an assignable target (name, index, or field)");
+    return lhs;
+}
+static Node *make_incdec(Node *lhs, int op){
+    Node *one = mk(N_NUM, lhs->line);
+    one->num = 1;
+    return make_assign(lhs, bin(op, clone_node(lhs), one));
+}
+static Node *make_compound(Node *lhs, int op, Node *rhs){
+    return make_assign(lhs, bin(op, clone_node(lhs), rhs));
+}
+static int compound_op(TK t){
+    switch(t){
+        case K_PLUSEQ: return OP_ADD;
+        case K_MINUSEQ: return OP_SUB;
+        case K_STAREQ: return OP_MUL;
+        case K_SLASHEQ: return OP_DIV;
+        case K_PCTEQ: return OP_MOD;
+        default: return -1;
+    }
+}
+
 static Node *parse_mul(void){
     Node *n = parse_unary();
     for(;;){
-        if(accept(K_STAR)) n = bin(OP_MUL, n, parse_unary());
-        else if(accept(K_SLASH)) n = bin(OP_DIV, n, parse_unary());
-        else if(accept(K_PCT)) n = bin(OP_MOD, n, parse_unary());
+        if(accept(K_STAR)){ skipnl(); n = bin(OP_MUL, n, parse_unary()); }
+        else if(accept(K_SLASH)){ skipnl(); n = bin(OP_DIV, n, parse_unary()); }
+        else if(accept(K_PCT)){ skipnl(); n = bin(OP_MOD, n, parse_unary()); }
         else return n;
     }
 }
 static Node *parse_add(void){
     Node *n = parse_mul();
     for(;;){
-        if(accept(K_PLUS)) n = bin(OP_ADD, n, parse_mul());
-        else if(accept(K_MINUS)) n = bin(OP_SUB, n, parse_mul());
+        if(accept(K_PLUS)){ skipnl(); n = bin(OP_ADD, n, parse_mul()); }
+        else if(accept(K_MINUS)){ skipnl(); n = bin(OP_SUB, n, parse_mul()); }
         else return n;
     }
 }
 static Node *parse_cmp(void){
     Node *n = parse_add();
     for(;;){
-        if(accept(K_LT)) n = bin(OP_LT, n, parse_add());
-        else if(accept(K_LE)) n = bin(OP_LE, n, parse_add());
-        else if(accept(K_GT)) n = bin(OP_GT, n, parse_add());
-        else if(accept(K_GE)) n = bin(OP_GE, n, parse_add());
+        if(accept(K_LT)){ skipnl(); n = bin(OP_LT, n, parse_add()); }
+        else if(accept(K_LE)){ skipnl(); n = bin(OP_LE, n, parse_add()); }
+        else if(accept(K_GT)){ skipnl(); n = bin(OP_GT, n, parse_add()); }
+        else if(accept(K_GE)){ skipnl(); n = bin(OP_GE, n, parse_add()); }
         else return n;
     }
 }
 static Node *parse_eq(void){
     Node *n = parse_cmp();
     for(;;){
-        if(accept(K_EQ)) n = bin(OP_EQ, n, parse_cmp());
-        else if(accept(K_NE)) n = bin(OP_NE, n, parse_cmp());
+        if(accept(K_EQ)){ skipnl(); n = bin(OP_EQ, n, parse_cmp()); }
+        else if(accept(K_NE)){ skipnl(); n = bin(OP_NE, n, parse_cmp()); }
         else return n;
     }
 }
 static Node *parse_and(void){
     Node *n = parse_eq();
-    while(accept(K_AND)) n = bin(OP_AND, n, parse_eq());
+    while(accept(K_AND)){ skipnl(); n = bin(OP_AND, n, parse_eq()); }
     return n;
 }
 static Node *parse_or(void){
     Node *n = parse_and();
-    while(accept(K_OR)) n = bin(OP_OR, n, parse_and());
+    while(accept(K_OR)){ skipnl(); n = bin(OP_OR, n, parse_and()); }
     return n;
 }
-static Node *parse_expr(void){ return parse_or(); }
+static Node *parse_ternary(void){
+    Node *n = parse_or();
+    if(accept(K_QUEST)){
+        Node *t = mk(N_TERNARY, n->line);
+        t->l = n;
+        skipnl();
+        t->r = parse_expr();
+        if(!accept(K_COLON)) perr("expected ':' in ternary expression");
+        skipnl();
+        t->els = parse_ternary();
+        return t;
+    }
+    return n;
+}
+static Node *parse_expr(void){ return parse_ternary(); }
 
 static Node *parse_block(void){
     expect(K_LB, "'{'");
@@ -424,6 +591,44 @@ static Node *parse_statement(void){
         case K_FUSS: adv(); return NULL;
         case K_IMPORT: perr("import must be at the top level of a file");
         case K_EXIT: adv(); return mk(N_EXIT, line);
+        case K_GLOBAL: {
+            adv();
+            Node *n = mk(N_GLOBAL, line);
+            for(;;){
+                if(peek() != K_IDENT) perr("expected a name after 'global'");
+                Node *id = mk(N_IDENT, cur()->line);
+                id->sval = cur()->s;
+                adv();
+                add_kid(n, id);
+                if(!accept(K_COMMA)) break;
+            }
+            return n;
+        }
+        case K_SWITCH: {
+            adv();
+            Node *n = mk(N_SWITCH, line);
+            n->l = parse_expr();
+            if(peek() != K_LB) perr("expected '{' after switch-expression");
+            adv();
+            skipnl();
+            while(peek() != K_RB && peek() != K_EOF){
+                Node *c = mk(N_CASE, cur()->line);
+                if(accept(K_CASE)){
+                    c->l = parse_expr();
+                    c->bval = 0;
+                } else if(accept(K_DEFAULT)){
+                    c->l = NULL;
+                    c->bval = 1;
+                } else perr("expected 'case' or 'default' in switch body");
+                if(peek() != K_LB) perr("expected '{' after case value");
+                c->r = parse_block();
+                add_kid(n, c);
+                skipnl();
+            }
+            if(peek() != K_RB) perr("expected '}' to close switch");
+            adv();
+            return n;
+        }
         case K_BREAK: adv(); return mk(N_BREAK, line);
         case K_CONTINUE: adv(); return mk(N_CONTINUE, line);
         case K_PRINT: {
@@ -560,6 +765,16 @@ static Node *parse_statement(void){
             return n;
         }
         case K_IDENT:
+            if(compound_op(peek2()) >= 0){
+                const char *name = t->s;
+                int op = compound_op(peek2());
+                adv(); adv();
+                Node *lhs = mk(N_IDENT, line);
+                lhs->sval = name;
+                Node *n = make_compound(lhs, op, parse_expr());
+                add_declared(name);
+                return n;
+            }
             if(peek2() == K_ASSIGN){
                 const char *name = t->s;
                 adv(); adv();
@@ -574,6 +789,11 @@ static Node *parse_statement(void){
             break;
     }
     Node *e = parse_expr();
+    if(compound_op(peek()) >= 0){
+        int op = compound_op(peek());
+        adv();
+        return make_compound(e, op, parse_expr());
+    }
     if(peek() == K_ASSIGN){
         if(e->t == N_INDEX){
             adv();
@@ -644,13 +864,37 @@ static void toplevel_loop(void){
             }
             int seen = 0;
             for(int i = 0; i < nvisited; i++) if(!strcmp(visited[i], canon)) seen = 1;
+            if(!seen && !strchr(fname, '/')){   /* the same part may already be
+                loaded via its USR/FLIB path (recorded by the fallback below) */
+                char fb2[80];
+                if(strlen(fname) + 10 <= sizeof fb2){
+                    strcpy(fb2, "USR/FLIB/"); strcpy(fb2 + 9, fname);
+                    for(int i = 0; i < nvisited; i++) if(!strcmp(visited[i], fb2)) seen = 1;
+                }
+            }
             if(seen) continue;
             visited = grow(visited, &capvisited, nvisited, sizeof(char*));
             visited[nvisited++] = strdup(canon);
             char *text; u32 len;
             if(fz_read_fat(canon, &text, &len) != 0){
-                fz_report(P->file, line, "cannot open imported file '%s'", fname);
-                continue;
+                /* Fallback (like /usr/lib for C): bare names also resolve
+                   under USR/FLIB, the shared Fuss parts directory. A file
+                   next to the importer (bundled in its .adp) always wins;
+                   FLIB only serves loose scripts and unbundled parts. */
+                char fb[80];
+                int fbfit = !strchr(fname, '/') && strlen(fname) + 10 <= sizeof fb;
+                if(fbfit){ strcpy(fb, "USR/FLIB/"); strcpy(fb + 9, fname); }
+                if(!fbfit || fz_read_fat(fb, &text, &len) != 0){
+                    fz_report(P->file, line, "cannot open imported file '%s'", fname);
+                    continue;
+                }
+                strcpy(canon, fb);
+                /* visited[] holds the sibling path added above, which was
+                   never read: record the FLIB path actually parsed, or a
+                   later import from inside USR/FLIB (whose sibling path IS
+                   the FLIB path) misses the dedup and re-parses the part,
+                   dying on duplicate definitions (Mousepad via FLIB). */
+                visited[nvisited - 1] = strdup(fb);
             }
             parse_source(canon, text);
             continue;
@@ -715,6 +959,12 @@ static int fn_find(const char *name){
     return -1;
 }
 
+/* exported for eval.c method dispatch (valid after fz_resolve pass 1) */
+Node *fz_fn_find(const char *name){
+    int i = fn_find(name);
+    return i >= 0 ? fns[i] : NULL;
+}
+
 static int gslot(const char *name){
     for(int i = 0; i < ngnames; i++) if(!strcmp(gnames[i], name)) return i;
     gnames = grow(gnames, &capgnames, ngnames, sizeof(char*));
@@ -739,9 +989,29 @@ static void ladd(Node *fn, const char *name){
     if(lfind(fn, name) < 0) ladd_raw(fn, name);
 }
 
+static const char *decl_globals[64];
+static int n_decl_globals;
+static void collect_global_decls(Node *n){
+    if(!n) return;
+    if(n->t == N_GLOBAL){
+        for(int i = 0; i < n->nkids && n_decl_globals < 64; i++)
+            decl_globals[n_decl_globals++] = n->kids[i]->sval;
+        return;
+    }
+    if(n->t == N_FN || n->t == N_STRUCTDEF) return;
+    collect_global_decls(n->l);
+    collect_global_decls(n->r);
+    collect_global_decls(n->els);
+    for(int i = 0; i < n->nkids; i++) collect_global_decls(n->kids[i]);
+}
+static int is_decl_global(const char *name){
+    for(int i = 0; i < n_decl_globals; i++)
+        if(!strcmp(decl_globals[i], name)) return 1;
+    return 0;
+}
 static void collect_locals(Node *fn, Node *n){
     if(!n) return;
-    if(n->t == N_ASSIGN || n->t == N_FOR) ladd(fn, n->sval);
+    if((n->t == N_ASSIGN || n->t == N_FOR) && !is_decl_global(n->sval)) ladd(fn, n->sval);
     collect_locals(fn, n->l);
     collect_locals(fn, n->r);
     collect_locals(fn, n->els);
@@ -780,6 +1050,14 @@ static void resolve(Node *n, Node *fn, int loopd){
         case N_WHILE:
             resolve(n->l, fn, loopd);
             resolve(n->r, fn, loopd + 1);
+            return;
+        case N_SWITCH:
+            resolve(n->l, fn, loopd);
+            for(int i = 0; i < n->nkids; i++){
+                Node *c = n->kids[i];
+                if(c->l) resolve(c->l, fn, loopd);
+                resolve(c->r, fn, loopd + 1);   /* break is legal in a case */
+            }
             return;
         case N_BREAK:
             if(loopd == 0){ fz_report(n->file, n->line, "'break' outside of a loop"); }
@@ -844,6 +1122,8 @@ void fz_resolve(void){
         fns = grow(fns, &capfns, nfns, sizeof(Node*));
         fns[nfns++] = k;
         for(int p = 0; p < k->nkids; p++) ladd_raw(k, k->kids[p]->sval);
+        n_decl_globals = 0;
+        collect_global_decls(k->l);
         collect_locals(k, k->l);
         k->nparams = k->nkids;
     }

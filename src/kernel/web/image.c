@@ -5,6 +5,7 @@
  * reported as failed and the page keeps the <img> alt text instead. */
 #include "amdroid/web.h"
 #include "amdroid/heap.h"
+#include "amdroid/timer.h"
 #include "web_internal.h"
 #include "string.h"
 #include "amdroid/img.h"
@@ -24,6 +25,10 @@ typedef struct {
     int state;              /* 0 pending, 1 ready, 2 failed */
     int wanted;             /* the layout reached it (images in hidden menus are never fetched) */
     int ss;                 /* pixels per page px: an SVG is drawn larger than its size, for sharpness */
+    u32 *anim;              /* animated GIF: every frame in one buffer (pixels == anim) */
+    u32 *fdelay;            /* per-frame delay in ms */
+    int nframes;            /* frames in anim (1 = static, anim may still hold it for a GIF) */
+    u32 ftotal;             /* one loop of the animation, ms */
 } image_t;
 static image_t images[IMAGES_MAX];
 static int nimages = 0;
@@ -32,29 +37,38 @@ static u32 img_bytes = 0;
 void web_images_reset(void){
     for(int i = 0; i < nimages; i++){
         if(images[i].url) kfree(images[i].url);
-        if(images[i].pixels) kfree(images[i].pixels);
+        if(images[i].anim) kfree(images[i].anim);
+        else if(images[i].pixels) kfree(images[i].pixels);
+        if(images[i].fdelay) kfree(images[i].fdelay);
     }
     nimages = 0;
     img_bytes = 0;
     memset(images, 0, sizeof images);
 }
 
-/* Registers an <img> URL. Returns its index, or -1 when the table is full / url already there. */
+/* Registers an <img> URL. Returns its index, or -1 when the table is full / url already there.
+ * data: URLs are decoded right away (they can be far longer than the URL cap —
+ * a canvas toDataURL snapshot is hundreds of KB) and stored with an empty URL:
+ * the pixels live in the slot, so no fetch is ever needed for them. */
 int img_register(const char *url){
     if(!url) return -1;
-    for(int i = 0; i < nimages; i++){
-        if(images[i].url && strcmp(images[i].url, url) == 0) return i;
+    int is_data = strncmp(url, "data:", 5) == 0;
+    if(!is_data){
+        for(int i = 0; i < nimages; i++){
+            if(images[i].url && strcmp(images[i].url, url) == 0) return i;
+        }
     }
     if(nimages >= IMAGES_MAX) return -1;
-    u32 n = (u32)strlen(url);
-    if(n >= 1024) return -1;
+    u32 n = is_data ? 0 : (u32)strlen(url);
+    if(!is_data && n >= 1024) return -1;
     char *copy = kmalloc(n + 1);
     if(!copy) return -1;
     memcpy(copy, url, n + 1);
     images[nimages].url = copy;
     images[nimages].state = 0;
-    nimages++;
-    return nimages - 1;
+    int idx = nimages++;
+    if(is_data) web_add_image_data_url(idx, url);
+    return idx;
 }
 
 int web_image_natural(int i, u32 *w, u32 *h){
@@ -74,7 +88,24 @@ const u32 *web_image_pixels(int i, u32 *w, u32 *h){
     if(i < 0 || i >= nimages || images[i].state != 1) return NULL;
     if(w) *w = images[i].w;
     if(h) *h = images[i].h;
-    return images[i].pixels;
+    image_t *im = &images[i];
+    if(im->anim && im->nframes > 1 && im->ftotal){
+        u32 t = (u32)(timer_ticks() * 10) % im->ftotal;
+        u32 acc = 0;
+        for(int f = 0; f < im->nframes; f++){
+            if(t < acc + im->fdelay[f]) return im->anim + (u64)f * im->w * im->h;
+            acc += im->fdelay[f];
+        }
+        return im->anim + (u64)(im->nframes - 1) * im->w * im->h;
+    }
+    return im->pixels;
+}
+
+/* 1 while a visible animated GIF should loop (drives anim_tick -> repaint). */
+int web_gif_animating(void){
+    for(int i = 0; i < nimages; i++)
+        if(images[i].state == 1 && images[i].wanted && images[i].nframes > 1) return 1;
+    return 0;
 }
 
 /* ================= inflate (RFC 1951) ================= */
@@ -201,6 +232,14 @@ static u32 inflate_all(const u8 *src, u32 n, u8 *out, u32 out_cap){
         }
     }
     return produced;
+}
+
+/* zlib-stream inflate (2-byte header + raw DEFLATE + Adler-32) for other
+ * subsystems (the Fuss mesh loader's compressed FBX arrays). Returns the
+ * output size, or (u32)-1 on error. */
+u32 amd_zlib_inflate(const u8 *src, u32 n, u8 *out, u32 out_cap){
+    if(n > 2 && src[0] == 0x78) return inflate_all(src + 2, n - 2, out, out_cap);
+    return inflate_all(src, n, out, out_cap);
 }
 
 /* ================= PNG ================= */
@@ -426,14 +465,25 @@ static int bmp_decode(const u8 *data, u32 len, u32 **out_px, u32 *out_w, u32 *ou
     return 0;
 }
 
-/* ================= GIF (LZW) ================= */
+/* ================= GIF (LZW), animated =================
+ * Every frame is decoded onto a persistent canvas (frame offsets, transparency and
+ * disposal handled) and snapshotted after compositing, so an animated GIF plays by
+ * picking the frame for the current time. gif_decode_all returns all frames in one
+ * buffer; gif_decode is the old first-frame-only entry (still what a plain picture
+ * file wants). A damaged later frame ends the animation at the frames collected. */
 
-static int gif_decode(const u8 *data, u32 len, u32 **out_px, u32 *out_w, u32 *out_h){
+#define GIF_MAX_FRAMES 128
+#define GIF_ANIM_MAX_BYTES (96u * 1024 * 1024)
+
+static int gif_decode_all(const u8 *data, u32 len, u32 **out_px, u32 *out_w, u32 *out_h,
+                          u32 **out_anim, int *out_nframes, u32 **out_delays, u32 *out_total_ms){
+    *out_anim = NULL; *out_nframes = 0; *out_delays = NULL; *out_total_ms = 0;
     if(len < 13) return -1;
     if(memcmp(data, "GIF87a", 6) && memcmp(data, "GIF89a", 6)) return -1;
     u32 width = (u32)data[6] | ((u32)data[7] << 8);
     u32 height = (u32)data[8] | ((u32)data[9] << 8);
     if(!width || !height || width > IMG_MAX_SIDE || height > IMG_MAX_SIDE) return -1;
+    u32 npix = width * height;
     u32 pos = 10;
     u8 packed = data[10];
     int gct = (packed & 0x80) ? (2 << (packed & 7)) : 0;
@@ -444,44 +494,62 @@ static int gif_decode(const u8 *data, u32 len, u32 **out_px, u32 *out_w, u32 *ou
         memcpy(gct_table, data + pos, (u32)gct * 3);
         pos += (u32)gct * 3;
     }
+    u32 bg = 0xFF000000u;
+    if(gct){
+        u32 bgidx = data[11];
+        bg = ((u32)gct_table[bgidx * 3] << 16) | ((u32)gct_table[bgidx * 3 + 1] << 8) | gct_table[bgidx * 3 + 2];
+    }
+    u32 *canvas = kmalloc((u64)npix * 4);
+    u32 *prev = kmalloc((u64)npix * 4);
+    if(!canvas || !prev){ kfree(canvas); kfree(prev); return -1; }
+    for(u32 i = 0; i < npix; i++) canvas[i] = bg;
+    u32 *anim = NULL; u32 anim_cap = 0; int nframes = 0;
+    u32 delays[GIF_MAX_FRAMES]; u32 total_ms = 0;
     u32 transparent = 0xFFFFFFFFu;
+    u32 delay_ms = 100;
+    int disposal = 0;
     for(;;){
-        if(pos >= len) return -1;
+        if(pos >= len) break;
         u8 sep = data[pos++];
-        if(sep == 0x3B) return -1;                       /* trailer: no image */
-        if(sep == 0x21){                                 /* extension */
-            if(pos >= len) return -1;
+        if(sep == 0x3B) break;                       /* trailer */
+        if(sep == 0x21){                             /* extension */
+            if(pos >= len) break;
             u8 label = data[pos++];
-            if(label == 0xF9 && pos + 2 <= len){         /* graphics control */
+            if(label == 0xF9 && pos + 2 <= len){     /* graphics control */
                 u8 blk = data[pos];
                 if(blk >= 4 && pos + 1 + (u32)blk + 1 <= len){
                     u8 gp = data[pos + 1];
-                    if(gp & 1) transparent = data[pos + 2];
+                    disposal = (gp >> 2) & 7;
+                    u32 dcs = (u32)data[pos + 2] | ((u32)data[pos + 3] << 8);
+                    delay_ms = dcs * 10;
+                    if(delay_ms < 20) delay_ms = 100;
+                    transparent = (gp & 1) ? data[pos + 4] : 0xFFFFFFFFu;
                 }
             }
             while(pos < len){ u8 sz = data[pos++]; if(sz == 0) break; pos += sz; }
             continue;
         }
-        if(sep != 0x2C) return -1;                       /* not an image separator */
-        if(pos + 9 > len) return -1;
+        if(sep != 0x2C) break;                       /* not an image separator */
+        if(pos + 9 > len) break;
+        u32 left = (u32)data[pos] | ((u32)data[pos + 1] << 8);
+        u32 top = (u32)data[pos + 2] | ((u32)data[pos + 3] << 8);
         u32 iw = (u32)data[pos + 4] | ((u32)data[pos + 5] << 8);
         u32 ih = (u32)data[pos + 6] | ((u32)data[pos + 7] << 8);
         u8 ipacked = data[pos + 8];
         pos += 9;
         const u8 *ct = NULL;
         u8 lct_table[256 * 3];
-        if(ipacked & 0x80){                              /* local colour table */
+        if(ipacked & 0x80){                          /* local colour table */
             u32 n = 2u << (ipacked & 7);
-            if(pos + n * 3 > len) return -1;
+            if(pos + n * 3 > len) break;
             memcpy(lct_table, data + pos, n * 3);
             ct = lct_table;
             pos += n * 3;
         } else if(gct) ct = gct_table;
         int interlaced = (ipacked & 0x40) != 0;
-        if(!ct) return -1;
-        if(iw == 0 || ih == 0 || pos >= len) return -1;
+        if(!ct || iw == 0 || ih == 0 || pos >= len) break;
         u32 *dst_of = kmalloc(ih * 4);
-        if(!dst_of) return -1;
+        if(!dst_of) break;
         if(interlaced){
             static const u32 start[4] = { 0, 4, 2, 1 };
             static const u32 step[4] = { 8, 8, 4, 2 };
@@ -492,20 +560,22 @@ static int gif_decode(const u8 *data, u32 len, u32 **out_px, u32 *out_w, u32 *ou
             for(u32 y = 0; y < ih; y++) dst_of[y] = y;
         }
         u8 min_code = data[pos++];
-        if(min_code > 11){ kfree(dst_of); return -1; }
+        if(min_code > 11){ kfree(dst_of); break; }
         /* the LZW data is a series of sub-blocks: gather them first */
         u8 *lzw = kmalloc(len - pos + 1);
-        if(!lzw){ kfree(dst_of); return -1; }
+        if(!lzw){ kfree(dst_of); break; }
         u32 lzw_n = 0;
+        int bad = 0;
         for(;;){
-            if(pos >= len){ kfree(lzw); kfree(dst_of); return -1; }
+            if(pos >= len){ bad = 1; break; }
             u8 sz = data[pos++];
             if(sz == 0) break;
-            if(pos + sz > len){ kfree(lzw); kfree(dst_of); return -1; }
+            if(pos + sz > len){ bad = 1; break; }
             memcpy(lzw + lzw_n, data + pos, sz);
             lzw_n += sz;
             pos += sz;
         }
+        if(bad){ kfree(lzw); kfree(dst_of); break; }
         /* LZW decode (variable code size, early-change = 1 as per the GIF spec) */
         int clear = 1 << min_code, eoi = clear + 1;
         int code_size = min_code + 1;
@@ -516,7 +586,7 @@ static int gif_decode(const u8 *data, u32 len, u32 **out_px, u32 *out_w, u32 *ou
         u8 *out = kmalloc((u64)iw * ih + 1);
         if(!prefix || !suffix || !stack_buf || !out){
             kfree(prefix); kfree(suffix); kfree(stack_buf); kfree(out);
-            kfree(lzw); kfree(dst_of); return -1;
+            kfree(lzw); kfree(dst_of); break;
         }
         for(int i = 0; i < clear; i++){ prefix[i] = 0xFFFF; suffix[i] = (u8)i; }
         u32 bitpos = 0, o = 0;
@@ -532,8 +602,8 @@ static int gif_decode(const u8 *data, u32 len, u32 **out_px, u32 *out_w, u32 *ou
             if((int)code == clear){ code_size = min_code + 1; next = eoi + 1; prev_code = -1; dict_reset = 1; continue; }
             if((int)code == eoi) break;
             if(dict_reset){
-                if((int)code >= clear) goto gif_bad;
-                if(o >= iw * ih) goto gif_bad;
+                if((int)code >= clear){ bad = 1; break; }
+                if(o >= iw * ih){ bad = 1; break; }
                 out[o++] = (u8)code;
                 first_char = (u8)code;
                 prev_code = (int)code;
@@ -542,9 +612,9 @@ static int gif_decode(const u8 *data, u32 len, u32 **out_px, u32 *out_w, u32 *ou
             }
             int cur = (int)code;
             int added = 0;
-            if(cur > next) goto gif_bad;
+            if(cur > next){ bad = 1; break; }
             if(cur == next){                     /* KwKwK: prev + first(prev) */
-                if(prev_code < 0 || next >= 4096) goto gif_bad;
+                if(prev_code < 0 || next >= 4096){ bad = 1; break; }
                 prefix[next] = (u16)prev_code;
                 suffix[next] = first_char;
                 next++;
@@ -553,16 +623,17 @@ static int gif_decode(const u8 *data, u32 len, u32 **out_px, u32 *out_w, u32 *ou
             }
             int c = cur, stack_n = 0;
             while(c >= clear){
-                if(stack_n >= 4096) goto gif_bad;
+                if(stack_n >= 4096){ bad = 1; break; }
                 stack_buf[stack_n++] = suffix[c];
                 int pc = prefix[c];
-                if(pc == 0xFFFF || pc >= next) goto gif_bad;
+                if(pc == 0xFFFF || pc >= next){ bad = 1; break; }
                 c = pc;
             }
+            if(bad) break;
             stack_buf[stack_n++] = (u8)c;
             first_char = (u8)c;
             while(stack_n){
-                if(o >= iw * ih) goto gif_out;
+                if(o >= iw * ih) break;
                 out[o++] = stack_buf[--stack_n];
             }
             if(prev_code >= 0 && !added && next < 4096){
@@ -573,38 +644,71 @@ static int gif_decode(const u8 *data, u32 len, u32 **out_px, u32 *out_w, u32 *ou
             }
             prev_code = cur;
         }
-    gif_out:
-        goto gif_frame;
-    gif_bad:
-        kfree(prefix); kfree(suffix); kfree(stack_buf); kfree(out); kfree(lzw); kfree(dst_of);
-        return -1;
-    gif_frame:
-        ;
-        /* expand the frame into the logical screen; transparent pixels take the
-           screen's background colour (the GIF has no alpha channel) */
-        u32 *px = kmalloc(width * height * 4);
-        if(!px){ kfree(prefix); kfree(suffix); kfree(stack_buf); kfree(out); kfree(lzw); kfree(dst_of); return -1; }
-        u32 bg = 0;
-        if(gct){
-            u32 bgidx = data[11];
-            bg = ((u32)gct_table[bgidx * 3] << 16) | ((u32)gct_table[bgidx * 3 + 1] << 8) | gct_table[bgidx * 3 + 2];
-        }
-        if(transparent != 0xFFFFFFFFu) bg = 0xFF000000u;   /* see-through where the frame has no pixels */
-        for(u32 i2 = 0; i2 < width * height; i2++) px[i2] = bg;
-        for(u32 y = 0; y < ih && y < height; y++){
-            u32 dy = dst_of[y];
+        kfree(prefix); kfree(suffix); kfree(stack_buf); kfree(lzw);
+        if(bad){ kfree(out); kfree(dst_of); break; }
+        if(disposal == 3) memcpy(prev, canvas, (u64)npix * 4);
+        /* composite this frame onto the canvas at its offset (clipped) */
+        for(u32 y = 0; y < ih; y++){
+            u32 dy = top + dst_of[y];
             if(dy >= height) continue;
-            for(u32 x = 0; x < iw && x < width; x++){
+            for(u32 x = 0; x < iw; x++){
+                u32 dx = left + x;
+                if(dx >= width) continue;
                 u32 idx = out[y * iw + x];
-                if(idx == transparent) continue;         /* screen keeps black */
+                if(idx == transparent) continue;
                 const u8 *p = ct + (idx & 255) * 3;
-                px[dy * width + x] = ((u32)p[0] << 16) | ((u32)p[1] << 8) | p[2];
+                canvas[dy * width + dx] = ((u32)p[0] << 16) | ((u32)p[1] << 8) | p[2];
             }
         }
-        kfree(prefix); kfree(suffix); kfree(stack_buf); kfree(out); kfree(lzw); kfree(dst_of);
-        *out_px = px; *out_w = width; *out_h = height;
-        return 0;                                        /* first frame only */
+        kfree(dst_of); kfree(out);
+        /* snapshot the canvas as this frame */
+        if(nframes < GIF_MAX_FRAMES && (u64)(nframes + 1) * npix * 4 <= GIF_ANIM_MAX_BYTES){
+            if((u32)nframes == anim_cap){
+                u32 ncap = anim_cap ? anim_cap * 2 : 4;
+                u32 *na = kmalloc((u64)ncap * npix * 4);
+                if(!na) break;
+                if(anim) memcpy(na, anim, (u64)nframes * npix * 4);
+                kfree(anim);
+                anim = na; anim_cap = ncap;
+            }
+            memcpy(anim + (u64)nframes * npix, canvas, (u64)npix * 4);
+            delays[nframes] = delay_ms;
+            total_ms += delay_ms;
+            nframes++;
+        }
+        /* disposal for the next frame */
+        if(disposal == 2){
+            u32 fill = transparent != 0xFFFFFFFFu ? 0xFF000000u : bg;
+            for(u32 y = top; y < top + ih && y < height; y++)
+                for(u32 x = left; x < left + iw && x < width; x++)
+                    canvas[y * width + x] = fill;
+        } else if(disposal == 3){
+            memcpy(canvas, prev, (u64)npix * 4);
+        }
+        disposal = 0;
+        transparent = 0xFFFFFFFFu;
+        delay_ms = 100;
     }
+    kfree(canvas); kfree(prev);
+    if(nframes == 0){ kfree(anim); return -1; }
+    u32 *dout = kmalloc(sizeof(u32) * (u32)nframes);
+    if(!dout){ kfree(anim); return -1; }
+    memcpy(dout, delays, sizeof(u32) * (u32)nframes);
+    *out_px = anim; *out_w = width; *out_h = height;
+    *out_anim = anim; *out_nframes = nframes; *out_delays = dout; *out_total_ms = total_ms;
+    return 0;
+}
+
+static int gif_decode(const u8 *data, u32 len, u32 **out_px, u32 *out_w, u32 *out_h){
+    u32 *anim = NULL, *delays = NULL, total = 0; int nf = 0;
+    if(gif_decode_all(data, len, out_px, out_w, out_h, &anim, &nf, &delays, &total) != 0) return -1;
+    if(nf > 1){
+        u32 *one = kmalloc((u64)(*out_w) * (*out_h) * 4);
+        if(one){ memcpy(one, anim, (u64)(*out_w) * (*out_h) * 4); *out_px = one; }
+        kfree(anim);
+    }
+    kfree(delays);
+    return 0;
 }
 
 /* ================= entry point ================= */
@@ -1293,6 +1397,7 @@ int web_add_image(int idx, const char *data, u32 len){
     const u8 *d = (const u8 *)data;
     int ok = -1, ss = 1;
     int is_svg = 0;
+    u32 *animbuf = NULL, *fdelays = NULL, ftotal = 0; int nfr = 0;
     if(len >= 5){
         /* "<svg" or an XML header with an <svg> tag soon after it (after a BOM or spaces) */
         u32 lim = len < 1024 ? len : 1024;
@@ -1304,13 +1409,27 @@ int web_add_image(int idx, const char *data, u32 len){
     else if(len >= 8 && d[0] == 0x89 && d[1] == 'P') ok = png_decode(d, len, &px, &w, &h);
     else if(len >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF) ok = jpeg_decode(d, len, &px, &w, &h);
     else if(len >= 2 && d[0] == 'B' && d[1] == 'M') ok = bmp_decode(d, len, &px, &w, &h);
-    else if(len >= 6 && !memcmp(d, "GIF8", 4)) ok = gif_decode(d, len, &px, &w, &h);
+    else if(len >= 6 && !memcmp(d, "GIF8", 4)) ok = gif_decode_all(d, len, &px, &w, &h, &animbuf, &nfr, &fdelays, &ftotal);
     else if(len >= 16 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "WEBP", 4)) ok = webp_decode(d, len, &px, &w, &h);
     if(ok != 0){ im->state = 2; return -1; }
-    if(img_bytes + w * h * 4 > IMG_BUDGET){ kfree(px); im->state = 2; return -1; }   /* the page has enough pictures */
-    if(im->pixels) kfree(im->pixels);
-    im->pixels = px; im->w = w; im->h = h; im->state = 1; im->ss = ss;
-    img_bytes += w * h * 4;
+    {
+        u64 bytes = animbuf ? (u64)nfr * w * h * 4 : (u64)w * h * 4;
+        if(img_bytes + bytes > IMG_BUDGET && animbuf && nfr > 1){
+            /* too much animation for this page's budget: keep frame 0, static */
+            u32 *one = kmalloc((u64)w * h * 4);
+            if(one){
+                memcpy(one, animbuf, (u64)w * h * 4);
+                kfree(animbuf); kfree(fdelays);
+                animbuf = NULL; fdelays = NULL; nfr = 0; ftotal = 0;
+                px = one; bytes = (u64)w * h * 4;
+            }
+        }
+        if(img_bytes + bytes > IMG_BUDGET){ kfree(px); kfree(fdelays); im->state = 2; return -1; }   /* px is animbuf when animated: freed once */
+        if(im->pixels) kfree(im->pixels);
+        im->pixels = px; im->w = w; im->h = h; im->state = 1; im->ss = ss;
+        im->anim = animbuf; im->fdelay = fdelays; im->nframes = nfr; im->ftotal = ftotal;
+        img_bytes += (u32)bytes;
+    }
     return 0;
 }
 

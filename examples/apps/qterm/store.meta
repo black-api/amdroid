@@ -1,0 +1,6 @@
+id=QTERM
+name=QTerminal
+category=Developer
+color=3A7CA5
+tagline=Real VT102 terminal emulation in Fuss
+about=QTerminal is a terminal emulator built on TERM.FAS, a Fuss port of QTermWidget's Konsole-derived VT102 core (converted by Porter): full escape parser, colors, alternate screen, scrollback and tabs. Commands run through the shell_run builtin (system permission) and their raw output drives the emulator.

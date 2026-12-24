@@ -26,6 +26,7 @@ int  tcp_send(int sock, const void *data, u32 len);
 int  tcp_recv(int sock, void *buf, u32 max, u32 timeout_ms);   /* bytes read, 0 at end of stream */
 u32  tcp_peer_ip(int sock);                       /* the other end's address (0 if unknown) */
 int  tcp_closed(int sock);                        /* 1 once the peer closed and all data was read */
+int  tcp_ready_mask(int sock);                    /* poll mask: 1=in 4=out 0x10=hup */
 void tcp_close(int sock);
 
 /* DNS and UDP */
@@ -35,7 +36,7 @@ u32  net_dns_auto(void);                         /* the one the network handed o
 u32  net_dns_chosen(void);                       /* the user's own choice; 0 = automatic */
 void net_dns_choose(u32 ip);                     /* 0 = automatic; kept in DNS.CFG */
 int  net_parse_ip(const char *s, u32 *ip);       /* "a.b.c.d" -> 0, anything else -1 */
-int  udp_bind(u16 port, void (*fn)(u32 src, u16 sport, const u8 *d, u32 n));
+int  udp_bind(u16 port, void (*fn)(u32 src, u16 sport, u16 dport, const u8 *d, u32 n));
 void udp_unbind(u16 port);
 int  udp_send(u32 ip, u16 dport, u16 sport, const void *data, u32 len);
 #endif

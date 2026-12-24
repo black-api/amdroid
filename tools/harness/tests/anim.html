@@ -1,0 +1,37 @@
+<!DOCTYPE html><html><head><style>
+body{margin:16px;font:15px sans-serif;background:#dfe3e8;color:#222}
+h3{margin:18px 0 6px}
+.stage{position:relative;height:120px;background:#fff}
+.za,.zb,.zc{position:absolute;width:180px;height:90px;top:15px;color:#fff;padding:8px}
+.za{left:20px;background:#e2543e;z-index:1}
+.zb{left:110px;background:#3b6ea5;z-index:3}
+.zc{left:200px;background:#4caf7d;z-index:2}
+.inset{width:380px;height:110px;background:#f5f5f5;border-radius:16px;box-shadow:inset 0 0 26px rgba(0,0,0,.55);padding:10px}
+.outset{width:380px;height:70px;background:#f5f5f5;border-radius:16px;box-shadow:0 0 26px rgba(0,0,0,.55);padding:10px;margin-top:14px}
+.bgimg{width:420px;height:130px;border-radius:26px;background-image:url(grad.jpg);background-size:cover;margin-top:14px}
+@keyframes pulse{
+  0%{background-color:#e2543e;transform:translateX(0px)}
+  50%{background-color:#3b6ea5;transform:translateX(36px)}
+  100%{background-color:#e2543e;transform:translateX(0px)}
+}
+.pulse{width:300px;height:64px;color:#fff;padding:10px;margin-top:14px;animation:pulse 3s linear infinite}
+.moved{width:180px;height:56px;background:#8e6cc8;color:#fff;padding:8px;transform:translate(48px, 12px)}
+.next{width:180px;height:40px;background:#aaa;color:#fff;padding:8px;margin-top:20px}
+.fadewrap{background:#3b6ea5;width:300px;height:70px;padding:8px;color:#fff}
+.half{background:#e2543e;opacity:.5;width:200px;height:44px;padding:6px}
+</style></head><body>
+<h3>z-index: green(3) over blue(2) over red(1) where they overlap</h3>
+<div class="stage"><div class="za">red z=1</div><div class="zb">blue z=3</div><div class="zc">green z=2</div></div>
+<h3>inset shadow (top) vs outset shadow (bottom)</h3>
+<div class="inset">inset 0 0 26px - dark inside the edges</div>
+<div class="outset">outset 0 0 26px - dark outside</div>
+<h3>background-image with border-radius 26px (corners clipped)</h3>
+<div class="bgimg"></div>
+<h3>@keyframes pulse (static render = about the 0% frame: red, unshifted)</h3>
+<div class="pulse">pulsing box</div>
+<h3>static transform translate(48px,12px), sibling below must NOT move</h3>
+<div class="moved">shifted</div>
+<div class="next">not shifted</div>
+<h3>opacity .5 red over blue</h3>
+<div class="fadewrap"><div class="half">half transparent</div></div>
+</body></html>

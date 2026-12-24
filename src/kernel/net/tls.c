@@ -20,7 +20,8 @@
 #include "tls_roots.inc"
 
 #define SOCKS      8                        /* the TCP layer's socket count */
-#define HANDSHAKE_TICKS 1500                /* 15 s (100 ticks a second) */
+#define HANDSHAKE_TICKS 4500                /* 45 s (100 ticks a second): a far server on lossy Wi-Fi
+                                             * needs more than 15 s of retransmits for the handshake flights */
 #define SESSIONS   8
 
 typedef struct {

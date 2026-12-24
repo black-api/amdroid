@@ -31,9 +31,10 @@ static u64 ck_days(int y, int m, int d){          /* days since 1970-01-01 (civi
     return (u64)(i64)(era * 146097 + doe - 719468);
 }
 static u64 ck_now(void){
-    rtc_time_t t;
-    rtc_read(&t);
-    return ck_days(t.year, t.month, t.day) * 86400 + (u64)t.hour * 3600 + (u64)t.min * 60 + t.sec;
+    /* cookie expiries are GMT dates from the server: compare against the real (SNTP-corrected)
+     * time, not the BIOS clock -- a wrong BIOS date would expire every cookie at once */
+    i64 u = clock_now_unix();
+    return u < 0 ? 0 : (u64)u;
 }
 static int ck_lower(int c){ return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 static int ck_ieq(const char *a, u32 n, const char *lit){

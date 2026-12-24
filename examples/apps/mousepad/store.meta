@@ -1,0 +1,6 @@
+id=MOUSEPAD
+name=Mousepad
+category=Creative
+color=5A6B84
+tagline=Real editor: SrcView widget + GUI parts in Fuss
+about=Mousepad rebuilt as a native Am-Droid editor: SrcView text widget (buffer, undo, search) with menubar, toolbar, file dialogs, find/replace and preferences - all Fuss lib parts, converted by Porter.

@@ -1,0 +1,123 @@
+# AW Demo - a music player screen laid out with AW (Any Widget), under a
+# ui.* appbar: the two GUIs share the frame, AW in the rect below the bar.
+#
+# With ui.* you draw widgets in cursor order every frame. With AW you make
+# the layout once, here in code, as a tree of nodes:
+#
+#     root (column)
+#     +-- card
+#     |   +-- song (label)
+#     |   +-- controls (row: Play / Stop / Next / Like chip)
+#     |   +-- progress bar
+#     |   +-- volume row (label + slider with weight 1)
+#     |   +-- loop row (label, toggle, check)
+#     +-- a weighted spacer, then a centered hint pinned to the bottom
+#
+# aw_show_at(root, ...) lays the tree out in its rect (padding, gaps, flex
+# weights, alignment), draws it and handles the pointer. Afterwards
+# aw_clicked(node) and aw_value(node) tell you what happened.
+# The appbar back button (or Esc / Q) leaves.
+
+playing = false
+prog = 20
+song_i = 0
+songs = ["Morning Miles - The Night Bus Band", "Night Bus - The Night Bus Band", "Paper Sun - Low Orbit", "Second Breakfast - Glass Fields"]
+beep = snd_make(11)
+
+# ---- make the layout (once) ----
+root = aw_col()
+aw_gap(root, 10)
+
+card = aw_card()
+aw_gap(card, 10)
+song = aw_label(songs[song_i])
+aw_add(card, song)
+
+controls = aw_row()
+play = aw_button("play", "Play", 0)
+stop = aw_button("stop", "Stop", 1)
+nextb = aw_button("next", "Next", 2)
+likechip = aw_chip("like", "Like", 0)
+delb = aw_button("del", "Delete", 3)
+aw_add(controls, play)
+aw_add(controls, stop)
+aw_add(controls, nextb)
+aw_add(controls, likechip)
+aw_add(controls, delb)
+aw_add(card, controls)
+
+bar = aw_progress("Progress", prog)
+aw_add(card, bar)
+
+volrow = aw_row()
+aw_add(volrow, aw_label("Volume", 1))
+volslider = aw_slider("vol", 0, 100, 65)
+aw_weight(volslider, 1)
+aw_add(volrow, volslider)
+aw_add(card, volrow)
+
+looprow = aw_row()
+aw_add(looprow, aw_label("Loop", 1))
+looptog = aw_toggle("loop", 0)
+aw_add(looprow, looptog)
+aw_add(looprow, aw_space(12))
+aw_add(looprow, aw_check("dl", 1, "Downloaded"))
+aw_add(card, looprow)
+
+aw_add(root, card)
+
+# a weighted spacer takes whatever space is left, so the hint sits at the bottom
+aw_add(root, aw_weight(aw_space(1), 1))
+hint = aw_label("Esc leaves - this whole screen is one layout tree", 1)
+aw_align(hint, 1)
+aw_add(root, hint)
+
+# ---- show it, every frame ----
+running = true
+none = 0 - 1
+while running {
+    ui_begin()
+    if ui_appbar("Now Playing") == 1 { running = false }
+    ui_end()
+    aw_show_at(root, 0, 60, fb_width(), fb_height() - 60)
+
+    # a system-level action asks through the OS dialog, drawn by the shell
+    # over a frozen screen — the app cannot fake the prompt. Needs the
+    # "system" permission in app.manifest.
+    if aw_clicked(delb) {
+        if aw_sysdialog("Delete song?", "Remove " + songs[song_i] + " from this device?", "Delete", "Cancel") == 1 {
+            aw_text(song, "(deleted)")
+            playing = false
+            prog = 0
+            aw_set(bar, prog)
+        }
+    }
+    if aw_clicked(play) { playing = true }
+    if aw_clicked(stop) { playing = false }
+    if aw_clicked(nextb) {
+        song_i = song_i + 1
+        if song_i >= 4 { song_i = 0 }
+        aw_text(song, songs[song_i])
+        prog = 0
+        aw_set(bar, prog)
+        snd_play(beep, 1, 0, 1)
+    }
+
+    if playing {
+        prog = prog + 0.3
+        if prog > 100 {
+            if aw_value(looptog) { prog = 0 }
+            if not aw_value(looptog) { prog = 100 }
+        }
+        aw_set(bar, prog)
+    }
+
+    fb_present()
+
+    k = poll_key()
+    while k != none {
+        if k == 27 or k == 113 or k == 81 { running = false }
+        k = poll_key()
+    }
+    sleep_ms(16)
+}

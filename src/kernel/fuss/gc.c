@@ -7,6 +7,7 @@
  * Interior pointers count, so a pointer into the middle of a string is safe. */
 #include "fuss_int.h"
 #include "amdroid/heap.h"
+#include "amdroid/serial.h"
 #include <string.h>
 
 #define FZ_ARENA_BYTES (16u << 20)
@@ -22,6 +23,9 @@ static u32 arena_want;           /* 0: the default size; a windowed program asks
 
 static Blk **blkindex;          /* all blocks, in address order (collection only) */
 static size_t nblk;
+static size_t blkcap;           /* entries blkindex holds; grow-only: reallocating it exact-size every
+                                   collection needs a fresh contiguous heap block each time the arena
+                                   fragments, which fails (and kills the program) once the heap is full */
 static Blk **mstack;            /* mark stack */
 static size_t nmstack, capmstack;
 
@@ -38,6 +42,27 @@ static void arena_init(void){
         want /= 2;
     }
     if(!mem) fz_die("out of memory (interpreter arena)");
+    {   /* say what we got: the halving above can land far below the ask */
+        char num[16]; int nn = 0; u32 v = arena_want;
+        char rev[16]; int nr = 0;
+        if(!v) rev[nr++] = '0';
+        while(v){ rev[nr++] = (char)('0' + v % 10); v /= 10; }
+        while(nr) num[nn++] = rev[--nr];
+        num[nn] = 0;
+        const char *msg = "[fuss] arena ask=";
+        while(*msg) serial_putc(*msg++);
+        for(int i = 0; num[i]; i++) serial_putc(num[i]);
+        msg = " got=";
+        while(*msg) serial_putc(*msg++);
+        v = want; nn = 0;
+        if(!v) rev[nr++] = '0';
+        while(v){ rev[nr++] = (char)('0' + v % 10); v /= 10; }
+        while(nr) num[nn++] = rev[--nr];
+        num[nn] = 0;
+        for(int i = 0; num[i]; i++) serial_putc(num[i]);
+        msg = " bytes\n";
+        while(*msg) serial_putc(*msg++);
+    }
     arena_mem = mem;
     arena_lo = (unsigned char*)(((unsigned long)mem + 15) & ~15ul);
     arena_hi = arena_lo + want;
@@ -46,6 +71,12 @@ static void arena_init(void){
     b->flags = 0;
     b->next = NULL;
     freelist = b;
+    /* Preallocate the GC index while the heap is still empty: growing it later,
+     * mid-collection under heap pressure, is how programs died with
+     * "out of memory (gc index)". Best effort — growth still works without it. */
+    blkcap = 0;
+    blkindex = kmalloc(65536 * sizeof(Blk*));
+    if(blkindex) blkcap = 65536;
 }
 
 static void *try_alloc(size_t n){
@@ -73,6 +104,13 @@ static void *try_alloc(size_t n){
     return NULL;
 }
 
+/* The size the arena should grow to on first use (run.c sets it from the
+ * Settings arena size for plain fuss_run_file runs, which otherwise fall
+ * back to the 16 MiB default; windowed tasks set it per-state instead). */
+void fz_gc_arena_want(u32 want){
+    if(!arena_lo) arena_want = want;
+}
+
 /* Allocates zeroed memory for a runtime value. Collects garbage when full. */
 void *fz_alloc(size_t n){
     if(!arena_lo) arena_init();
@@ -80,7 +118,7 @@ void *fz_alloc(size_t n){
     if(p) return p;
     fz_gc_collect();
     p = try_alloc(n);
-    if(!p) fz_die("out of memory (%u bytes needed)", (unsigned)n);
+    if(!p) fz_die("out of memory (%u bytes needed, arena %u KiB)", (unsigned)n, (unsigned)((arena_hi - arena_lo) >> 10));
     return p;
 }
 
@@ -105,8 +143,14 @@ char *fz_strdup(const char *s){ return fz_strndup(s, (size_t)-1 >> 1); }
 void fz_gc_begin(void){
     size_t n = 0;
     for(Blk *b = (Blk*)arena_lo; (unsigned char*)b < arena_hi; b = (Blk*)((unsigned char*)(b + 1) + b->size)) n++;
-    blkindex = krealloc(blkindex, n * sizeof(Blk*));
-    if(!blkindex) fz_die("out of memory (gc index)");
+    if(n > blkcap){                                /* grow (doubling), never shrink */
+        size_t need = blkcap ? blkcap * 2 : 1024;
+        while(need < n) need *= 2;
+        Blk **nb = krealloc(blkindex, need * sizeof(Blk*));
+        if(nb){ blkindex = nb; blkcap = need; }
+        else if((nb = krealloc(blkindex, n * sizeof(Blk*))) != NULL){ blkindex = nb; blkcap = n; }
+        else fz_die("out of memory (gc index)");
+    }
     nblk = 0;
     for(Blk *b = (Blk*)arena_lo; (unsigned char*)b < arena_hi; b = (Blk*)((unsigned char*)(b + 1) + b->size))
         blkindex[nblk++] = b;
@@ -179,11 +223,11 @@ void fz_gc_sweep(void){
 void fz_gc_swap(fz_state_t *st, int save){
     if(save){
         st->arena_mem = arena_mem; st->arena_lo = arena_lo; st->arena_hi = arena_hi;
-        st->freelist = freelist; st->blkindex = blkindex; st->nblk = nblk;
+        st->freelist = freelist; st->blkindex = blkindex; st->nblk = nblk; st->blkcap = blkcap;
         st->mstack = mstack; st->nmstack = nmstack; st->capmstack = capmstack; st->arena_want = arena_want;
     } else {
         arena_mem = st->arena_mem; arena_lo = st->arena_lo; arena_hi = st->arena_hi;
-        freelist = st->freelist; blkindex = st->blkindex; nblk = st->nblk;
+        freelist = st->freelist; blkindex = st->blkindex; nblk = st->nblk; blkcap = st->blkcap;
         mstack = st->mstack; nmstack = st->nmstack; capmstack = st->capmstack; arena_want = st->arena_want;
     }
 }
@@ -194,5 +238,5 @@ void fz_gc_release(fz_state_t *st){
     if(st->mstack) kfree(st->mstack);
     st->arena_mem = st->arena_lo = st->arena_hi = 0;
     st->freelist = st->blkindex = st->mstack = 0;
-    st->nblk = st->nmstack = st->capmstack = 0;
+    st->nblk = st->blkcap = st->nmstack = st->capmstack = 0;
 }

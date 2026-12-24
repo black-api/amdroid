@@ -162,6 +162,7 @@ static int dac_gain_db = -24;
 /* Opens the way to an output pin: power, 48 kHz 16-bit stereo on the converter, DAC amp at the safe
  * default, the pin amp at 0 dB, and the pin as an output with EAPD on. */
 static void program_output(int dac, int pin){
+    if(afg_nid >= 0) send(cmd12(afg_nid, 0x705, 0));              /* function group powered up (it may have slept since init) */
     send(cmd12(dac, 0x705, 0));                                   /* powered up */
     send(cmd12(pin, 0x705, 0));
     send(cmd4(dac, 0x2, 0x0011));                                 /* 48 kHz, 16-bit, 2 channels */
@@ -185,6 +186,18 @@ static void program_output(int dac, int pin){
      * else it is driven as a headphone output, which produces a thin squeaky/futtering tone.
      * EAPD is a different verb (0x70c), not a pin-control bit. */
     send(cmd12(pin, 0x707, out_best.dev == 2 ? 0xC0 : 0x40));
+    /* IDT 92HD93 (the E6430's codec): the verbs Linux's sigmatel driver sends for this family,
+     * none of which we sent -- the AFG EAPD bit2 puts the integrated BTL amp under power-state
+     * control ("power state controls amps"), the per-pin EAPD verb enables this output's EAPD,
+     * and the AnaPort power-map (bit set = port powered down) explicitly powers every port.
+     * Without them the speaker stage can stay asleep after the codec idles: the first tone
+     * after boot came out silent, the next ones audible. Gated on the codec vendor so other
+     * codecs (and QEMU's) are untouched. */
+    if(afg_nid >= 0 && (get_param(0, 0x00) >> 16) == 0x111d){
+        send(cmd12(afg_nid, 0x70c, 1 << 2));                      /* SET_EAPD: power state controls amps */
+        send(cmd12(pin, 0x70c, 0x02));                            /* this pin's EAPD on */
+        send(cmd12(afg_nid, 0x7ec, 0));                           /* power-map: every port powered */
+    }
 }
 
 /* Sets the DAC amplifier gain in dB (pin amp stays at 0 dB), for the shell's `hda gain` sweep. */
@@ -406,6 +419,9 @@ int hda_play_tone(int hz, int ms){
         bdl[b*4 + 2] = BUF_BYTES;
         bdl[b*4 + 3] = 0;
     }
+    /* fresh power/amps/EAPD for every tone, exactly like a stream start: the codec may have
+     * slept since init, and a tone that finds it asleep is silent (the first `hda out`) */
+    if(dac_nid >= 0 && pin_nid >= 0) program_output(dac_nid, pin_nid);
     u32 sd = SD_BASE + (u32)stream_index * SD_SIZE;
     /* stop, reset the stream */
     wr8(sd + SDCTL, 0);
@@ -468,6 +484,10 @@ static u32 stream_sd(void){ return SD_BASE + (u32)stream_index * SD_SIZE; }
 
 int hda_stream_start(void){
     if(!ready && hda_init() != 0) return -1;
+    /* the same output programming the Settings test tone uses (DAC at the stored gain, pin at
+     * 0 dB, right EAPD forms): a stream must never play through whatever gains an earlier test
+     * left behind, which is exactly how the tone stayed clean while streams glitched */
+    if(dac_nid >= 0 && pin_nid >= 0) program_output(dac_nid, pin_nid);
     for(int i = 0; i < RING_PAGES; i++){
         if(!ring[i]){ ring[i] = pmm_alloc_page(); if(!ring[i]) return -1; }
         memset(ring[i], 0, BUF_BYTES);

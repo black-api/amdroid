@@ -43,6 +43,8 @@ int fz_truthy(Val v){
     switch(v.t){
         case V_STR: return v.s[0] && strcmp(v.s, "false") != 0 && strcmp(v.s, "0") != 0;
         case V_ARR: return v.a->len > 0;
+        case V_BYTES: return v.by->len > 0;
+        case V_DICT: return v.d->n > 0;
         case V_STRUCT: return 1;
         default: return v.n != 0;
     }
@@ -56,6 +58,8 @@ double fz_numof(Val v){
     }
     if(v.t == V_STRUCT) fz_die("a struct is not a number");
     if(v.t == V_ARR) fz_die("an array is not a number");
+    if(v.t == V_BYTES) fz_die("a bytes value is not a number");
+    if(v.t == V_DICT) fz_die("a dict is not a number");
     return v.n;
 }
 
@@ -77,6 +81,25 @@ void fz_emit(Sb *sb, Val v, int depth){
                 fz_emit(sb, v.a->items[i], depth + 1);
             }
             fz_sb_addc(sb, ']');
+            break;
+        case V_BYTES:
+            fz_sb_addc(sb, '[');
+            for(int i = 0; i < v.by->len; i++){
+                if(i) fz_sb_adds(sb, ", ");
+                int n = kfmt_double(nb, sizeof nb, (double)v.by->data[i]);
+                fz_sb_addn(sb, nb, n);
+            }
+            fz_sb_addc(sb, ']');
+            break;
+        case V_DICT:
+            fz_sb_addc(sb, '{');
+            for(int i = 0; i < v.d->n; i++){
+                if(i) fz_sb_adds(sb, ", ");
+                fz_sb_adds(sb, v.d->keys[i]);
+                fz_sb_adds(sb, ": ");
+                fz_emit(sb, v.d->vals[i], depth + 1);
+            }
+            fz_sb_addc(sb, '}');
             break;
         case V_STRUCT:
             fz_sb_adds(sb, v.o->type);
@@ -100,6 +123,14 @@ char *fz_tostr(Val v){
 
 /* ---------- operators ---------- */
 static int cmp3(Val a, Val b){
+    if(a.t == V_DICT || b.t == V_DICT){
+        if(a.d == b.d) return 0;
+        return ((char*)a.d < (char*)b.d) ? -1 : 1;
+    }
+    if(a.t == V_BYTES || b.t == V_BYTES){
+        if(a.by == b.by) return 0;
+        return ((char*)a.by < (char*)b.by) ? -1 : 1;
+    }
     if(a.t == V_ARR || b.t == V_ARR){
         if(a.a == b.a) return 0;
         return ((char*)a.a < (char*)b.a) ? -1 : 1;
@@ -116,10 +147,15 @@ static int cmp3(Val a, Val b){
 }
 
 static Val concat2(const char *x, const char *y){
-    Sb sb = { NULL, 0, 0 };
-    fz_sb_adds(&sb, x);
-    fz_sb_adds(&sb, y);
-    return fz_strv(fz_sb_done(&sb));
+    /* one exact-size allocation (fz_alloc zeroes it, so the terminator is
+     * free): building through Sb instead allocated doubling buffers per
+     * append, and in a s = s + "x" loop that garbage churn plus the GC
+     * collections it triggers dominated (20k appends took ~13 s) */
+    size_t lx = strlen(x), ly = strlen(y);
+    char *s = fz_alloc(lx + ly + 1);
+    memcpy(s, x, lx);
+    memcpy(s + lx, y, ly);
+    return fz_strv(s);
 }
 
 static Val binop(int op, Val a, Val b){
@@ -149,7 +185,62 @@ static Val binop(int op, Val a, Val b){
 }
 
 /* ---------- indexing, fields ---------- */
+/* Dicts are hash-indexed (FNV-1a buckets chaining slot indices through
+ * d->next) over insertion-ordered keys/vals arrays, so keys() order and
+ * overwrite-in-place semantics are unchanged but lookups are O(1)-ish
+ * instead of the old linear scan (100k inserts took ~22s on the host). */
+static unsigned dict_hash(const char *k){
+    unsigned h = 2166136261u;
+    while(*k){ h ^= (unsigned char)*k++; h *= 16777619u; }
+    return h;
+}
+int fz_dict_find(Dict *d, const char *key){
+    if(!d->buckets){
+        for(int i = 0; i < d->n; i++) if(!strcmp(d->keys[i], key)) return i;
+        return -1;
+    }
+    for(int i = d->buckets[dict_hash(key) % (unsigned)d->nbuckets] - 1; i >= 0; i = d->next[i])
+        if(!strcmp(d->keys[i], key)) return i;
+    return -1;
+}
+static void dict_rehash(Dict *d){
+    int nb = d->nbuckets ? d->nbuckets * 2 : 64;
+    d->buckets = fz_alloc(sizeof(int) * (size_t)nb);   /* zeroed: empty slot = 0 */
+    d->nbuckets = nb;
+    for(int i = 0; i < d->n; i++){
+        unsigned h = dict_hash(d->keys[i]) % (unsigned)nb;
+        d->next[i] = d->buckets[h] - 1;
+        d->buckets[h] = i + 1;
+    }
+}
+static void dict_set(Val dv, const char *key, Val v){
+    Dict *d = dv.d;
+    int i = fz_dict_find(d, key);
+    if(i >= 0){ d->vals[i] = v; return; }
+    if(d->n == d->cap){
+        d->cap = d->cap ? d->cap * 2 : 4;
+        d->keys = fz_realloc_copy((void*)d->keys, sizeof(char*) * (size_t)d->n, sizeof(char*) * (size_t)d->cap);
+        d->vals = fz_realloc_copy(d->vals, sizeof(Val) * (size_t)d->n, sizeof(Val) * (size_t)d->cap);
+        d->next = fz_realloc_copy(d->next, sizeof(int) * (size_t)d->n, sizeof(int) * (size_t)d->cap);
+    }
+    if(!d->buckets || (d->n + 1) * 2 > d->nbuckets) dict_rehash(d);
+    unsigned h = dict_hash(key) % (unsigned)d->nbuckets;
+    d->keys[d->n] = fz_strdup(key);
+    d->vals[d->n] = v;
+    d->next[d->n] = d->buckets[h] - 1;
+    d->buckets[h] = d->n + 1;
+    d->n++;
+}
+static Val dict_get(Val dv, const char *key){
+    int i = fz_dict_find(dv.d, key);
+    if(i < 0) fz_die("dict has no key '%s'", key);
+    return dv.d->vals[i];
+}
 static Val index_get(Val o, Val i){
+    if(o.t == V_DICT){
+        if(i.t != V_STR) fz_die("dict key must be a string");
+        return dict_get(o, i.s);
+    }
     int idx = (int)fz_numof(i);
     if(o.t == V_ARR){
         if(idx < 0 || idx >= o.a->len) fz_die("array index out of bounds");
@@ -161,13 +252,35 @@ static Val index_get(Val o, Val i){
         char b[2] = { o.s[idx], 0 };
         return fz_strv(fz_strdup(b));
     }
-    fz_die("only arrays and strings can be indexed");
+    if(o.t == V_BYTES){
+        if(idx < 0 || idx >= o.by->len) fz_die("bytes index out of bounds");
+        return fz_num(o.by->data[idx]);
+    }
+    fz_die("only arrays, strings, bytes and dicts can be indexed");
     return fz_num(0);
 }
 
 static void index_set(Val o, Val i, Val v){
+    if(o.t == V_DICT){
+        if(i.t != V_STR) fz_die("dict key must be a string");
+        dict_set(o, i.s, v);
+        return;
+    }
     int idx = (int)fz_numof(i);
-    if(o.t != V_ARR) fz_die("only arrays can be index-assigned");
+    if(o.t == V_BYTES){
+        if(idx < 0 || idx >= o.by->len) fz_die("bytes index out of bounds");
+        o.by->data[idx] = (unsigned char)(int)fz_numof(v);
+        return;
+    }
+    if(o.t == V_STR){
+        int slen = (int)strlen(o.s);
+        if(idx < 0 || idx >= slen) fz_die("string index out of bounds");
+        char nc = v.t == V_STR ? (v.s[0] ? v.s[0] : 0) : (char)(int)fz_numof(v);
+        if(!nc) fz_die("string index assignment needs a character");
+        ((char*)o.s)[idx] = nc;   /* arena strings are mutable */
+        return;
+    }
+    if(o.t != V_ARR) fz_die("only arrays and bytes can be index-assigned");
     if(idx < 0 || idx >= o.a->len) fz_die("array index out of bounds (use push() to grow)");
     o.a->items[idx] = v;
 }
@@ -244,7 +357,7 @@ void fz_eval_reset(void){ fz_sp = 0; fz_depth = 0; }
 
 /* Calls a user function. Arguments are evaluated in the caller's frame and
    stored in the first slots of the new frame (parameters come first). */
-static Val call_user(Node *call, Node *fn, Val *loc){
+static Val call_user_ex(Node *call, Node *fn, Val *loc, Val first, int has_first){
     int nl = fn->nlocals > 0 ? fn->nlocals : 1;
     if(fz_depth >= fz_max_depth) fz_die("recursion too deep (more than %d calls)", fz_max_depth);
     if(fz_sp + nl > fz_stack_cap) fz_die("out of value stack");
@@ -253,13 +366,30 @@ static Val call_user(Node *call, Node *fn, Val *loc){
     fz_sp += nl;
     fz_depth++;
     for(int j = 0; j < nl; j++) frame[j] = fz_num(0);
+    int slot = 0;
+    if(has_first) frame[slot++] = first;
     for(int i = 0; i < call->nkids; i++)
-        frame[i] = fz_eval_node(call->kids[i], loc);
+        frame[slot++] = fz_eval_node(call->kids[i], loc);
     int c = exec(fn->l, frame);
     fz_sp -= nl;
     fz_depth--;
     if(c == X_RET) return fz_retval;
     return fz_num(0);
+}
+static Val call_user(Node *call, Node *fn, Val *loc){
+    return call_user_ex(call, fn, loc, fz_num(0), 0);
+}
+static const char *type_name(Val v){
+    switch(v.t){
+        case V_NUM: return "num";
+        case V_STR: return "str";
+        case V_BOOL: return "bool";
+        case V_ARR: return "arr";
+        case V_STRUCT: return v.o->type;
+        case V_BYTES: return "bytes";
+        case V_DICT: return "dict";
+        default: return "num";
+    }
 }
 
 static Val fz_eval_node(Node *n, Val *loc);
@@ -314,6 +444,10 @@ static Val fz_eval_node(Node *n, Val *loc){
             if(n->op == OP_NEG) return fz_num(-fz_numval(a));
             return fz_bool(!fz_truthy(a));
         }
+        case N_TERNARY: {
+            Val c = fz_eval_node(n->l, loc);
+            return fz_eval_node(fz_truthy(c) ? n->r : n->els, loc);
+        }
         case N_ARRAYLIT: {
             Arr *a = fz_arr_new();
             for(int i = 0; i < n->nkids; i++){
@@ -353,6 +487,51 @@ static Val fz_eval_node(Node *n, Val *loc){
             }
             return call_user(n, n->fn, loc);
         }
+        case N_METHOD: {
+            /* dispatch on receiver type name to fn <Type>_<method>(recv, args...) */
+            Val recv = fz_eval_node(n->l, loc);
+            const char *tn = type_name(recv);
+            char fname[128];
+            int m = 0;
+            for(const char *p = tn; *p && m < 100; p++) fname[m++] = *p;
+            fname[m++] = '_';
+            for(const char *p = n->sval; *p && m < 126; p++) fname[m++] = *p;
+            fname[m] = 0;
+            Node *fn = fz_fn_find(fname);
+            if(!fn) fz_die("no method '%s' on type '%s'", n->sval, tn);
+            if(fn->nparams != n->nkids + 1)
+                fz_die("function '%s' takes %d argument(s), got %d", fname, fn->nparams, n->nkids + 1);
+            return call_user_ex(n, fn, loc, recv, 1);
+        }
+        case N_DICTLIT: {
+            Dict *d = fz_alloc(sizeof(Dict));
+            Val dv = fz_dictv(d);
+            for(int i = 0; i + 1 < n->nkids; i += 2){
+                Val k = fz_eval_node(n->kids[i], loc);
+                if(k.t != V_STR) fz_die("dict key must be a string");
+                Val v = fz_eval_node(n->kids[i + 1], loc);
+                dict_set(dv, k.s, v);
+            }
+            return dv;
+        }
+        case N_ASSIGN: {   /* assignment as an expression (++ in expressions) */
+            Val v = fz_eval_node(n->l, loc);
+            var_set(n, loc, v);
+            return v;
+        }
+        case N_SETINDEX: {
+            Val o = fz_eval_node(n->l, loc);
+            Val i = fz_eval_node(n->r, loc);
+            Val v = fz_eval_node(n->els, loc);
+            index_set(o, i, v);
+            return v;
+        }
+        case N_SETFIELD: {
+            Val o = fz_eval_node(n->l, loc);
+            Val v = fz_eval_node(n->r, loc);
+            field_set(o, n->sval, v);
+            return v;
+        }
         default:
             fz_die("internal: bad expression");
     }
@@ -378,6 +557,8 @@ static int exec(Node *n, Val *loc){
         case N_EXPRSTMT:
             if(n->l) (void)fz_eval_node(n->l, loc);
             return X_NORMAL;
+        case N_GLOBAL:
+            return X_NORMAL;   /* scope declaration only */
         case N_ASSIGN: {
             Val v = EVAL(n->l, loc);
             var_set(n, loc, v);
@@ -403,6 +584,40 @@ static int exec(Node *n, Val *loc){
             Val c = EVAL(n->l, loc);
             if(fz_truthy(c)) return exec(n->r, loc);
             if(n->els) return exec(n->els, loc);
+            return X_NORMAL;
+        }
+        case N_SWITCH: {
+            Val v = EVAL(n->l, loc);
+            for(int i = 0; i < n->nkids; i++){
+                Node *c = n->kids[i];
+                int match;
+                if(c->bval){
+                    match = 1;
+                    /* default only reaches here if no earlier case matched:
+                       earlier cases were already checked in order, but a
+                       later case could still match — handled by scanning
+                       non-default cases first below. To keep simple source
+                       order semantics, treat default as last-resort. */
+                    continue;
+                }
+                Val cv = fz_eval_node(c->l, loc);
+                match = (cmp3(v, cv) == 0);
+                if(match){
+                    int r = exec(c->r, loc);
+                    if(r == X_RET) return r;
+                    if(r == X_CONT) return r;
+                    return X_NORMAL;   /* case body ran; break/normal ends switch */
+                }
+            }
+            for(int i = 0; i < n->nkids; i++){
+                Node *c = n->kids[i];
+                if(c->bval){
+                    int r = exec(c->r, loc);
+                    if(r == X_RET) return r;
+                    if(r == X_CONT) return r;
+                    return X_NORMAL;
+                }
+            }
             return X_NORMAL;
         }
         case N_WHILE:

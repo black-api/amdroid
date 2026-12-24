@@ -1,0 +1,6 @@
+id=BENDER
+name=Bender
+category=Developer
+color=E87D0D
+tagline=Model. Sculpt. Animate. Render. In real 3D.
+about=Needs Am-Droid 1.6+ (OS 0.1.6): the m3d_tri/m3d_seg triangle renderer and the mesh file loader (.obj Wavefront, .glb/.gltf glTF 2.0, .fbx ASCII and binary) that this build carries. Bender is a 3D creation suite that runs as a normal .adp app: Modeling workspace (add cube/sphere/cylinder/cone/torus/plane, transform steppers, colours, load meshes from the disk root, save the selected object back out as .OBJ), Sculpting (inflate/deflate/smooth brush dragged in the viewport), Animation (120-frame timeline, key ROT Z and LOC Y, interpolation, play/pause and click-to-seek), Rendering (clean full-window view, saves RENDER.PPM), Compositing (exposure and vignette over the 3D view) and Video Editing (sequencer strips cut from the animation timeline). Sample meshes CUBE.OBJ, CUBE.GLB and CUBE.FBX ship inside the package to try the three loaders. Drag in the viewport to orbit, wheel or +/- to zoom, keys 1-6 switch workspace, Space plays the timeline.

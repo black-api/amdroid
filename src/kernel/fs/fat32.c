@@ -698,6 +698,101 @@ int fat32_write_file(const char *name, const void *data, u32 size){
     return write_entry(data, size, n83);
 }
 
+/* ---- streaming writer (root 8.3 file, sequential chunks) ---- */
+static int writer_grow(fat32_writer_t *w){
+    u32 nc = 0;
+    if(fat_alloc_chain(1, &nc) != 0) return -1;
+    if(w->last){
+        if(fat_set(w->last, nc) != 0){ fat_free_chain(nc); return -1; }
+    } else w->first = nc;
+    w->last = nc;
+    w->cur = nc;
+    return 0;
+}
+
+int fat32_writer_open(const char *name, u32 hint_bytes, fat32_writer_t *w){
+    memset(w, 0, sizeof *w);
+    if(to_83(name, w->n83) != 0) return -1;
+    if(dir_scan(w->n83) != 0) return -1;
+    if(dir_has_found){
+        if(read_sector(dir_found.lba) != 0) return -1;
+        u8 *e = sector_buf + dir_found.off;
+        w->old_first = (*(u16*)(e + 26)) | ((u32)(*(u16*)(e + 20)) << 16);
+        w->dir_lba = dir_found.lba; w->dir_off = dir_found.off;
+    } else {
+        if(!dir_has_free) return -1;
+        w->dir_lba = dir_free.lba; w->dir_off = dir_free.off;
+    }
+    w->csize = sectors_per_cluster * 512;
+    w->cbuf = kmalloc(w->csize);
+    if(!w->cbuf) return -1;
+    memset(w->cbuf, 0, w->csize);
+    if(hint_bytes){
+        u32 ncl = (hint_bytes + w->csize - 1) / w->csize;
+        if(fat_alloc_chain(ncl, &w->first) != 0){ kfree(w->cbuf); w->cbuf = 0; return -1; }
+        w->cur = w->first;
+        for(u32 c = w->first;;){
+            u32 nxt = fat_get(c);
+            if(nxt >= 0x0FFFFFF8u){ w->last = c; break; }
+            c = nxt;
+        }
+    }
+    w->good = 1;
+    return 0;
+}
+
+int fat32_writer_write(fat32_writer_t *w, const void *data, u32 len){
+    if(!w->good) return -1;
+    const u8 *src = data;
+    while(len){
+        if(!w->cur && writer_grow(w) != 0){ w->good = 0; return -1; }
+        u32 take = w->csize - w->in_cluster;
+        if(take > len) take = len;
+        memcpy(w->cbuf + w->in_cluster, src, take);
+        w->in_cluster += take; w->written += take;
+        src += take; len -= take;
+        if(w->in_cluster == w->csize){
+            if(write_cluster(w->cur, w->cbuf) != 0){ w->good = 0; return -1; }
+            memset(w->cbuf, 0, w->csize);
+            w->in_cluster = 0;
+            u32 nxt = fat_get(w->cur);
+            w->cur = nxt >= 0x0FFFFFF8u ? 0 : nxt;
+        }
+    }
+    return 0;
+}
+
+int fat32_writer_close(fat32_writer_t *w, int keep){
+    int rc = 0;
+    if(keep && w->good && w->in_cluster){
+        if(!w->cur && writer_grow(w) != 0) w->good = 0;
+        else if(write_cluster(w->cur, w->cbuf) != 0) w->good = 0;
+    }
+    if(w->cbuf){ kfree(w->cbuf); w->cbuf = 0; }
+    if(!keep || !w->good){
+        if(w->first) fat_free_chain(w->first);
+        w->first = w->last = w->cur = 0;
+        return w->good ? 0 : -1;
+    }
+    vol_flush();
+    struct dirloc loc = { w->dir_lba, w->dir_off };
+    u8 e[32];
+    memset(e, 0, 32);
+    memcpy(e, w->n83, 11);
+    e[11] = 0x20;
+    *(u16*)(e + 20) = (u16)(w->first >> 16);
+    *(u16*)(e + 26) = (u16)(w->first & 0xFFFF);
+    *(u32*)(e + 28) = w->written;
+    if(dir_entry_write(&loc, e) != 0){ rc = -1; }
+    else {
+        if(w->old_first) fat_free_chain(w->old_first);
+        fsinfo_invalidate();
+    }
+    if(rc && w->first) fat_free_chain(w->first);
+    vol_flush();
+    return rc;
+}
+
 static int delete_entry(void){
     if(!dir_has_found) return -1;
     if(read_sector(dir_found.lba) != 0) return -1;
@@ -894,6 +989,80 @@ int fat32_delete_path(const char *path){
     if(resolve_parent(path, &dir, leaf) != 0) return -1;
     if(dir_scan_in(dir, leaf) != 0 || !dir_has_found) return -1;
     return delete_entry();
+}
+
+/* Renames a file or folder: only the directory entry's 11 name bytes change (one sector
+ * write, so a crash leaves the old name or the new one, never a broken entry). */
+int fat32_rename_path(const char *path, const char *new_name){
+    if(read_only || !mounted) return -1;
+    u32 dir; u8 leaf[11], want[11];
+    if(resolve_parent(path, &dir, leaf) != 0) return -1;
+    if(comp_to_83(new_name, strlen(new_name), want) != 0) return -1;
+    if(dir_scan_in(dir, leaf) != 0 || !dir_has_found) return -1;
+    struct dirloc loc = dir_found;
+    if(dir_scan_in(dir, want) != 0 || dir_has_found) return -1;      /* the new name is taken */
+    if(read_sector(loc.lba) != 0) return -1;
+    memcpy(wbuf, sector_buf, 512);
+    memcpy(wbuf + loc.off, want, 11);
+    if(write_sector(loc.lba, wbuf) != 0) return -1;
+    vol_flush();
+    return 0;
+}
+
+u32 fat32_free_bytes(void){
+    if(!mounted) return 0;
+    u32 free_cl = 0;
+    for(u32 c = 2; c < total_clusters + 2; c++) if(fat_get(c) == 0) free_cl++;
+    return free_cl * sectors_per_cluster * 512u;
+}
+
+u32 fat32_total_bytes(void){
+    if(!mounted || !sectors_per_cluster) return 0;
+    return total_clusters * sectors_per_cluster * 512u;
+}
+
+u32 fat32_cluster_bytes(void){
+    return sectors_per_cluster ? sectors_per_cluster * 512u : 4096;
+}
+
+static u32 scan_pos, scan_free_cl;
+void fat32_free_scan_begin(void){ scan_pos = 2; scan_free_cl = 0; }
+int fat32_free_scan_step(u32 n_clusters, u32 *bytes_so_far){
+    if(!mounted) return 1;
+    u32 end = scan_pos + n_clusters;
+    if(end > total_clusters + 2 || end < scan_pos) end = total_clusters + 2;
+    for(u32 c = scan_pos; c < end; c++) if(fat_get(c) == 0) scan_free_cl++;
+    scan_pos = end;
+    if(bytes_so_far) *bytes_so_far = scan_free_cl * sectors_per_cluster * 512u;
+    return scan_pos >= total_clusters + 2;
+}
+
+/* Stages a new kernel on the AMDROID-UPD volume of the USB stick (tools/dell/make-usb.sh),
+ * where GRUB finds it first at the next boot. The volume that was mounted before (the boot
+ * disk) is mounted again afterwards, whatever happened. */
+int fat32_write_upd_kernel(const u8 *data, u32 size){
+    if(!usb_disk_present()) return -1;
+    u32 blocks = 0, bsz = 0;
+    usb_disk_info(&blocks, &bsz, 0, 0);
+    if(bsz != 512) return -1;
+    memset(&usbdev, 0, sizeof usbdev);
+    strcpy(usbdev.name, "usb0");
+    usbdev.sectors = blocks; usbdev.read = usb_rd; usbdev.write = usb_wr;
+    u64 start = 0;
+    if(blk_find_volume_on(&usbdev, "AMDROID-UPD", &start) != 0) return -1;
+    blkdev_t *prev_dev = vol_dev;
+    u64 prev_start = vol_start;
+    int prev_ro = read_only, prev_usb = on_usb;
+    on_usb = 0; vol_dev = &usbdev; vol_start = start; read_only = 0;
+    memcpy(vol_label, "AMDROID-UPD", 11);
+    int rc = -1;
+    if(mount_volume() == 0){
+        fat32_mkdir("BOOT");                            /* already there on a prepared stick */
+        rc = fat32_write_path("BOOT/AMDROID.ELF", data, size);
+    }
+    vol_dev = prev_dev; vol_start = prev_start; read_only = prev_ro; on_usb = prev_usb;
+    if(prev_dev) mount_volume();                        /* back to the disk that was mounted */
+    return rc;
 }
 
 /* Creates an empty directory: one cluster holding "." and "..". */

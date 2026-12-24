@@ -1,0 +1,10 @@
+id=CAMVIEW
+name=Camera Viewer
+version=1.0.1
+author=Porter
+icon=4
+desc=Live colour preview from a UVC webcam with automatic QR detection; saves QRRESULT.TXT
+perms=framebuffer,input,storage
+requires=amdroid1+
+devices=e6430
+entry=MAIN.FAS

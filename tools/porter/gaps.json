@@ -1,0 +1,143 @@
+{
+ "apps": {
+  "bzflag-2.4.32": {
+   "constructs": {
+    "cpp.arrow": 7790,
+    "cpp.class": 1058,
+    "cpp.compound_assign": 1798,
+    "cpp.exception": 6,
+    "cpp.increment": 2833,
+    "cpp.method_call": 9907,
+    "cpp.pointer": 6744,
+    "cpp.push_back": 1213,
+    "cpp.std_map": 151,
+    "cpp.std_string": 4565,
+    "cpp.std_vector": 840,
+    "cpp.switch": 185,
+    "cpp.template": 52,
+    "cpp.ternary": 440
+   }
+  },
+  "sample": {
+   "constructs": {}
+  },
+  "timerapp": {
+   "constructs": {}
+  }
+ },
+ "constructs": {
+  "cpp.arrow": {
+   "apps": [
+    "bzflag-2.4.32"
+   ],
+   "count": 7790,
+   "fuss_feature": "pointer field access -> struct field access",
+   "status": "converter-desugars"
+  },
+  "cpp.class": {
+   "apps": [
+    "bzflag-2.4.32"
+   ],
+   "count": 1058,
+   "fuss_feature": "class -> struct + <Class>_<method>(self,...) fns; ctor/inheritance/virtual still gaps",
+   "status": "planned"
+  },
+  "cpp.compound_assign": {
+   "apps": [
+    "bzflag-2.4.32"
+   ],
+   "count": 1798,
+   "fuss_feature": "+= -= *= /= %= operators (Fuss 2.4, native statements)",
+   "status": "done"
+  },
+  "cpp.exception": {
+   "apps": [
+    "bzflag-2.4.32"
+   ],
+   "count": 6,
+   "fuss_feature": "try/catch or error returns",
+   "status": "planned"
+  },
+  "cpp.increment": {
+   "apps": [
+    "bzflag-2.4.32"
+   ],
+   "count": 2833,
+   "fuss_feature": "++/-- operators (Fuss 2.4, native statements; postfix-in-expression still desugars)",
+   "status": "done"
+  },
+  "cpp.method_call": {
+   "apps": [
+    "bzflag-2.4.32"
+   ],
+   "count": 9907,
+   "fuss_feature": "obj.method() sugar dispatching to <Type>_method (Fuss 2.4)",
+   "status": "done"
+  },
+  "cpp.pointer": {
+   "apps": [
+    "bzflag-2.4.32"
+   ],
+   "count": 6744,
+   "fuss_feature": "byte buffers DONE (Fuss 2.4); raw C pointers/aliasing remain",
+   "status": "planned"
+  },
+  "cpp.push_back": {
+   "apps": [
+    "bzflag-2.4.32"
+   ],
+   "count": 1213,
+   "fuss_feature": "push() exists",
+   "status": "converter-desugars"
+  },
+  "cpp.std_map": {
+   "apps": [
+    "bzflag-2.4.32"
+   ],
+   "count": 151,
+   "fuss_feature": "dict type {\"k\": v}, d[k], keys/values/has_key (Fuss 2.4)",
+   "status": "done"
+  },
+  "cpp.std_string": {
+   "apps": [
+    "bzflag-2.4.32"
+   ],
+   "count": 4565,
+   "fuss_feature": "string builtins (substr/upper/lower exist); mutable strings",
+   "status": "converter-desugars"
+  },
+  "cpp.std_vector": {
+   "apps": [
+    "bzflag-2.4.32"
+   ],
+   "count": 840,
+   "fuss_feature": "array push/len already exist; container method sugar",
+   "status": "converter-desugars"
+  },
+  "cpp.switch": {
+   "apps": [
+    "bzflag-2.4.32"
+   ],
+   "count": 185,
+   "fuss_feature": "switch/case statement (Fuss 2.4)",
+   "status": "done"
+  },
+  "cpp.template": {
+   "apps": [
+    "bzflag-2.4.32"
+   ],
+   "count": 52,
+   "fuss_feature": "generics -> FUSS arrays/dicts",
+   "status": "planned"
+  },
+  "cpp.ternary": {
+   "apps": [
+    "bzflag-2.4.32"
+   ],
+   "count": 440,
+   "fuss_feature": "ternary ?: expression (Fuss 2.4)",
+   "status": "done"
+  }
+ },
+ "version": 1
+}

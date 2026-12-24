@@ -842,6 +842,7 @@ void web_free(void){
     }
     mod_n = 0;
     scripts_deferred = 0;
+    cv_release_all();
     dom_reset();
     web_title_buf[0] = 0;
     web_root = NULL;

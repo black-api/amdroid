@@ -162,10 +162,10 @@ static void handle_icmp(u32 src, const u8 *p, u32 len){
 
 /* ---------- UDP ---------- */
 #define MAX_UDP 8
-typedef struct { u16 port; void (*fn)(u32 src, u16 sport, const u8 *d, u32 n); } udp_h;
+typedef struct { u16 port; void (*fn)(u32 src, u16 sport, u16 dport, const u8 *d, u32 n); } udp_h;
 static udp_h udp_handlers[MAX_UDP];
 
-int udp_bind(u16 port, void (*fn)(u32 src, u16 sport, const u8 *d, u32 n)){
+int udp_bind(u16 port, void (*fn)(u32 src, u16 sport, u16 dport, const u8 *d, u32 n)){
     for(int i = 0; i < MAX_UDP; i++)
         if(!udp_handlers[i].fn){ udp_handlers[i].port = port; udp_handlers[i].fn = fn; return 0; }
     return -1;
@@ -178,6 +178,19 @@ void udp_unbind(u16 port){
 static u32 dhcp_xid;
 static int dhcp_stage;                  /* 0 idle, 1 offer received, 2 address acknowledged */
 static u32 offer_ip, offer_server, offer_mask, offer_router, offer_dns;
+/* the lease we are living on: parsed from options 51 (lease), 58 (T1 renew), 59 (T2 rebind).
+ * Without this the address silently expired hours into a session and every connection died. */
+static u64 dh_bound_at, dh_renew_at, dh_expire_at;
+static int dh_renewing;
+
+static void dh_set_lease(u32 lease_s, u32 t1_s){
+    u64 now = timer_ticks();
+    if(!lease_s) lease_s = 3600;
+    dh_bound_at = now;
+    dh_expire_at = now + (u64)lease_s * 100u;
+    dh_renew_at = now + (u64)(t1_s ? t1_s : lease_s / 2) * 100u;
+    dh_renewing = 0;
+}
 
 static void dhcp_input(const u8 *p, u32 n){
     if(n < 240 || p[0] != 2) return;                       /* BOOTREPLY only */
@@ -185,7 +198,7 @@ static void dhcp_input(const u8 *p, u32 n){
     u32 yiaddr = be32(p + 16);
     if(be32(p + 236) != 0x63825363) return;                 /* magic cookie */
     const u8 *o = p + 240;
-    u32 on = n - 240, mtype = 0, mask = 0, router = 0, dns = 0, server = 0;
+    u32 on = n - 240, mtype = 0, mask = 0, router = 0, dns = 0, server = 0, lease_s = 0, t1_s = 0;
     for(u32 i = 0; i < on;){
         u8 code = o[i];
         if(code == 255) break;
@@ -200,6 +213,8 @@ static void dhcp_input(const u8 *p, u32 n){
             case 3:  router = be32(v); break;
             case 6:  dns = be32(v); break;
             case 54: server = be32(v); break;
+            case 51: if(l >= 4) lease_s = be32(v); break;
+            case 58: if(l >= 4) t1_s = be32(v); break;
         }
         i += 2 + l;
     }
@@ -209,6 +224,11 @@ static void dhcp_input(const u8 *p, u32 n){
         dhcp_stage = 1;
     } else if(mtype == 5 && dhcp_stage == 1 && yiaddr == offer_ip){
         dhcp_stage = 2;
+        dh_set_lease(lease_s, t1_s);
+    } else if(mtype == 5 && my_ip && yiaddr == my_ip){            /* a renew ACK: the lease runs on */
+        dh_set_lease(lease_s, t1_s);
+    } else if(mtype == 6 && my_ip && dh_renewing){                /* NAK: the address is gone, net_watch asks again */
+        my_ip = 0; dh_renewing = 0; dh_expire_at = 0;
     }
 }
 
@@ -229,7 +249,7 @@ static void dhcp_send(u8 type, u32 req_ip, u32 server){
     send_bcast_udp(68, 67, pkt, (u32)(o - pkt));
 }
 
-static void dhcp_udp(u32 src, u16 sport, const u8 *d, u32 n){ (void)src; (void)sport; dhcp_input(d, n); }
+static void dhcp_udp(u32 src, u16 sport, u16 dport, const u8 *d, u32 n){ (void)src; (void)sport; (void)dport; dhcp_input(d, n); }
 
 static int dhcp_acquire(void){
     udp_bind(68, dhcp_udp);
@@ -271,7 +291,7 @@ static int dns_skip_name(const u8 *d, u32 n, u32 pos){
     return -1;
 }
 
-static void dns_udp(u32 src, u16 sport, const u8 *d, u32 n){
+static void dns_udp(u32 src, u16 sport, u16 dport, const u8 *d, u32 n){ (void)dport;
     (void)src; (void)sport;
     if(n < 12 || be16(d) != dns_id) return;
     u16 qd = be16(d + 4), an = be16(d + 6);
@@ -416,7 +436,7 @@ static void handle_udp(u32 src, const u8 *p, u32 len){
     if(ulen < 8 || ulen > len) return;
     for(int i = 0; i < MAX_UDP; i++)
         if(udp_handlers[i].fn && udp_handlers[i].port == dport)
-            udp_handlers[i].fn(src, sport, p + 8, ulen - 8);
+            udp_handlers[i].fn(src, sport, dport, p + 8, ulen - 8);
 }
 
 int udp_send(u32 ip, u16 dport, u16 sport, const void *data, u32 len){
@@ -461,6 +481,7 @@ typedef struct {
     /* flow and congestion control */
     u32 peer_wnd;             /* the window the peer advertised */
     u32 cwnd, ssthresh;       /* congestion window and slow-start threshold, in bytes */
+    i32 srtt, rttvar;         /* Jacobson/Karels RTT estimate, in ticks (100/s); rto derived per send */
     int dupacks;
     u32 adv_wnd;              /* the window we last told the peer about */
     int syn_tries;            /* tcp_open: SYNs sent so far, 0 once connected */
@@ -678,8 +699,19 @@ int net_renew(void){
 void net_watch(void){
     static int stage = 0;                     /* 0 idle, 1 discover sent, 2 request sent */
     static u64 until = 0, quiet_until = 0;
-    if(!nic || my_ip != 0) { stage = 0; return; }
+    if(!nic) { stage = 0; return; }
     u64 now = timer_ticks();
+    if(my_ip){
+        /* living on a lease: renew it at T1 (halfway) long before it expires */
+        if(dh_expire_at && now >= dh_expire_at){ my_ip = 0; dh_renewing = 0; dh_expire_at = 0; stage = 0; quiet_until = 0; }
+        else if(dh_renew_at && now >= dh_renew_at && !dh_renewing){
+            dhcp_xid = 0x5A5A0000u + (u32)now;
+            dhcp_send(3, my_ip, offer_server);                  /* REQUEST the address we hold (renewal, then rebinding) */
+            dh_renewing = 1;
+            dh_renew_at = now + 1000;                           /* no answer in 10 s: ask again, until expiry */
+        }
+        return;
+    }
     if(stage == 0){
         if(now < quiet_until) return;
         if(nic->link && !nic->link()) return;
@@ -722,6 +754,7 @@ void net_attach(nic_t *n){
     nic = n;
     if(n) memcpy(my_mac, n->mac, 6);
     my_ip = 0; gw_ip = 0; dns_ip = 0; netmask = IP(255,255,255,0);
+    dh_expire_at = dh_renew_at = 0; dh_renewing = 0;
     for(int i = 0; i < 8; i++) arp[i].valid = 0;
 }
 nic_t *net_nic(void){ return nic; }
@@ -890,8 +923,12 @@ int tcp_send(int sock, const void *data, u32 len){
     if(!s->cwnd){ s->cwnd = 2 * MSS; s->ssthresh = 16 * MSS; }
     u32 base = s->snd_nxt;
     u32 sent = 0, acked = 0;
-    u64 last_progress = timer_ticks();
-    int timeouts = 0;
+    u64 last_progress = timer_ticks(), seg_at = 0;
+    int seg_retrans = 0, timeouts = 0;
+    /* retransmit timeout from the measured RTT (Jacobson/Karels), with exponential backoff:
+     * a fixed 500 ms timeout fired spuriously on every jittery Wi-Fi hop and collapsed the
+     * window, then gave up after eight tries in about four seconds */
+    if(!s->srtt){ s->srtt = 20; s->rttvar = 10; }                /* start at 200 ms +/- 100 ms */
     while(acked < len){
         /* fill the window */
         for(;;){
@@ -901,6 +938,7 @@ int tcp_send(int sock, const void *data, u32 len){
             u32 chunk = len - sent;
             if(chunk > MSS) chunk = MSS;
             if(chunk > wnd - inflight) chunk = wnd - inflight;
+            if(!seg_at){ seg_at = timer_ticks(); seg_retrans = sent > acked; }
             if(tcp_seg(s, base + sent, TF_PSH | TF_ACK, p + sent, chunk) != 0) return -1;
             sent += chunk;
         }
@@ -909,28 +947,44 @@ int tcp_send(int sock, const void *data, u32 len){
         if(s->state != TS_ESTABLISHED) return -1;
         u32 newly = s->last_ack_seen - base;
         if(newly > acked && newly <= len){
+            u32 gained = newly - acked;
             acked = newly;
             last_progress = timer_ticks();
             timeouts = 0;
-            /* grow the window: exponentially below the threshold, then linearly */
+            if(!seg_retrans && seg_at){                          /* Karn: never sample a retransmitted segment */
+                i32 m = (i32)(timer_ticks() - seg_at);
+                if(m < 1) m = 1;
+                i32 err = m > s->srtt ? m - s->srtt : s->srtt - m;
+                s->rttvar += (err - s->rttvar) / 4;
+                s->srtt += (m - s->srtt) / 8;
+                if(s->srtt < 2) s->srtt = 2;
+                if(s->rttvar < 1) s->rttvar = 1;
+            }
+            seg_at = 0;
+            /* grow the window: exponentially below the threshold, then linearly per byte acked */
             if(s->cwnd < s->ssthresh) s->cwnd += MSS;
-            else s->cwnd += (MSS * MSS) / s->cwnd;
+            else { u32 g = (u32)((u64)gained * MSS / s->cwnd); s->cwnd += g ? g : 1; }
             if(s->cwnd > 65535) s->cwnd = 65535;
         }
         if(s->dupacks >= 3 && acked < sent){
             /* three duplicate ACKs: the next segment was lost; resend from there */
             s->ssthresh = s->cwnd / 2 > 2 * MSS ? s->cwnd / 2 : 2 * MSS;
             s->cwnd = s->ssthresh;
-            sent = acked;
+            sent = acked; seg_at = 0; seg_retrans = 1;
             s->dupacks = 0;
         }
-        if(acked < len && timer_ticks() - last_progress > 50){
-            /* a timeout (500 ms): assume the window was lost */
-            if(++timeouts > 8) return -1;
-            s->ssthresh = s->cwnd / 2 > 2 * MSS ? s->cwnd / 2 : 2 * MSS;
-            s->cwnd = MSS;
-            sent = acked;
-            last_progress = timer_ticks();
+        {   u64 rto = (u64)(s->srtt + 4 * s->rttvar);
+            if(rto < 30) rto = 30;                                /* at least 300 ms */
+            if(rto > 600) rto = 600;                              /* at most 6 s, before backoff */
+            rto <<= timeouts > 4 ? 4 : timeouts;
+            if(rto > 1000) rto = 1000;                            /* backoff capped at 10 s: past that, a handshake flight or a web request just stalls (CSDN on the Dell) */
+            if(acked < len && sent > acked && timer_ticks() - last_progress > rto){
+                if(++timeouts > 12) return -1;
+                s->ssthresh = s->cwnd / 2 > 2 * MSS ? s->cwnd / 2 : 2 * MSS;
+                s->cwnd = MSS;
+                sent = acked; seg_at = 0; seg_retrans = 1;
+                last_progress = timer_ticks();
+            }
         }
     }
     s->snd_nxt = base + len;
@@ -953,6 +1007,18 @@ int tcp_recv(int sock, void *buf, u32 max, u32 timeout_ms){
     if(n && s->state == TS_ESTABLISHED && !s->peer_closed && s->adv_wnd < RXBUF / 4 && RXBUF - s->rx_len >= RXBUF / 2)
         tcp_send_seg(s, TF_ACK, 0, 0);
     return (int)n;
+}
+
+/* Poll readiness mask for a kernel socket: 1=in, 4=out, 0x10=hup. */
+int tcp_ready_mask(int sock){
+    if(sock < 0 || sock >= MAX_SOCK || !socks[sock].used) return 0x18;
+    tcb_t *s = &socks[sock];
+    if(s->state == TS_LISTEN) return 1;
+    if(s->state != TS_ESTABLISHED) return 0x18;
+    int m = 4;
+    if(s->rx_len > 0) m |= 1;
+    if(s->peer_closed && s->rx_len == 0) m |= 0x11;
+    return m;
 }
 
 /* The other side has closed and every byte it sent has been read. */

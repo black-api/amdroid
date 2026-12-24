@@ -1,0 +1,317 @@
+# QR Scanner - reads a QR code from a picture file on the disk.
+# Type an 8.3 picture name (PNG/JPG/GIF/WebP/BMP/SVG), LOAD it, then either
+# SCAN FULL or drag a crop rectangle over the code and SCAN CROP.
+# Decoding is done by the qr_decode builtin (vendored quirc); the picture is
+# decoded to grayscale by img_gray. CAM captures one grayscale frame from a
+# USB (UVC) camera via cam_gray; with no camera attached it says so.
+# The found text is shown and also saved to QRRESULT.TXT. Esc leaves.
+
+fn rgb(r, g, b) { ret r * 65536 + g * 256 + b }
+
+bg     = rgb(16, 20, 24)
+bar    = rgb(28, 35, 40)
+panel  = rgb(24, 30, 36)
+accent = rgb(61, 220, 151)
+white  = rgb(242, 245, 247)
+muted  = rgb(154, 167, 176)
+dim    = rgb(110, 125, 135)
+
+w = fb_width()
+h = fb_height()
+margin = 24
+phone = env("PHONE") == "1"
+if phone { margin = 16 }
+
+fname = "QRTEST.PNG"
+status = "Type a picture name (8.3), then LOAD."
+result = ""
+img_w = 0
+img_h = 0
+gray = bytes(1)
+disp_x = 0
+disp_y = 0
+disp_w = 0
+disp_h = 0
+has_crop = 0
+crop_x = 0
+crop_y = 0
+crop_w = 0
+crop_h = 0
+drag = 0
+drag_x = 0
+drag_y = 0
+drag_ex = 0
+drag_ey = 0
+loadreq = 0
+camreq = 0
+scanfull = 0
+scancrop = 0
+none = 0 - 1
+running = true
+
+field_y = 66
+field_h = 30
+btn_y = 112
+btn_h = 30
+area_y = 176
+area_h = h - area_y - 78
+
+while running {
+    # ---------- input ----------
+    k = poll_key()
+    while k != none {
+        if k == 27 { running = false }
+        if k == 10 or k == 13 { loadreq = 1 }
+        if k == 8 {
+            if len(fname) > 0 { fname = substr(fname, 0, len(fname) - 1) }
+        }
+        ch = ""
+        if k >= 97 and k <= 122 { ch = substr("abcdefghijklmnopqrstuvwxyz", k - 97, 1) }
+        if k >= 65 and k <= 90 { ch = substr("ABCDEFGHIJKLMNOPQRSTUVWXYZ", k - 65, 1) }
+        if k >= 48 and k <= 57 { ch = substr("0123456789", k - 48, 1) }
+        if k == 46 { ch = "." }
+        if k == 45 { ch = "-" }
+        if k == 95 { ch = "_" }
+        if k == 47 { ch = "/" }
+        if ch != "" {
+            if len(fname) < 24 { fname = fname + ch }
+        }
+        k = poll_key()
+    }
+    if poll_click() == 1 {
+        cx = floor(num(env("CLICK_X")))
+        cy = floor(num(env("CLICK_Y")))
+        if cx >= margin and cx < margin + 110 and cy >= btn_y and cy < btn_y + btn_h { loadreq = 1 }
+        if cx >= margin + 122 and cx < margin + 122 + 130 and cy >= btn_y and cy < btn_y + btn_h { scanfull = 1 }
+        if cx >= margin + 264 and cx < margin + 264 + 130 and cy >= btn_y and cy < btn_y + btn_h { scancrop = 1 }
+        if cx >= margin + 406 and cx < margin + 406 + 110 and cy >= btn_y and cy < btn_y + btn_h {
+            camreq = 1
+        }
+    }
+    # drag-to-crop over the displayed picture
+    mx = mouse_x()
+    my = mouse_y()
+    md = mouse_down()
+    if md == 1 and drag == 0 and img_w > 0 {
+        if mx >= disp_x and mx < disp_x + disp_w and my >= disp_y and my < disp_y + disp_h {
+            drag = 1
+            drag_x = mx
+            drag_y = my
+            drag_ex = mx
+            drag_ey = my
+        }
+    }
+    if drag == 1 {
+        drag_ex = mx
+        drag_ey = my
+        if md == 0 {
+            drag = 0
+            sx0 = drag_x
+            sy0 = drag_y
+            sx1 = drag_ex
+            sy1 = drag_ey
+            if sx1 < sx0 {
+                tmp = sx0
+                sx0 = sx1
+                sx1 = tmp
+            }
+            if sy1 < sy0 {
+                tmp = sy0
+                sy0 = sy1
+                sy1 = tmp
+            }
+            if sx1 - sx0 >= 16 and sy1 - sy0 >= 16 {
+                crop_x = floor((sx0 - disp_x) * img_w / disp_w)
+                crop_y = floor((sy0 - disp_y) * img_h / disp_h)
+                crop_w = floor((sx1 - sx0) * img_w / disp_w)
+                crop_h = floor((sy1 - sy0) * img_h / disp_h)
+                has_crop = 1
+                status = "Crop selected. Press SCAN CROP."
+            }
+        }
+    }
+
+    # ---------- load ----------
+    if loadreq == 1 {
+        loadreq = 0
+        r = img_gray(upper(fname))
+        if r[0] == 0 {
+            status = "Could not load '" + fname + "' (8.3 name? PNG/JPG/GIF/WebP/BMP/SVG?)"
+            img_w = 0
+            result = ""
+        } else {
+            img_w = r[0]
+            img_h = r[1]
+            gray = r[2]
+            has_crop = 0
+            result = ""
+            disp_w = w - 2 * margin
+            disp_h = floor(img_h * disp_w / img_w)
+            if disp_h > area_h {
+                disp_h = area_h
+                disp_w = floor(img_w * disp_h / img_h)
+            }
+            if disp_w < 1 { disp_w = 1 }
+            if disp_h < 1 { disp_h = 1 }
+            disp_x = margin + floor((w - 2 * margin - disp_w) / 2)
+            disp_y = area_y + floor((area_h - disp_h) / 2)
+            status = "Loaded " + str(img_w) + "x" + str(img_h) + ". Scanning..."
+            t = qr_decode(gray, img_w, img_h, 0, 0, img_w, img_h)
+            if t != "" {
+                result = t
+                write_file("QRRESULT.TXT", t)
+                status = "Found a QR code in the full picture (saved to QRRESULT.TXT)."
+            } else {
+                status = "Loaded. No code found yet - drag a crop around it, then SCAN CROP."
+            }
+        }
+    }
+
+    # ---------- camera ----------
+    if camreq == 1 {
+        camreq = 0
+        r = cam_gray()
+        if r[0] == 0 {
+            status = "No camera frame: attach a UVC webcam, or LOAD a picture."
+            img_w = 0
+            result = ""
+        } else {
+            img_w = r[0]
+            img_h = r[1]
+            gray = r[2]
+            has_crop = 0
+            result = ""
+            disp_w = w - 2 * margin
+            disp_h = floor(img_h * disp_w / img_w)
+            if disp_h > area_h {
+                disp_h = area_h
+                disp_w = floor(img_w * disp_h / img_h)
+            }
+            if disp_w < 1 { disp_w = 1 }
+            if disp_h < 1 { disp_h = 1 }
+            disp_x = margin + floor((w - 2 * margin - disp_w) / 2)
+            disp_y = area_y + floor((area_h - disp_h) / 2)
+            status = "Camera frame " + str(img_w) + "x" + str(img_h) + ". Scanning..."
+            t = qr_decode(gray, img_w, img_h, 0, 0, img_w, img_h)
+            if t != "" {
+                result = t
+                write_file("QRRESULT.TXT", t)
+                status = "Found a QR code in the camera frame (saved to QRRESULT.TXT)."
+            } else {
+                status = "Camera frame loaded. No code yet - drag a crop, then SCAN CROP."
+            }
+        }
+    }
+
+    # ---------- scans ----------
+    if scanfull == 1 {
+        scanfull = 0
+        if img_w == 0 {
+            status = "Load a picture first."
+        } else {
+            t = qr_decode(gray, img_w, img_h, 0, 0, img_w, img_h)
+            if t != "" {
+                result = t
+                write_file("QRRESULT.TXT", t)
+                status = "Found (full picture). Saved to QRRESULT.TXT."
+            } else {
+                result = ""
+                status = "Nothing decoded in the full picture - try a tighter crop."
+            }
+        }
+    }
+    if scancrop == 1 {
+        scancrop = 0
+        if img_w == 0 {
+            status = "Load a picture first."
+        } else if has_crop == 0 {
+            status = "Drag a rectangle around the code first."
+        } else {
+            t = qr_decode(gray, img_w, img_h, crop_x, crop_y, crop_w, crop_h)
+            if t != "" {
+                result = t
+                write_file("QRRESULT.TXT", t)
+                status = "Found in the crop. Saved to QRRESULT.TXT."
+            } else {
+                result = ""
+                status = "Nothing decoded in that crop - drag a bigger/tighter one."
+            }
+        }
+    }
+
+    # ---------- draw ----------
+    fb_clear(bg)
+    fb_rect(0, 0, w, 48, bar)
+    fb_text(margin, 16, "QR Scanner - from a picture", muted, bar)
+
+    fb_text(margin, field_y - 18, "Picture file (8.3 name on the disk):", muted, bg)
+    fb_rrect(margin, field_y, w - 2 * margin, field_h, 6, panel)
+    show_f = fname
+    if show_f == "" { show_f = "QRTEST.PNG" }
+    fb_text(margin + 10, field_y + 8, show_f, white, panel)
+    fb_rect(margin + 10 + len(fname) * 8, field_y + 22, 7, 2, accent)
+
+    fb_rrect(margin, btn_y, 110, btn_h, 6, accent)
+    fb_text(margin + 34, btn_y + 8, "LOAD", bg, accent)
+    fb_rrect(margin + 122, btn_y, 130, btn_h, 6, panel)
+    fb_text(margin + 122 + 22, btn_y + 8, "SCAN FULL", white, panel)
+    fb_rrect(margin + 264, btn_y, 130, btn_h, 6, panel)
+    fb_text(margin + 264 + 22, btn_y + 8, "SCAN CROP", white, panel)
+    fb_rrect(margin + 406, btn_y, 110, btn_h, 6, panel)
+    fb_text(margin + 406 + 36, btn_y + 8, "CAM", white, panel)
+
+    fb_text(margin, btn_y + btn_h + 12, status, muted, bg)
+
+    if img_w > 0 {
+        fb_rrect(disp_x - 3, disp_y - 3, disp_w + 6, disp_h + 6, 4, panel)
+        fb_blit_gray(gray, img_w, img_h, disp_x, disp_y, disp_w, disp_h)
+        # crop rectangle (committed crop or the live drag)
+        rx0 = 0
+        ry0 = 0
+        rx1 = 0
+        ry1 = 0
+        have_rect = 0
+        if drag == 1 {
+            rx0 = drag_x
+            ry0 = drag_y
+            rx1 = drag_ex
+            ry1 = drag_ey
+            have_rect = 1
+        } else if has_crop == 1 {
+            rx0 = disp_x + floor(crop_x * disp_w / img_w)
+            ry0 = disp_y + floor(crop_y * disp_h / img_h)
+            rx1 = rx0 + floor(crop_w * disp_w / img_w)
+            ry1 = ry0 + floor(crop_h * disp_h / img_h)
+            have_rect = 1
+        }
+        if have_rect == 1 {
+            if rx1 < rx0 {
+                tmp = rx0
+                rx0 = rx1
+                rx1 = tmp
+            }
+            if ry1 < ry0 {
+                tmp = ry0
+                ry0 = ry1
+                ry1 = tmp
+            }
+            if rx1 - rx0 >= 2 and ry1 - ry0 >= 2 {
+                fb_rect(rx0, ry0, rx1 - rx0, 2, accent)
+                fb_rect(rx0, ry1 - 2, rx1 - rx0, 2, accent)
+                fb_rect(rx0, ry0, 2, ry1 - ry0, accent)
+                fb_rect(rx1 - 2, ry0, 2, ry1 - ry0, accent)
+            }
+        }
+    } else {
+        fb_text(margin, area_y + 10, "No picture loaded yet.", dim, bg)
+    }
+
+    if result != "" {
+        show_r = result
+        if len(show_r) > 96 { show_r = substr(show_r, 0, 96) + "..." }
+        fb_text(margin, h - 52, "CODE: " + show_r, accent, bg)
+    }
+    fb_text(margin, h - 24, "Drag on the picture to crop. Esc leaves.", dim, bg)
+    fb_present()
+    sleep_ms(16)
+}

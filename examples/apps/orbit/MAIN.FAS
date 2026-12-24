@@ -1,0 +1,77 @@
+# Orbit - three planets circle a sun over a starfield.
+# Tap to warp time. Esc leaves.
+fn rgb(r, g, b) { ret r * 65536 + g * 256 + b }
+
+bg      = rgb(8, 12, 20)
+white   = rgb(242, 245, 247)
+muted   = rgb(120, 140, 160)
+sun     = rgb(255, 196, 84)
+glow    = rgb(92, 76, 36)
+trail   = rgb(52, 68, 92)
+
+w = fb_width()
+h = fb_height()
+phone = env("PHONE") == "1"
+none = 0 - 1
+cx = floor(w / 2)
+cy = floor(h / 2)
+
+scale = w / 700
+if h / 700 < scale { scale = h / 700 }
+radii  = [90, 150, 215]
+speeds = [0.021, 0.013, 0.008]
+phases = [0.0, 2.1, 4.2]
+sizes  = [5, 7, 9]
+cols   = [rgb(61, 220, 151), rgb(76, 194, 255), rgb(255, 92, 108)]
+
+stx = []
+sty = []
+i = 0
+while i < 90 {
+    push(stx, randbelow(w))
+    push(sty, randbelow(h))
+    i = i + 1
+}
+
+t = 0.0
+warp = 1
+alive = true
+while alive {
+    k = poll_key()
+    while k != none {
+        if k == 27 or k == 113 or k == 81 { alive = false }
+        k = poll_key()
+    }
+    if poll_click() == 1 {
+        if warp == 1 { warp = 3 } else { warp = 1 }
+    }
+
+    fb_clear(bg)
+    i = 0
+    while i < 90 {
+        fb_disc(stx[i], sty[i], 1, muted)
+        i = i + 1
+    }
+    fb_disc(cx, cy, 26, glow)
+    fb_disc(cx, cy, 14, sun)
+
+    j = 0
+    while j < 3 {
+        rx = radii[j] * scale
+        ry = rx * 0.62
+        a = 0.0
+        while a < 6.2832 {
+            fb_disc(cx + cos(a) * rx, cy + sin(a) * ry, 1, trail)
+            a = a + 0.1309
+        }
+        pa = t * speeds[j] + phases[j]
+        fb_disc(cx + cos(pa) * rx, cy + sin(pa) * ry, sizes[j], cols[j])
+        j = j + 1
+    }
+
+    if phone { fb_text(24, 24, "Orbit - tap for warp", white, bg) }
+    else { fb_text(80, 60, "Orbit - click for warp, Esc exits", white, bg) }
+    fb_present()
+    t = t + warp
+    sleep_ms(16)
+}

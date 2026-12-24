@@ -25,7 +25,7 @@ void fb_fill_rect(u32 x, u32 y, u32 w, u32 h, u32 color);
 /* Glass: the rectangle shows 'bd' (a blurred picture of the desktop, bp pixels a row, laid out
  * like the screen) mixed with 'tint' by ta (0..256); mask (w x h bytes, or NULL) is its coverage. */
 void fb_glass_rect(i32 x, i32 y, u32 w, u32 h, const u8 *mask, const u32 *bd, u32 bp, u32 tint, u32 ta,
-                   i32 panel_y, u32 sheen_h, u32 sheen_a);   /* plus a white sheen fading from sheen_a (0..256) at panel_y over sheen_h rows */
+                   i32 panel_y, u32 sheen_h, u32 sheen_a, u32 dim);   /* plus a white sheen fading from sheen_a (0..256) at panel_y over sheen_h rows; dim (0..256) darkens the backdrop first (Liquid Glass Clear's dimming layer) */
 void fb_blend_rect(u32 x, u32 y, u32 w, u32 h, u32 color, u32 a);   /* a: 0..256 */
 /* Lay a w x h picture over what is drawn: each pixel is a colour weighted by its coverage,
  * with the share of the background that shows through in the top byte (255 = all). */
@@ -37,6 +37,8 @@ void fb_set_brightness(int percent);
 /* Draw into another buffer of w x h pixels for a while, then into the screen again. */
 void fb_target(u32 *buf, u32 w, u32 h);
 void fb_target_screen(void);
+u32 *fb_target_buf(void);          /* the buffer drawing currently goes to */
+void fb_touch_range(u32 y0, u32 y1); /* mark target rows changed (after writing it directly) */
 /* Copies rows from physical pages (not contiguous) into the back buffer. */
 void fb_copy_region_pages(u32 x, u32 y, u32 w, u32 h, const u64 *pages, u32 pitch_px);
 /* the same, stretching a sw x sh picture to dw x dh (nearest pixel) */
@@ -54,8 +56,14 @@ void fb_swap(void);                              /* show the rows drawn since th
 void fb_present(u32 x, u32 y, u32 w, u32 h);     /* show one rectangle */
 const u32 *fb_backbuffer(void);                  /* what is drawn: width x height pixels, 0xRRGGBB */
 
-/* Bochs/QEMU VGA only: sets a linear mode of w x h x 32 and returns its base and pitch.
-   Returns 0 (and changes nothing) when the card is not present or refuses the mode. */
-int fb_bochs_set_mode(u32 w, u32 h, u64 *base, u32 *pitch);
+/* Bochs/QEMU VGA only: sets a linear mode of w x h x 32 and returns its base, pitch and
+   the size the card actually took (ow/oh, either may be NULL). Returns 0 when the card is
+   not present or refuses the mode. */
+int fb_bochs_set_mode(u32 w, u32 h, u64 *base, u32 *pitch, u32 *ow, u32 *oh);
+
+/* Cupi virtual GPU only: sets a mode on the Cupi PCI device (BAR1 framebuffer)
+   and returns its base/pitch/size like fb_bochs_set_mode. Returns 0 when no
+   Cupi device is present, so real hardware boot is unchanged. */
+int fb_cupi_set_mode(u32 w, u32 h, u64 *base, u32 *pitch, u32 *ow, u32 *oh);
 
 #endif

@@ -1,0 +1,19 @@
+# Recursion probe: down(400) must pass, down(100000) must die cleanly.
+fn rgb(r, g, b) { ret r * 65536 + g * 256 + b }
+fn down(n) {
+    if n <= 0 { ret 0 }
+    ret down(n - 1) + 1
+}
+bg    = rgb(16, 20, 24)
+white = rgb(242, 245, 247)
+muted = rgb(255, 92, 108)
+fb_clear(bg)
+fb_text(80, 60, "down(400) = " + str(down(400)), white, bg)
+fb_present()
+sleep_ms(500)
+fb_text(80, 120, "now down(100000) - must die, not crash:", muted, bg)
+fb_present()
+r = down(100000)
+fb_text(80, 180, "UNREACHABLE seen=" + str(r), muted, bg)
+fb_present()
+while true { sleep_ms(100) }

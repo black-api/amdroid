@@ -18,6 +18,7 @@ static web_cmd_t *cmds = NULL;
 static int ncmds = 0, cmd_cap = 0;
 static u8 *cmd_top = NULL;           /* 1: drawn by a positioned box, painted over the rest */
 static int top_depth = 0;            /* inside a positioned box being laid out */
+static int cur_z = 0;                /* z-index of the nearest positioned ancestor (0 = auto) */
 static char *achunk[ACHUNKS];
 static int acur = 0;
 static u32 aused = 0;
@@ -34,6 +35,8 @@ typedef struct {
     int link;
     const char *text;         /* copy in the arena */
     int img;                  /* a box: the image index, or -1 for an empty box */
+    int fit, rad, rady;       /* a box: object-fit mode + corner radii (0 = fill/square) */
+    int canvas;               /* a box: a <canvas> (emit WEB_CMD_CANVAS) */
 } frag_t;
 
 static frag_t frags[FRAG_MAX];
@@ -66,6 +69,7 @@ static int grow_cmds(void){
 static int emit(const web_cmd_t *c){
     if(ncmds == cmd_cap && !grow_cmds()) return -1;
     cmds[ncmds] = *c;
+    cmds[ncmds].z = cur_z;
     cmd_top[ncmds] = top_depth > 0;
     return ncmds++;
 }
@@ -113,6 +117,17 @@ static void bg_fill(int slot, int x, int y, int w, int h, u32 color){
     cmds[slot].x = x; cmds[slot].y = y; cmds[slot].w = w; cmds[slot].h = h; cmds[slot].color = color;
 }
 
+/* border-radius resolved against a w x h box (percentages: of width horizontally,
+   of height vertically); clamped to half the box, as browsers do. */
+static void box_rad(const wstyle_t *st, int w, int h, int *rx, int *ry){
+    if(st->rad_pct){ *rx = (int)((long long)w * st->rad_pct / 1000); *ry = (int)((long long)h * st->rad_pct / 1000); }
+    else { *rx = st->rad; *ry = st->rad; }
+    if(*rx > w / 2) *rx = w / 2;
+    if(*ry > h / 2) *ry = h / 2;
+    if(*rx < 0) *rx = 0;
+    if(*ry < 0) *ry = 0;
+}
+
 static const char *arena_put(const char *s, int n){
     if(n < 0) return NULL;
     if((u32)n + 1 > ACHUNK) n = ACHUNK - 1;
@@ -154,14 +169,27 @@ static void flush_line(void){
         int fh = f->scale ? GLYPH_H(f->scale) : f->h;
         int top = cy + (lh - fh);
         int x = cx + offset + f->x;
-        if(f->bg_set){
-            /* an inline box's background sits behind its words */
-            web_cmd_t b = { .kind = WEB_CMD_RECT, .x = x, .y = top, .w = f->w, .h = fh, .color = f->bg, .link = f->link, .dom = f->dom, .img = -1 };
+        if(f->bg_set && (i == 0 || !frags[i - 1].bg_set || frags[i - 1].dom != f->dom)){
+            /* an inline box's background sits behind its words: one rect per run of
+               same-element fragments on this line, so border-radius wraps the whole run */
+            int gw = f->w;
+            for(int q = i + 1; q < nfrag; q++)
+                if(frags[q].bg_set && frags[q].dom == f->dom && frags[q].scale) gw = frags[q].x + frags[q].w - f->x;
+                else break;
+            web_cmd_t b = { .kind = WEB_CMD_RECT, .x = x, .y = top, .w = gw, .h = fh, .color = f->bg, .link = f->link, .dom = f->dom, .img = -1 };
+            if(f->dom){
+                const wstyle_t *ost2 = &((const wnode_t *)f->dom)->st;
+                box_rad(ost2, gw, fh, &b.rad, &b.rady);
+                b.alpha = ost2->alpha;
+            }
             emit(&b);
         }
         if(!f->scale){
-            if(f->img >= 0){
-                web_cmd_t im = { .kind = WEB_CMD_IMAGE, .x = x, .y = top, .w = f->w, .h = f->h, .link = f->link, .dom = f->dom, .img = f->img };
+            if(f->canvas){
+                web_cmd_t cv = { .kind = WEB_CMD_CANVAS, .x = x, .y = top, .w = f->w, .h = f->h, .link = f->link, .dom = f->dom, .img = -1 };
+                emit(&cv);
+            } else if(f->img >= 0){
+                web_cmd_t im = { .kind = WEB_CMD_IMAGE, .x = x, .y = top, .w = f->w, .h = f->h, .link = f->link, .dom = f->dom, .img = f->img, .fit = f->fit, .rad = f->rad, .rady = f->rady };
                 emit(&im);
             }
             continue;
@@ -222,7 +250,11 @@ static void add_box(int w, int h, int img, int link, const void *dom, int mleft,
     int need = space + mleft + w + mright;
     if(nfrag > 0 && used + need > cw){ flush_line(); space = 0; need = mleft + w + mright; }
     if(nfrag == FRAG_MAX) flush_line();
-    frags[nfrag++] = (frag_t){ dom, 0, 0, used + space + mleft, w, h, 0, 0, 0, 0, 0, 0, link, NULL, img };
+    frag_t fr = { dom, 0, 0, used + space + mleft, w, h, 0, 0, 0, 0, 0, 0, link, NULL, img, 0, 0, 0 };
+    const wstyle_t *ost = &((const wnode_t *)dom)->st;
+    fr.fit = ost->obj_fit;
+    box_rad(ost, w, h, &fr.rad, &fr.rady);
+    frags[nfrag++] = fr;
     used += need;
     pending_space = 0;
 }
@@ -477,19 +509,16 @@ static int item_w(const wstyle_t *st, int w){
 }
 
 /* The size an <img> is drawn at within a box w wide: *dw x *dh. 0 if unknown yet. */
-static int img_size(wnode_t *n, int w, int *dw, int *dh){
+/* replaced-element sizing: intrinsic (iw, ih) (0 = unknown) + CSS size */
+static int box_size(wnode_t *n, int w, int *dw, int *dh, int iw, int ih){
     const wstyle_t *st = &n->st;
-    int idx = n->img ? n->img - 1 : -1;
-    u32 iw = 0, ih = 0;
-    const u32 *px = idx >= 0 ? web_image_pixels(idx, &iw, &ih) : NULL;
-    if(px) web_image_natural(idx, &iw, &ih);                      /* an SVG's own size, not its sharper raster's */
     int cw_ = st->width + (int)((long long)w * st->width_pct / 1000) + view_w * st->width_vw / 1000;
     int ch_ = st->height;
     if(cw_ > 0 && st->border_box) cw_ -= st->p[1] + st->p[3] + st->bl + st->br;
-    if(px && iw && ih){
+    if(iw > 0 && ih > 0){
         if(cw_ > 0 && ch_ > 0){ *dw = cw_; *dh = ch_; }
-        else if(cw_ > 0){ *dw = cw_; *dh = (int)((u64)cw_ * ih / iw); }
-        else if(ch_ > 0){ *dh = ch_; *dw = (int)((u64)ch_ * iw / ih); }
+        else if(cw_ > 0){ *dw = cw_; *dh = st->ar_w > 0 ? (int)((long long)cw_ * st->ar_h / st->ar_w) : (int)((u64)cw_ * ih / iw); }
+        else if(ch_ > 0){ *dh = ch_; *dw = st->ar_w > 0 ? (int)((long long)ch_ * st->ar_w / st->ar_h) : (int)((u64)ch_ * iw / ih); }
         else { *dw = CSSPX((int)iw); *dh = CSSPX((int)ih); }
     } else {
         if(cw_ <= 0 || ch_ <= 0) return 0;
@@ -501,6 +530,20 @@ static int img_size(wnode_t *n, int w, int *dw, int *dh){
     if(*dw < 1) *dw = 1;
     if(*dh < 1) *dh = 1;
     return 1;
+}
+
+static int img_size(wnode_t *n, int w, int *dw, int *dh){
+    int idx = n->img ? n->img - 1 : -1;
+    u32 iw = 0, ih = 0;
+    const u32 *px = idx >= 0 ? web_image_pixels(idx, &iw, &ih) : NULL;
+    if(px) web_image_natural(idx, &iw, &ih);                      /* an SVG's own size, not its sharper raster's */
+    return box_size(n, w, dw, dh, (int)iw, (int)ih);
+}
+
+static int canvas_size(wnode_t *n, int w, int *dw, int *dh){
+    int iw = 0, ih = 0;
+    cv_dims(n, &iw, &ih);
+    return box_size(n, w, dw, dh, iw, ih);
 }
 
 /* A <video>'s box: CSS width/height, else the width/height attributes, else 640x360;
@@ -593,6 +636,14 @@ static void content_size(wnode_t *n, int *maxw, int *minw){
         n->cs_gen = layout_gen; n->cs_max = *maxw; n->cs_min = *minw;
         return;
     }
+    if(strcmp(n->tag, "canvas") == 0){
+        int dw = 0, dh = 0;
+        canvas_size(n, view_w, &dw, &dh);
+        *maxw = *minw = dw + extra;
+        if(st->max_pct && !st->width){ *minw = extra; }
+        n->cs_gen = layout_gen; n->cs_max = *maxw; n->cs_min = *minw;
+        return;
+    }
     if(strcmp(n->tag, "input") == 0){
         int w = item_w(st, view_w);
         const char *ty = wnode_attr_get(n, "type");
@@ -651,7 +702,7 @@ static void layout_in_box(wnode_t *c, int x, int w, int y){
         wstyle_t *s = &c->st;
         sw = s->width; sp = s->width_pct; sv = s->width_vw;
         sm = s->max_w; smp = s->max_pct; smv = s->max_vw; sd = s->display; sa = s->auto_lr; sminw = s->min_w;
-        if(strcmp(c->tag, "img") != 0){ s->width = s->width_pct = s->width_vw = 0; s->max_w = s->max_pct = s->max_vw = 0; s->min_w = 0; }
+        if(strcmp(c->tag, "img") != 0 && strcmp(c->tag, "canvas") != 0){ s->width = s->width_pct = s->width_vw = 0; s->max_w = s->max_pct = s->max_vw = 0; s->min_w = 0; }
         s->auto_lr = 0;
         if(s->display == W_INLINE || s->display == W_LISTITEM) s->display = s->display == W_LISTITEM ? W_LISTITEM : W_BLOCK;
     }
@@ -1498,7 +1549,7 @@ static void process_abs(int mark, int bx, int by, int bw, int bh){
     nabs = mark;
 }
 
-static void layout_node(wnode_t *n){
+static void layout_node_inner(wnode_t *n){
     wstyle_t *st = &n->st;
     if(n->text){
         cur_dom = n->parent;
@@ -1534,6 +1585,26 @@ static void layout_node(wnode_t *n){
         cy += dh + st->m[2];
         return;
     }
+    if(strcmp(n->tag, "canvas") == 0){
+        int dw = 0, dh = 0;
+        canvas_size(n, cw - st->m[1] - st->m[3], &dw, &dh);
+        if(st->display == W_BLOCK || st->display == W_FLEX || st->display == W_LISTITEM){
+            flush_line();
+            cy += st->m[0];
+            int ox = 0, room = cw - st->m[1] - st->m[3] - dw;
+            if(st->auto_lr == 3 || cur_align == 1) ox = room / 2;
+            else if(st->auto_lr == 2 || cur_align == 2) ox = room;
+            if(ox < 0) ox = 0;
+            web_cmd_t cv = { .kind = WEB_CMD_CANVAS, .x = cx + st->m[3] + ox, .y = cy, .w = dw, .h = dh,
+                             .link = cur_link, .dom = n, .img = -1 };
+            emit(&cv);
+            cy += dh + st->m[2];
+            return;
+        }
+        add_box(dw, dh, -1, cur_link, n, st->m[3], st->m[1]);
+        if(nfrag > 0) frags[nfrag - 1].canvas = 1;
+        return;
+    }
     if(strcmp(n->tag, "img") == 0){
         int idx = n->img ? n->img - 1 : -1;
         img_mark_wanted(idx);
@@ -1551,7 +1622,8 @@ static void layout_node(wnode_t *n){
                 if(ox < 0) ox = 0;
                 if(drawn >= 0){
                     web_cmd_t im = { .kind = WEB_CMD_IMAGE, .x = cx + st->m[3] + ox, .y = cy, .w = dw, .h = dh,
-                                     .link = cur_link, .dom = n, .img = drawn };
+                                     .link = cur_link, .dom = n, .img = drawn, .fit = st->obj_fit };
+                    box_rad(st, dw, dh, &im.rad, &im.rady);
                     emit(&im);
                 }
                 cy += dh + st->m[2];
@@ -1598,6 +1670,7 @@ static void layout_node(wnode_t *n){
 
     /* block (or list item, flex, grid) */
     flush_line();
+    int cmd_mark = ncmds;   /* transform: translate shifts this whole subtree's commands at the end */
     add_vmargin(st->m[0]);
     int saved_cx = cx, saved_cw = cw, saved_align = cur_align;
     int saved_bg_set = cur_bg_set;
@@ -1689,30 +1762,66 @@ static void layout_node(wnode_t *n){
         int target = st->border_box ? st->height - st->p[0] - st->p[2] - bt - bb : st->height;
         if(target > content_h && target < CSSPX(4000)) cy += target - content_h;
     }
+    if(st->height == 0 && st->ar_w > 0 && st->ar_h > 0){
+        /* aspect-ratio: with an auto height the box keeps the ratio (content may still grow it) */
+        int content_w = box_w - bl - br - st->p[3] - st->p[1];
+        if(content_w > 0){
+            int want_total = st->border_box
+                ? (int)((long long)box_w * st->ar_h / st->ar_w)
+                : (int)((long long)content_w * st->ar_h / st->ar_w) + st->p[0] + st->p[2] + bt + bb;
+            int cur_total = (cy - box_top) + st->p[2] + bb;
+            if(want_total > cur_total && want_total < CSSPX(4000)) cy += want_total - cur_total;
+        }
+    }
     cy += st->p[2] + bb;
     int box_h = cy - box_top;
-    if(my_slot >= 0){ bg_fill(my_slot, box_x, box_top, box_w, box_h, st->bg); cmds[my_slot].dom = n; cmds[my_slot].link = cur_link; }
-    if(img_slot >= 0) bgimg_fill(img_slot, st, bgi, box_x + bl, box_top + bt, box_w - bl - br, box_h - bt - bb);
+    int brad_x = 0, brad_y = 0;
+    box_rad(st, box_w, box_h, &brad_x, &brad_y);
+    if(my_slot >= 0){
+        bg_fill(my_slot, box_x, box_top, box_w, box_h, st->bg);
+        cmds[my_slot].dom = n; cmds[my_slot].link = cur_link;
+        cmds[my_slot].rad = brad_x; cmds[my_slot].rady = brad_y;
+        cmds[my_slot].alpha = st->alpha;
+        if(st->sh_set){
+            cmds[my_slot].sh_inset = st->sh_inset;
+            cmds[my_slot].sh_dx = st->sh_x; cmds[my_slot].sh_dy = st->sh_y;
+            cmds[my_slot].sh_blur = st->sh_blur; cmds[my_slot].sh_spread = st->sh_spread;
+            cmds[my_slot].sh_color = st->sh_color; cmds[my_slot].sh_alpha = st->sh_alpha;
+        }
+    }
+    if(img_slot >= 0){
+        bgimg_fill(img_slot, st, bgi, box_x + bl, box_top + bt, box_w - bl - br, box_h - bt - bb);
+        /* the picture is clipped to the (border-shrunk) corner radii; the colour
+           slot underneath is already rounded, so the corners show it correctly */
+        cmds[img_slot].rad = brad_x > bl ? brad_x - bl : 0;
+        cmds[img_slot].rady = brad_y > bt ? brad_y - bt : 0;
+    }
     if(st->pos && nabs > abs_mark){
         int save_cy = cy;
         process_abs(abs_mark, box_x + bl, box_top + bt, box_w - bl - br, box_h - bt - bb);
         cy = save_cy;
     }
-    if(bt > 0){
-        web_cmd_t e = { .kind = WEB_CMD_RECT, .x = box_x, .y = box_top, .w = box_w, .h = bt, .color = st->border_color, .link = -1, .img = -1 };
+    /* with a radius the straight edges stop short of the corners (the arcs are not drawn) */
+    if(bt > 0 && box_w - 2 * brad_x > 0){
+        web_cmd_t e = { .kind = WEB_CMD_RECT, .x = box_x + brad_x, .y = box_top, .w = box_w - 2 * brad_x, .h = bt, .color = st->border_color, .link = -1, .img = -1 };
         emit(&e);
     }
-    if(bb > 0){
-        web_cmd_t e = { .kind = WEB_CMD_RECT, .x = box_x, .y = box_top + box_h - bb, .w = box_w, .h = bb, .color = st->border_color, .link = -1, .img = -1 };
+    if(bb > 0 && box_w - 2 * brad_x > 0){
+        web_cmd_t e = { .kind = WEB_CMD_RECT, .x = box_x + brad_x, .y = box_top + box_h - bb, .w = box_w - 2 * brad_x, .h = bb, .color = st->border_color, .link = -1, .img = -1 };
         emit(&e);
     }
-    if(bl > 0){
-        web_cmd_t e = { .kind = WEB_CMD_RECT, .x = box_x, .y = box_top, .w = bl, .h = box_h, .color = st->border_color, .link = -1, .img = -1 };
+    if(bl > 0 && box_h - 2 * brad_y > 0){
+        web_cmd_t e = { .kind = WEB_CMD_RECT, .x = box_x, .y = box_top + brad_y, .w = bl, .h = box_h - 2 * brad_y, .color = st->border_color, .link = -1, .img = -1 };
         emit(&e);
     }
-    if(br > 0){
-        web_cmd_t e = { .kind = WEB_CMD_RECT, .x = box_x + box_w - br, .y = box_top, .w = br, .h = box_h, .color = st->border_color, .link = -1, .img = -1 };
+    if(br > 0 && box_h - 2 * brad_y > 0){
+        web_cmd_t e = { .kind = WEB_CMD_RECT, .x = box_x + box_w - br, .y = box_top + brad_y, .w = br, .h = box_h - 2 * brad_y, .color = st->border_color, .link = -1, .img = -1 };
         emit(&e);
+    }
+    if(st->tx || st->ty || st->tx_pct || st->ty_pct){
+        int tdx = st->tx + (int)((long long)box_w * st->tx_pct / 1000);
+        int tdy = st->ty + (int)((long long)box_h * st->ty_pct / 1000);
+        if(tdx || tdy) for(int q = cmd_mark; q < ncmds; q++){ cmds[q].x += tdx; cmds[q].y += tdy; }
     }
     if(st->display == W_FLEX || st->grid) vm_cy = -(1 << 30);   /* a flex or grid box's children keep their margins */
     add_vmargin(st->m[2]);
@@ -1720,6 +1829,15 @@ static void layout_node(wnode_t *n){
     cur_bg_set = saved_bg_set;
     cur_link = saved_link;
     box_slot_last = my_slot; box_top_last = box_top;
+}
+
+/* A positioned element with a z-index stamps its whole subtree (its children's
+   own z-indexes only count when they are positioned themselves). */
+static void layout_node(wnode_t *n){
+    int saved_z = cur_z;
+    if(!n->text && n->st.pos && n->st.z) cur_z = n->st.z;
+    layout_node_inner(n);
+    cur_z = saved_z;
 }
 
 /* Computes every element's style, top-down. A hidden element's subtree is never laid out,
@@ -1759,6 +1877,7 @@ static void pe_unsplice(void){
 static void style_tree(wnode_t *n, wnode_t *parent){
     int mark = css_var_mark();
     css_apply(n, parent);
+    css_anim_apply(n);
     if(!n->text && n->st.display != W_NONE){
         int pe = n->pseudo ? 0 : css_pseudo(n);
         css_number_children(n);
@@ -1789,7 +1908,7 @@ int web_layout(int width){
     cur_link = -1;
     cur_bg_set = 0;
     table_depth = 0;
-    nabs = 0; abs_now = NULL; top_depth = 0;
+    nabs = 0; abs_now = NULL; top_depth = 0; cur_z = 0;
     view_w = width;
     cx = 0; cw = width; cy = 0;
     if(cw < 40) cw = 40;
@@ -1798,15 +1917,28 @@ int web_layout(int width){
     int page_h = cy;
     if(nabs) process_abs(0, 0, 0, width, page_h);
     pe_unsplice();
-    /* positioned boxes paint over the normal flow: their commands move to the end (in order) */
-    int ntop = 0;
-    for(int i = 0; i < ncmds; i++) ntop += cmd_top[i];
-    if(ntop && ntop < ncmds){
+    /* Paint order: negative z-index behind the flow, then normal flow, then positioned
+       boxes by z-index (auto, z = 0, keeps the old on-top behaviour). Stable within a z. */
+    int ntop = 0, hasz = 0;
+    for(int i = 0; i < ncmds; i++){ ntop += cmd_top[i]; if(cmds[i].z) hasz = 1; }
+    if((ntop && ntop < ncmds) || hasz){
         web_cmd_t *g = kmalloc(sizeof(web_cmd_t) * (u32)cmd_cap);
         if(g){
             int k = 0;
-            for(int i = 0; i < ncmds; i++) if(!cmd_top[i]) g[k++] = cmds[i];
-            for(int i = 0; i < ncmds; i++) if(cmd_top[i]) g[k++] = cmds[i];
+            for(int i = 0; i < ncmds; i++) if(cmds[i].z < 0) g[k++] = cmds[i];
+            int neg_end = k;
+            for(int i = 0; i < ncmds; i++) if(!cmd_top[i] && cmds[i].z >= 0) g[k++] = cmds[i];
+            int top_start = k;
+            for(int i = 0; i < ncmds; i++) if(cmd_top[i] && cmds[i].z >= 0) g[k++] = cmds[i];
+            /* stable insertion sort of the negative and top ranges by z */
+            for(int r0 = 0; r0 < 2; r0++){
+                int lo = r0 == 0 ? 0 : top_start, hi = r0 == 0 ? neg_end : ncmds;
+                for(int i = lo + 1; i < hi; i++){
+                    web_cmd_t tmp = g[i]; int j = i - 1;
+                    while(j >= lo && g[j].z > tmp.z){ g[j + 1] = g[j]; j--; }
+                    g[j + 1] = tmp;
+                }
+            }
             kfree(cmds);
             cmds = g;
         }

@@ -1,0 +1,9 @@
+id=DEEP
+name=Recursion Probe
+version=1.0.0
+author=Am-Droid
+icon=3
+desc=Recursion depth probe for the in-kernel interpreter
+perms=framebuffer,input
+requires=amdroid1+
+entry=MAIN.FAS

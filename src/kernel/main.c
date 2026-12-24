@@ -32,6 +32,7 @@
 #include "amdroid/vmm.h"
 #include "amdroid/bootguard.h"
 #include "amdroid/cpuboost.h"
+#include "amdroid/sbb.h"
 
 int shell_run(void); /* returns the VT the user switched to */
 void shell_login(void);
@@ -93,8 +94,9 @@ static int step_net(void){
 void kernel_main(u32 magic, u32 mbi){
     console_init();
     gdt_init();
-    boot_log("\n=== am-droid OS ===\n");
+    boot_log("\n=== fuss kernel : amdroid OS ===\n");
     console_printf("multiboot magic: 0x%x\n", magic);
+    sbb_init();                        /* the security layer, if this build has it */
 
     parse_mb2(magic, mbi);
 
@@ -129,9 +131,13 @@ void kernel_main(u32 magic, u32 mbi){
 #define FB_H 1080
 #endif
     {
-        u64 nb = 0; u32 np = 0;
-        if(fb_addr && fb_bochs_set_mode(FB_W, FB_H, &nb, &np)){
-            fb_addr = (void*)nb; fb_pitch = np; fb_w = FB_W; fb_h = FB_H;
+        u64 nb = 0; u32 np = 0, nw = 0, nh = 0;
+        /* Cupi virtual GPU first when present (even with no multiboot framebuffer,
+           e.g. a VM whose only display is Cupi); Bochs/multiboot otherwise. */
+        if(fb_cupi_set_mode(FB_W, FB_H, &nb, &np, &nw, &nh)){
+            fb_addr = (void*)nb; fb_pitch = np; fb_w = nw; fb_h = nh; fb_bpp = 32;
+        } else if(fb_addr && fb_bochs_set_mode(FB_W, FB_H, &nb, &np, &nw, &nh)){
+            fb_addr = (void*)nb; fb_pitch = np; fb_w = nw; fb_h = nh; fb_bpp = 32;
         }
     }
     /* framebuffer */

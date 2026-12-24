@@ -7,16 +7,17 @@
  * The clock in the BIOS is wrong on a lot of machines: a dead coin cell puts it back to some old
  * date, or somebody set it by hand. HTTPS cannot work with it, because every certificate has dates.
  * So the OS asks a time server, but only when the BIOS clock is plainly wrong or a certificate has
- * just failed on its dates, and keeps the difference to the real time in memory. The clocks the
- * user sees (the lock screen, the island, the Clock app) are not touched, and nothing is written
- * to the BIOS clock. */
+ * just failed on its dates, and keeps the difference to the real time in memory. Once synced, the
+ * clocks the user sees (lock screen, island, Clock app) show the corrected local time
+ * (clock_display_time); nothing is written to the BIOS clock itself. */
 
 /* Seconds since 1 January 1970 of what the BIOS clock says (taken as UTC). */
 i64 clock_rtc_unix(void);
 
 /* The real time in seconds since 1970 (UTC): the BIOS clock plus the difference the time server
  * reported. When nothing has asked yet and the BIOS clock is plainly wrong (before this OS was built,
- * or years after), this asks first: it can wait a few seconds, once. A failure is not tried again for two minutes. */
+ * or years after), this asks first: it can wait a few seconds, once. A failure is not tried again for two minutes.
+ * Nothing is written to the BIOS clock itself; the correction lives in RAM (see clock_display_unix). */
 i64 clock_now_unix(void);
 
 /* The real time for things that must agree with another device to the minute (the call service
@@ -34,6 +35,16 @@ const char *clock_why(void);            /* why the last try failed ("" when it d
 /* A certificate failed on its dates. Asks a time server unless that was done already.
  * 1: the clock was wrong and now is right, so the same connection is worth another try. */
 int clock_date_failed(void);
+
+/* The time the user sees: once a time server has answered, the BIOS clock corrected by the
+ * measured offset and shifted by the time zone (TZ.CFG on the disk: "+2", "+02:00", "-5:30";
+ * default +2 h). Before any sync it is the BIOS clock exactly as it was shown before. Asking
+ * happens only when the BIOS clock is plainly wrong, as in clock_now_unix(). */
+#include "amdroid/rtc.h"
+i64 clock_display_unix(void);
+void clock_display_time(rtc_time_t *t);
+int clock_tz_seconds(void);
+void clock_set_tz(int seconds);
 
 /* Text for people: "2013-01-01 10:20" (the BIOS clock) and "4722 days behind" / "3 h ahead" / "right". */
 void clock_rtc_text(char *out, u32 cap);

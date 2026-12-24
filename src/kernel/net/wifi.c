@@ -91,6 +91,8 @@ static struct {
     u8 tk[16], gtk[16]; int ptk_on, gtk_on; u32 gtk_gen;
     u64 pn;                                     /* packet number of the next encrypted frame */
     u64 last_beacon, last_tx;
+    u64 last_seen, last_probe, up_since;        /* constant-connection watch: ANY frame from the AP (beacon, probe answer, data) is the link speaking; beacons alone are not, because a firmware that is associated may stop handing beacons to the host while the link is perfectly healthy */
+    int probe_out, drops, rejoins; u32 rejoin_backoff;
     int rssi;
     int rejoin; u64 rejoin_at; char rejoin_ssid[33];
     int eapol_rx, eapol_tx, data_rx, keys_try;  /* the key exchange as it happened: messages from the router, answers sent, data frames seen */
@@ -316,6 +318,19 @@ static void send_auth(void){
     u32 n = ieee80211_build_auth(f, sizeof f, J.ap.bssid, drv_mac());
     if(n) send_mgmt(f, n);
 }
+/* a unicast probe request to our AP: the router answers it even while associated, so a
+ * silent stretch can be told from a dead link without tearing the link down */
+static void send_probe(void){
+    u8 f[64]; memset(f, 0, sizeof f);
+    f[0] = 0x40;                                                  /* probe request */
+    memcpy(f + 4, J.ap.bssid, 6); memcpy(f + 10, drv_mac(), 6); memcpy(f + 16, J.ap.bssid, 6);
+    u32 n = 24, sl = (u32)strlen(J.ap.ssid);
+    if(sl > 32) sl = 32;
+    f[n++] = 0; f[n++] = (u8)sl; memcpy(f + n, J.ap.ssid, sl); n += sl;
+    f[n++] = 1; f[n++] = 4; f[n++] = 0x82; f[n++] = 0x84; f[n++] = 0x8B; f[n++] = 0x96;   /* supported rates */
+    send_mgmt(f, n);
+}
+
 static void send_assoc(void){
     u8 f[200];
     u32 rl = 0; const u8 *rsn = J.secure ? wpa_sta_rsn_ie(&rl) : 0;
@@ -355,9 +370,23 @@ static int wired_has_link(void){
     return w && w != wifi_nic() && w->link && w->link();
 }
 
+/* The link went away: say why in the log, remember the network and come back with growing
+ * patience — 3 s, 6 s, 12 s ... up to a minute — forever while the radio is on. A router that
+ * reboots or a momentary fade must never leave the machine offline until somebody notices. */
+static void schedule_rejoin(const char *why){
+    char len[16]; num(len, (u32)(J.last_seen ? (timer_ticks() - J.last_seen) / 100 : 0));
+    WLOG("link lost (%s): last frame from the router %s s ago, drop #%d; rejoining %s in %u ms (try #%d)",
+         why, len, J.drops + 1, J.ssid, (unsigned)(J.rejoin_backoff ? J.rejoin_backoff : 300u) * 10u, J.rejoins + 1);
+    J.drops++;
+    if(!J.rejoin_backoff) J.rejoin_backoff = 300;                 /* 300 ticks = 3 s */
+    J.rejoin = 1; J.rejoin_at = timer_ticks() + J.rejoin_backoff; strcpy(J.rejoin_ssid, J.ssid);
+    J.rejoin_backoff *= 2; if(J.rejoin_backoff > 6000) J.rejoin_backoff = 6000;
+}
+
 static void link_up(void){
     J.st = J_UP;
     J.last_beacon = timer_ticks(); J.last_tx = J.last_beacon;
+    J.last_seen = J.last_beacon; J.last_probe = 0; J.probe_out = 0; J.rejoin_backoff = 0; J.up_since = J.last_beacon;
     int fresh = 0;                                                  /* a network that was typed in or is new: say whether it is kept */
     if(J.have_pass){ fresh = 1; remembered = (J.secure ? saved_put(J.ssid, J.pmk) : saved_put(J.ssid, 0)) == 0 ? 1 : -1; }
     else if(!J.secure && saved_find(J.ssid) < 0){ fresh = 1; remembered = saved_put(J.ssid, 0) == 0 ? 1 : -1; }
@@ -409,6 +438,7 @@ int wifi_connect(const char *ssid, const char *pass){
     J.ap = *ap;
     strcpy(J.ssid, ssid);
     J.keys_try = 0;
+    J.rejoin = 0; J.rejoin_ssid[0] = 0; J.rejoin_backoff = 0;       /* a deliberate join replaces any pending rejoin */
     if(join_start() != 0){ say("The Wi-Fi card refused to tune to the channel.", "", ""); return -1; }
     say("Joining ", ssid, "...");
     WLOG("%s: channel %u, %s, signal %d dBm", ssid, ap->chan, J.secure ? "WPA2" : "open", ap->rssi);
@@ -467,10 +497,9 @@ static void rx_mgmt_join(const u8 *f, u32 len){
             drop_link(0);
         } else {
             int was_up = J.st == J_UP;
-            char keep[33]; strcpy(keep, J.ssid);
             drop_link(0);
             say("The router disconnected the Wi-Fi (reason ", n, ").");
-            if(was_up){ J.rejoin = 3; J.rejoin_at = timer_ticks() + 200; strcpy(J.rejoin_ssid, keep); }
+            if(was_up) schedule_rejoin("router deauthenticated us");
         }
     }
 }
@@ -554,6 +583,9 @@ static void tally(const u8 *f, u32 len, int type, int sub){
 static void handle_frame(const u8 *f, u32 len, int rssi, u8 chan){
     if(len < 10) return;
     int type = (f[0] >> 2) & 3, sub = f[0] >> 4;
+    /* the transmitter address is at offset 10 in every 802.11 header flavour we take:
+     * any AP frame at all — beacon, probe answer, acknowledged data — proves the link lives */
+    if(J.st >= J_ASSOC && len >= 16 && same6(f + 10, J.ap.bssid)) J.last_seen = timer_ticks();
     if(J.st == J_KEYS) tally(f, len, type, sub);
     if(type == 0){
         if(len < 24) return;
@@ -763,7 +795,16 @@ void wifi_tick(void){
         auto_pending = 0;
         static wifi_net_t l[WIFI_MAX_NETS];
         int n = wifi_nets(l, WIFI_MAX_NETS);
-        for(int i = 0; i < n; i++) if(l[i].saved && l[i].sec != WIFI_SEC_OTHER){ wifi_connect(l[i].ssid, 0); break; }
+        int joined = 0;
+        if(J.rejoin_ssid[0])                                        /* a rejoin after a drop: the same network first */
+            for(int i = 0; i < n && !joined; i++)
+                if(strcmp(l[i].ssid, J.rejoin_ssid) == 0 && l[i].sec != WIFI_SEC_OTHER){ joined = wifi_connect(l[i].ssid, 0) == 0; }
+        if(!joined)
+            for(int i = 0; i < n; i++) if(l[i].saved && l[i].sec != WIFI_SEC_OTHER){ wifi_connect(l[i].ssid, 0); break; }
+        if(!joined && J.rejoin){                                    /* not heard this scan: keep trying forever while the radio is on */
+            J.rejoin_at = now + J.rejoin_backoff; if(J.rejoin_backoff < 6000) J.rejoin_backoff *= 2;
+            WLOG("the network was not heard: trying again in %u ms", (unsigned)J.rejoin_backoff * 10u);
+        } else if(joined) J.rejoin_ssid[0] = 0;
     }
 
     switch(J.st){
@@ -799,26 +840,32 @@ void wifi_tick(void){
             drop_link(0);
         }
         break;
-    case J_UP:
-        if(now - J.last_beacon > 1000){
-            WLOG("no beacon from the router for 10 s: the link is lost");
-            char keep[33]; strcpy(keep, J.ssid);
+    case J_UP: {
+        u64 quiet = now - J.last_seen;
+        if(quiet > 3000){                                       /* 30 s without a single frame from the AP, probes included: truly gone */
             drop_link(0);
-            say("The Wi-Fi signal was lost.", "", "");
-            J.rejoin = 3; J.rejoin_at = now + 300; strcpy(J.rejoin_ssid, keep);
-        } else if(now - J.last_tx > 2000){                            /* keep-alive: a null data frame, so the router does not forget us */
+            say("The Wi-Fi signal was lost. Reconnecting...", "", "");
+            schedule_rejoin("no frame from the router for 30 s");
+        } else if(quiet > 1000 && now - J.last_probe > 300){    /* 10 s quiet: ask before believing it */
+            if(!J.probe_out) WLOG("no frame from the router for %u s: probing (not dropping the link yet)", (unsigned)(quiet / 100));
+            J.probe_out = 1; J.last_probe = now;
+            send_probe();
+        } else if(J.probe_out && quiet <= 1000){
+            J.probe_out = 0; WLOG("the router answered the probe: the link is fine");
+        }
+        if(J.st == J_UP && now - J.last_tx > 500){              /* keep-alive every 5 s: a null data frame, so the router does not forget us */
             u8 nf[24]; memset(nf, 0, sizeof nf);
             nf[0] = 0x48; nf[1] = 0x01;
             memcpy(nf + 4, J.ap.bssid, 6); memcpy(nf + 10, drv_mac(), 6); memcpy(nf + 16, J.ap.bssid, 6);
             J.last_tx = now;
             drv_tx2(nf, 24, 1, 0);
         }
-        break;
+        break; }
     default: break;
     }
     if(J.rejoin && J.st == J_IDLE && now >= J.rejoin_at && !scan_stage){
-        J.rejoin--;
-        J.rejoin_at = now + 600;
+        J.rejoins++;
+        J.rejoin_at = now + 60000;                                  /* safety net only: the scan-end handler re-arms sooner (above) */
         wifi_scan();                                                  /* find it again, then join with the saved key */
         auto_pending = 1;
     }
@@ -852,13 +899,11 @@ void wifi_autostart(void){
     /* stage 2: did it work? */
     if(J.st == J_UP){ a_stage = 3; return; }
     if(J.st != J_IDLE || scan_stage || auto_pending){ a_at = now + 100; return; }
-    if(++a_tries >= 3){
-        a_stage = 3;
-        say("Could not join a saved network. Look for it in Settings > Network.", "", "");
-        a_gave_up("Could not join a saved network. Look in Settings > Network.", "");
-        return;
-    }
-    a_stage = 1; a_at = now + 200;
+    /* Never give up for good while the radio is on: routers reboot, the switch gets flipped,
+     * a scan misses. The wait grows to a minute and stays there; the note is said once. */
+    a_tries++;
+    if(a_tries == 3){ say("Could not join a saved network yet. It keeps trying; look in Settings > Network.", "", ""); a_gave_up("Wi-Fi is still trying to connect in the background.", ""); }
+    { u32 wait = 200u << (a_tries > 4 ? 4 : a_tries); if(wait > 6000) wait = 6000; a_stage = 1; a_at = now + wait; }
 }
 
 /* "Not now" at the start-up step: Wi-Fi stays off until it is switched on in Settings */

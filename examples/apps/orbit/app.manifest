@@ -1,0 +1,9 @@
+id=ORBIT
+name=Orbit
+version=1.0.0
+author=Am-Droid
+icon=13
+desc=Three planets circling a sun, written in Fuss
+perms=framebuffer,input
+requires=amdroid1+
+entry=MAIN.FAS

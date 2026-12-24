@@ -1,0 +1,38 @@
+# Limits probe (in-kernel): dict inserts, array push, string concat.
+fn rgb(r, g, b) { ret r * 65536 + g * 256 + b }
+bg    = rgb(16, 20, 24)
+white = rgb(242, 245, 247)
+muted = rgb(154, 167, 176)
+none  = 0 - 1
+
+t0 = ticks()
+d = {}
+i = 0
+while i < 100000 {
+    d[str(i)] = i
+    i = i + 1
+}
+t1 = ticks()
+a = []
+for j in range(0, 1000000) { push(a, j) }
+t2 = ticks()
+s = ""
+for j in range(0, 20000) { s = s + "x" }
+t3 = ticks()
+
+alive = true
+while alive {
+    k = poll_key()
+    while k != none {
+        if k == 27 or k == 113 or k == 81 { alive = false }
+        k = poll_key()
+    }
+    fb_clear(bg)
+    fb_text(80, 60, "Fuss limits (in-kernel)", white, bg)
+    fb_text(80, 120, "dict 100k inserts: n=" + str(len(d)) + " v=" + str(d["99999"]) + " ticks=" + str(t1 - t0), muted, bg)
+    fb_text(80, 160, "push 1m: len=" + str(len(a)) + " last=" + str(a[999999]) + " ticks=" + str(t2 - t1), muted, bg)
+    fb_text(80, 200, "strcat 20k: len=" + str(len(s)) + " ticks=" + str(t3 - t2), muted, bg)
+    fb_text(80, 260, "(ticks are 10 ms; Esc or Q exits)", muted, bg)
+    fb_present()
+    sleep_ms(16)
+}

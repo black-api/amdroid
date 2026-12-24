@@ -5,18 +5,22 @@
 #include "amdroid/types.h"
 
 /* ---------- values ---------- */
-enum { V_NUM, V_STR, V_BOOL, V_ARR, V_STRUCT };
+enum { V_NUM, V_STR, V_BOOL, V_ARR, V_STRUCT, V_BYTES, V_DICT };
 
 typedef struct Val Val;
 typedef struct Arr { Val *items; int len, cap; } Arr;
 typedef struct Obj { const char *type; const char **keys; Val *vals; int n; } Obj;
-struct Val { u8 t; union { double n; const char *s; Arr *a; Obj *o; }; };  /* 16 bytes */
+typedef struct Bytes { unsigned char *data; int len, cap; } Bytes;
+typedef struct Dict { const char **keys; Val *vals; int n, cap; int *buckets; int *next; int nbuckets; } Dict;   /* buckets/next: hash index into the insertion-ordered keys/vals */
+struct Val { u8 t; union { double n; const char *s; Arr *a; Obj *o; Bytes *by; Dict *d; }; };  /* 16 bytes */
 
 static inline Val fz_num(double d){ Val v; v.t = V_NUM; v.n = d; return v; }
 static inline Val fz_bool(int b){ Val v; v.t = V_BOOL; v.n = b ? 1 : 0; return v; }
 static inline Val fz_strv(const char *s){ Val v; v.t = V_STR; v.s = s; return v; }
 static inline Val fz_arrv(Arr *a){ Val v; v.t = V_ARR; v.a = a; return v; }
 static inline Val fz_objv(Obj *o){ Val v; v.t = V_STRUCT; v.o = o; return v; }
+static inline Val fz_bytesv(Bytes *b){ Val v; v.t = V_BYTES; v.by = b; return v; }
+static inline Val fz_dictv(Dict *d){ Val v; v.t = V_DICT; v.d = d; return v; }
 /* numeric value for arithmetic: strings, arrays and structs count as 0 */
 static inline double fz_numval(Val v){ return (v.t == V_NUM || v.t == V_BOOL) ? v.n : 0.0; }
 
@@ -24,7 +28,13 @@ static inline double fz_numval(Val v){ return (v.t == V_NUM || v.t == V_BOOL) ? 
 typedef enum {
     N_NUM, N_STR, N_BOOL, N_IDENT, N_BIN, N_UN, N_ARRAYLIT, N_INDEX, N_SETINDEX,
     N_FIELD, N_SETFIELD, N_ASSIGN, N_PRINT, N_IF, N_WHILE, N_FOR, N_BLOCK,
-    N_CALL, N_FN, N_RET, N_EXPRSTMT, N_STRUCTDEF, N_STRUCTLIT, N_BREAK, N_CONTINUE, N_EXIT
+    N_CALL, N_FN, N_RET, N_EXPRSTMT, N_STRUCTDEF, N_STRUCTLIT, N_BREAK, N_CONTINUE, N_EXIT,
+    N_DICTLIT,   /* kids: key,value,key,value... (keys are N_STR) */
+    N_METHOD,    /* sval: method name; l: receiver; kids: args */
+    N_TERNARY,   /* l: cond, r: then, els: else */
+    N_SWITCH,    /* l: scrutinee, kids: N_CASE (l: value or NULL, r: block, bval: 1=default) */
+    N_CASE,
+    N_GLOBAL     /* kids: N_IDENT names declared global in this fn */
 } NodeType;
 
 enum { OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_LT, OP_LE, OP_GT, OP_GE,
@@ -53,7 +63,7 @@ struct Node {
 
 typedef struct { const char *name; const char **keys; int n; } StructDef;
 #define FZ_MAX_STRUCTS 64
-#define FZ_MAX_ARGS 8
+#define FZ_MAX_ARGS 12
 
 /* string builder */
 typedef struct { char *b; int len, cap; } Sb;
@@ -106,6 +116,8 @@ char *fz_tostr(Val v);
 void  fz_emit(Sb *sb, Val v, int depth);
 void  fz_arr_push(Arr *a, Val v);
 Arr  *fz_arr_new(void);
+Node *fz_fn_find(const char *name);   /* front.c: user function by name, or NULL */
+int   fz_dict_find(Dict *d, const char *key);   /* eval.c: index or -1 */
 
 /* ---------- one program's interpreter state ----------
  * Everything the interpreter keeps in globals, so a program running in a window can be
@@ -125,7 +137,7 @@ typedef struct {
     /* lib.c */
     u64 rng_state; int rng_seeded; Arr *files_acc;
     /* gc.c */
-    unsigned char *arena_mem, *arena_lo, *arena_hi; void *freelist; void *blkindex; size_t nblk;
+    unsigned char *arena_mem, *arena_lo, *arena_hi; void *freelist; void *blkindex; size_t nblk, blkcap;
     void *mstack; size_t nmstack, capmstack; u32 arena_want;
 } fz_state_t;
 void fz_state_save(fz_state_t *s);
@@ -136,6 +148,7 @@ void fz_run_swap(fz_state_t *s, int save);
 void fz_lib_swap(fz_state_t *s, int save);
 void fz_gc_swap(fz_state_t *s, int save);
 void fz_gc_release(fz_state_t *s);           /* frees a saved state's heap */
+void fz_gc_arena_want(u32 want);             /* gc.c: arena size for the next arena_init */
 
 /* ---------- programs running in windows (task.c) ---------- */
 struct fz_task;
@@ -147,10 +160,15 @@ void fz_task_present(void);                  /* fb_present: a frame is ready */
 void fz_task_sleep(u32 ms);
 void fz_task_wait(void);                     /* nothing to do until the next tick */
 int  fz_task_key(void);                      /* -1 when none */
+void fz_task_key_unget(int c);               /* put one key back for poll_key() */
 int  fz_task_key_down(int c);                /* 1 while that key is held down */
 int  fz_task_click(void);                    /* 1 when the window was clicked */
 int  fz_task_click_x(void);
 int  fz_task_click_y(void);
+void fz_task_mouse_state(int *x, int *y, int *down);
+const char *fz_task_prog_path(void);   /* the running program's path, or "" */
+void fz_cons_mouse_note(int x, int y, int down, int pressed);  /* lib.c: ui.c shares its console pointer here */
+void fz_task_set_hide_cursor(int on);
 void fz_task_error(const char *msg);
 
 /* ---------- builtins (lib.c, r3d.c) ---------- */
@@ -165,6 +183,18 @@ void fz_release_resources(void *owner);  /* a program ended: textures, picture, 
 extern const BDef snd_defs[];            /* snd.c: sound effects and a mixer */
 extern const int snd_ndefs;
 void snd_release(void *owner);
+extern const BDef ui_defs[];             /* ui.c: immediate-mode widgets (mui painters) */
+extern const int ui_ndefs;
+void ui_release(void *owner);
+extern const BDef m3d_defs[];            /* m3d.c: real 3D boxes/wedges, a perspective camera */
+extern const int m3d_ndefs;
+extern const BDef mesh_defs[];           /* mesh.c: .obj/.gltf/.glb/.fbx loading for editors */
+extern const int mesh_ndefs;
+void mesh_release(void *owner);
+extern const BDef aw_defs[];             /* aw.c: AW (Any Widget) declarative layout GUI */
+extern const int aw_ndefs;
+void aw_release(void *owner);
+void m3d_release(void *owner);
 void snd_pump(void);
 void r3d_release(void *owner);           /* a program ended: give back its textures and picture */
 int  fz_builtin_find(const char *name);

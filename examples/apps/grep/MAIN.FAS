@@ -1,0 +1,150 @@
+# Grep - search text in every readable file on the disk root.
+# Type a query, press Enter (or click Search). Matches are shown as
+# FILE:LINE: text, and also saved to GREPOUT.TXT. Esc leaves.
+
+fn rgb(r, g, b) { ret r * 65536 + g * 256 + b }
+
+fn is_adp(n) {
+    if len(n) < 4 { ret false }
+    ret upper(substr(n, len(n) - 4)) == ".ADP"
+}
+
+bg     = rgb(16, 20, 24)
+bar    = rgb(28, 35, 40)
+panel  = rgb(24, 30, 36)
+accent = rgb(61, 220, 151)
+white  = rgb(242, 245, 247)
+muted  = rgb(154, 167, 176)
+dim    = rgb(110, 125, 135)
+
+w = fb_width()
+h = fb_height()
+margin = 24
+phone = env("PHONE") == "1"
+if phone { margin = 16 }
+
+query = ""
+results = []
+status = "Type what to search for, then press Enter."
+scroll = 0
+searchreq = 0
+none = 0 - 1
+running = true
+
+field_y = 68
+field_h = 30
+btn_w = 110
+btn_x = w - margin - btn_w
+field_w = btn_x - margin - 12
+
+while running {
+    # ---------- input ----------
+    k = poll_key()
+    while k != none {
+        if k == 27 { running = false }
+        if k == 10 or k == 13 { searchreq = 1 }
+        if k == 129 or k == 150 {
+            if scroll > 0 { scroll = scroll - 1 }
+        }
+        if k == 130 or k == 151 {
+            scroll = scroll + 1
+        }
+        if k == 8 {
+            if len(query) > 0 { query = substr(query, 0, len(query) - 1) }
+        }
+        if k >= 97 and k <= 122 { query = query + substr("abcdefghijklmnopqrstuvwxyz", k - 97, 1) }
+        if k >= 65 and k <= 90 { query = query + substr("ABCDEFGHIJKLMNOPQRSTUVWXYZ", k - 65, 1) }
+        if k >= 48 and k <= 57 { query = query + substr("0123456789", k - 48, 1) }
+        if k == 32 { query = query + " " }
+        if k == 46 { query = query + "." }
+        if k == 45 { query = query + "-" }
+        if k == 95 { query = query + "_" }
+        if len(query) > 48 { query = substr(query, 0, 48) }
+        k = poll_key()
+    }
+    if poll_click() == 1 {
+        cx = floor(num(env("CLICK_X")))
+        cy = floor(num(env("CLICK_Y")))
+        if cx >= btn_x and cx < btn_x + btn_w and cy >= field_y and cy < field_y + field_h {
+            searchreq = 1
+        }
+    }
+
+    # ---------- run the search ----------
+    if searchreq == 1 {
+        searchreq = 0
+        if len(query) == 0 {
+            status = "Type a query first."
+        } else {
+            results = []
+            scroll = 0
+            qlow = lower(query)
+            names = files()
+            searched = 0
+            i = 0
+            while i < len(names) {
+                name = names[i]
+                if not is_adp(name) and name != "GREPOUT.TXT" {
+                    text = read_file(name)
+                    lines = split(text, "\n")
+                    searched = searched + 1
+                    j = 0
+                    while j < len(lines) {
+                        ln = lines[j]
+                        if contains(lower(ln), qlow) {
+                            show = ln
+                            if len(show) > 90 { show = substr(show, 0, 90) }
+                            push(results, name + ":" + str(j + 1) + ": " + show)
+                        }
+                        j = j + 1
+                    }
+                }
+                i = i + 1
+            }
+            write_file("GREPOUT.TXT", join(results, "\n"))
+            status = str(len(results)) + " matches in " + str(searched) + " files - saved to GREPOUT.TXT"
+        }
+    }
+
+    # ---------- draw ----------
+    vis = floor((h - 190) / 20)
+    if vis < 1 { vis = 1 }
+    max_extra = len(results) - vis
+    if max_extra < 0 { max_extra = 0 }
+    if scroll > max_extra { scroll = max_extra }
+    if scroll < 0 { scroll = 0 }
+
+    fb_clear(bg)
+    fb_rect(0, 0, w, 48, bar)
+    fb_text(margin, 16, "grep - search files on this disk", muted, bar)
+
+    # search field + button
+    fb_rrect(margin, field_y, field_w, field_h, 6, panel)
+    fb_rrect(margin + 1, field_y + 1, field_w - 2, field_h - 2, 5, panel)
+    qshow = query
+    if qshow == "" { qshow = "type to search..." }
+    fb_text(margin + 10, field_y + 8, qshow, white, panel)
+    fb_rect(margin + 10 + len(query) * 8, field_y + 22, 7, 2, accent)
+    fb_rrect(btn_x, field_y, btn_w, field_h, 6, accent)
+    fb_text(btn_x + 28, field_y + 8, "SEARCH", bg, accent)
+
+    fb_text(margin, field_y + field_h + 14, status, muted, bg)
+
+    # results
+    ry = field_y + field_h + 44
+    i = scroll
+    row = 0
+    while i < len(results) and row < vis {
+        fb_text(margin, ry + row * 20, results[i], white, bg)
+        i = i + 1
+        row = row + 1
+    }
+    if len(results) == 0 {
+        fb_text(margin, ry, "No matches yet.", dim, bg)
+    }
+
+    hint = "Enter = search   Up/Down = scroll   Esc = leave"
+    fb_text(margin, h - 28, hint, dim, bg)
+    fb_present()
+    sleep_ms(16)
+}

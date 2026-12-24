@@ -23,7 +23,7 @@ static int owned;
 static u32 last_ip;
 static u16 last_port;
 
-static void rx(u32 src, u16 sport, const u8 *d, u32 n){
+static void rx(u32 src, u16 sport, u16 dport, const u8 *d, u32 n){ (void)dport;
     int nt = (qt + 1) % QN;
     if(nt == qh) return;                                 /* full: drop it */
     if(n > QMAX - 1) n = QMAX - 1;

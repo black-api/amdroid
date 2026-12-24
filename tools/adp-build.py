@@ -20,7 +20,7 @@ import re
 import sys
 
 REQUIRED = ("id", "name", "version", "entry", "requires")
-KNOWN = ("id", "name", "version", "author", "icon", "desc", "perms", "requires", "entry", "sha256")
+KNOWN = ("id", "name", "version", "author", "icon", "desc", "perms", "requires", "device", "devices", "entry", "sha256")
 PERMS_KNOWN = ("framebuffer", "input", "storage", "network", "system")
 PERMS_DANGEROUS = ("storage", "network", "system")
 
@@ -161,12 +161,15 @@ class FussSemanticAnalyzer:
         perms_set = {p.strip().lower() for p in declared_perms.split(",") if p.strip()}
         dangerous_storage = {"write_file", "delete_file", "mkdir_p", "write_ppm"}
         dangerous_network = {"tcp_connect", "tcp_send", "tcp_recv", "net_up", "net_open", "net_send", "net_recv", "net_myip"}
+        dangerous_system = {"shell_run", "aw_sysdialog"}
 
         for call in self.calls:
             if call in dangerous_storage and "storage" not in perms_set:
                 sys.stderr.write(f"  {C_YELLOW}[WARN]{C_RESET}   Capability mismatch: uses '{call}()' without 'storage' permission (installer will block)\n")
             if call in dangerous_network and "network" not in perms_set:
                 sys.stderr.write(f"  {C_YELLOW}[WARN]{C_RESET}   Capability mismatch: uses '{call}()' without 'network' permission (installer will block)\n")
+            if call in dangerous_system and "system" not in perms_set:
+                sys.stderr.write(f"  {C_YELLOW}[WARN]{C_RESET}   Capability mismatch: uses '{call}()' without 'system' permission (installer will block)\n")
 
         return {
             "functions": self.functions,
@@ -180,7 +183,7 @@ def collect_files(proj):
     files = []
     for fn in sorted(os.listdir(proj)):
         p = os.path.join(proj, fn)
-        if not os.path.isfile(p) or fn in ("app.manifest", "store.meta"):
+        if not os.path.isfile(p) or fn in ("app.manifest", "store.meta", "CONVERT_NOTES.md"):
             continue
         name = fn.upper()
         if not valid_83(name):

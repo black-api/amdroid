@@ -17,6 +17,7 @@
 #include "amdroid/keyboard.h"
 #include "amdroid/font.h"
 #include "amdroid/rtc.h"
+#include "amdroid/netclock.h"
 #include "amdroid/fb.h"
 #include "amdroid/timer.h"
 
@@ -78,7 +79,7 @@ static void fmt_when(const tel_log_t *e, char *out, u32 cap){
     static const char *mon[13] = { "", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
                                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
     rtc_time_t now;
-    rtc_read(&now);
+    clock_display_time(&now);
     char hh[4], mm[4];
     two(hh, e->hour); two(mm, e->min);
     out[0] = 0;

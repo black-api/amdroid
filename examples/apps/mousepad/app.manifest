@@ -1,0 +1,9 @@
+id=MOUSEPAD
+name=Mousepad
+version=1.0
+author=Porter
+icon=10
+desc=A real text editor on the Fuss SrcView widget + GUI parts
+perms=framebuffer,input,storage
+requires=amdroid1.10+
+entry=MAIN.FAS

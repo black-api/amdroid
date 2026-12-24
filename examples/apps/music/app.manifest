@@ -1,0 +1,9 @@
+id=MUSIC
+name=Music Player
+version=1.0.0
+author=Am-Droid
+icon=9
+desc=A tiny MP3 player built with the ui.* widgets; fork MAIN.FAS
+perms=framebuffer,input,storage
+requires=amdroid1+
+entry=MAIN.FAS

@@ -310,14 +310,14 @@ int main(void){
     wifi_disconnect(); wifi_stop();
     CHECK(wifi_state() == WS_OFF, "radio off again");
 
-    /* the router never shows: three tries, then it says so and stops */
+    /* the router never shows: it keeps trying forever (with growing waits), saying so once */
     miss_scans = 99;
     CHECK(wifi_start() == 0, "radio on again re-arms the automatic join");
     for(int i = 0; i < 8000; i++){ now_ticks++; wifi_tick(); wifi_autostart(); }
-    CHECK(wifi_state() == WS_READY && strstr(wifi_text(), "Could not join a saved network"), "gives up after three tries (%s)", wifi_text());
+    CHECK(wifi_state() != WS_UP, "never joins a router that is not there (%d, %s)", wifi_state(), wifi_text());
     {
         const char *an = wifi_autostart_note();
-        CHECK(an && strstr(an, "Could not join a saved network"), "and tells the desktop, for a notification (%s)", an ? an : "-");
+        CHECK(an && strstr(an, "still trying"), "and tells the desktop once, while it keeps trying (%s)", an ? an : "-");
     }
     CHECK(wifi_autostart_note() == 0, "once");
     miss_scans = 0;
@@ -454,10 +454,14 @@ int main(void){
         CHECK(wifi_nic()->recv(in, sizeof in, &il) == 1 && il == 74, "broadcast with the new group key");
     }
     CHECK(wifi_rssi() < 0 && wifi_rate() == 24, "rssi %d rate %d", wifi_rssi(), wifi_rate());
-    /* ---- the router goes silent: the link is declared lost within 10 s, then the saved key rejoins on its own ---- */
+    /* ---- the router goes silent: 10 s quiet only probes (a healthy link whose beacons the
+     * firmware no longer hands up must not be torn down); 30 s of nothing drops it, then the
+     * saved key rejoins on its own ---- */
     A.on = 0;
-    for(int i = 0; i < 1100 && wifi_state() == WS_UP; i++) run(1);
-    CHECK(wifi_state() != WS_UP, "no beacons for 10 s drops the link (%d)", wifi_state());
+    for(int i = 0; i < 1100; i++) run(1);
+    CHECK(wifi_state() == WS_UP, "10 s without a frame: probing, link still up (%d)", wifi_state());
+    for(int i = 0; i < 2500 && wifi_state() == WS_UP; i++) run(1);
+    CHECK(wifi_state() != WS_UP, "30 s without a frame drops the link (%d)", wifi_state());
     CHECK(attached == 0, "stack back on the cable after a lost link");
     ap_attach(&aps[0]);                                              /* the router comes back */
     until_state(WS_UP, 3000);

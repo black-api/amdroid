@@ -40,6 +40,12 @@ typedef struct proc {
     u64 cycles;                 /* CPU time used, in TSC cycles */
     u64 sleep_until;            /* in proc_sleep_ticks: not picked to run before this tick... */
     int wake;                   /* ...unless proc_wake set this */
+    int is_linux;               /* runs under the Linux syscall ABI */
+    char exepath[64];           /* canonical FAT path (Linux ABI INDEX.TXT lookup) */
+    u64 fs_base, gs_base;       /* TLS bases, saved/restored on switch (Linux threads) */
+    u64 tidptr;                 /* CLONE_CHILD_CLEARTID target (0 = none) */
+    int is_thread;              /* created via clone(CLONE_THREAD): shares cr3 + fd table */
+    u64 futex_addr;             /* futex word this proc is blocked on (0 = none) */
     u8 fx[512] __attribute__((aligned(16)));   /* saved SSE/x87 state */
 } proc_t;
 
@@ -87,6 +93,20 @@ void sched_init(void){
 int proc_current(void){ return cur; }
 int proc_uid(int pid){ return (pid >= 0 && pid < MAX_PROCS) ? procs[pid].uid : -1; }
 void proc_set_uid(int pid, int uid){ if(pid >= 0 && pid < MAX_PROCS) procs[pid].uid = uid; }
+void proc_set_linux(int pid, int on){ if(pid >= 0 && pid < MAX_PROCS) procs[pid].is_linux = on ? 1 : 0; }
+int proc_is_linux(int pid){ return (pid >= 0 && pid < MAX_PROCS) ? procs[pid].is_linux : 0; }
+void proc_set_exepath(int pid, const char *path){
+    if(pid < 0 || pid >= MAX_PROCS) return;
+    size_t n = path ? strlen(path) : 0;
+    if(n >= sizeof procs[pid].exepath) n = sizeof procs[pid].exepath - 1;
+    if(path) memcpy(procs[pid].exepath, path, n);
+    procs[pid].exepath[n] = 0;
+}
+const char *proc_exepath(int pid){
+    return (pid >= 0 && pid < MAX_PROCS) ? procs[pid].exepath : "";
+}
+u64 proc_kstack_top(int pid){ return (pid >= 0 && pid < MAX_PROCS) ? procs[pid].kstack_top : 0; }
+u64 proc_cr3_of(int pid){ return (pid >= 0 && pid < MAX_PROCS) ? procs[pid].cr3 : 0; }
 
 /* Sets the arguments a new process starts with: argc in rdi, argv in rsi. */
 void proc_set_args(int pid, u64 argc, u64 argv_va){
@@ -114,10 +134,10 @@ int proc_create_user(const char *name, u64 entry, u64 user_sp, u64 cr3, u64 arg)
     memset(f, 0, FRAME_WORDS * 8);
     f[9] = arg;                /* rdi */
     f[17] = entry;             /* rip */
-    f[18] = SEL_UCODE;         /* cs */
+    f[18] = 0x3B;              /* cs: SEL_UCODE64 (sysretq pair; iretq accepts it too) */
     f[19] = 0x202;            /* rflags: IF set */
     f[20] = user_sp;           /* rsp */
-    f[21] = SEL_UDATA;         /* ss */
+    f[21] = 0x33;              /* ss: SEL_UDATA64 */
     p->krsp = f;
     p->cr3 = cr3;
     p->uid = procs[cur].uid;   /* inherits the creator's user */
@@ -130,10 +150,72 @@ int proc_create_user(const char *name, u64 entry, u64 user_sp, u64 cr3, u64 arg)
     return pid;
 }
 
-/* Frees a dead process's kernel stack and address space. Never the one running. */
+/* Creates a thread: a new proc sharing the caller's address space, starting
+ * at the clone syscall return point with rax=0 (the glibc clone wrapper's
+ * child path). frame is the parent's syscall frame (22 words). Returns the
+ * child pid or -1. */
+int proc_clone_thread(u64 *frame, u64 child_stack, u64 tls, int has_tls, u64 ctid, int clear_sighand){
+    proc_t *parent = &procs[cur];
+    if(!parent->is_linux) return -1;
+    int pid = proc_create_user(parent->name, frame[17], child_stack, parent->cr3, 0);
+    if(pid < 0) return -1;
+    proc_t *c = &procs[pid];
+    c->is_thread = 1;
+    c->is_linux = 1;
+    c->detached = 1;              /* kernel reaps it; joiners sync via tidptr futex */
+    c->tidptr = ctid;
+    if(parent->exepath[0]) strcpy(c->exepath, parent->exepath);
+    if(clear_sighand) memset(c->sig_handler, 0, sizeof c->sig_handler);   /* CLONE_CLEAR_SIGHAND */
+    else memcpy(c->sig_handler, parent->sig_handler, sizeof c->sig_handler);
+    {   /* inherit current FS/GS unless CLONE_SETTLS supplied a new TLS base */
+        u32 lo, hi;
+        __asm__ volatile("rdmsr":"=a"(lo),"=d"(hi):"c"(0xC0000101u));
+        c->gs_base = ((u64)hi << 32) | lo;
+        if(has_tls) c->fs_base = tls;
+        else {
+            __asm__ volatile("rdmsr":"=a"(lo),"=d"(hi):"c"(0xC0000100u));
+            c->fs_base = ((u64)hi << 32) | lo;
+        }
+    }
+    /* child resumes at the parent's syscall return with rax=0, rsp=child_stack */
+    memcpy(c->krsp, frame, FRAME_WORDS * 8);
+    c->krsp[14] = 0;
+    c->krsp[20] = child_stack;
+    return pid;
+}
+
+/* Futex: mark the current proc blocked on addr (its saved frame resumes with
+ * rax=0 when woken; spurious wakes are fine, glibc rechecks the word). */
+void proc_futex_wait_mark(u64 addr){
+    procs[cur].futex_addr = addr;
+    procs[cur].state = P_BLOCKED;
+}
+int proc_futex_wake(u64 addr, int nr){
+    int woken = 0;
+    for(int i = 1; i < MAX_PROCS && woken < nr; i++){
+        proc_t *p = &procs[i];
+        if(p->state == P_BLOCKED && p->futex_addr == addr){
+            p->state = P_READY;
+            p->futex_addr = 0;
+            woken++;
+        }
+    }
+    return woken;
+}
+
+/* Frees a dead process's kernel stack and address space. Never the one running.
+ * A space shared with live threads (clone CLONE_VM) is freed only when the
+ * last sharer dies. */
 static void reap(proc_t *p){
     if(p->kstack){ kfree(p->kstack); p->kstack = NULL; }
-    if(p->cr3 && p->cr3 != kernel_cr3 && p->cr3 != loaded_cr3) vm_free_space(p->cr3);
+    if(p->cr3 && p->cr3 != kernel_cr3 && p->cr3 != loaded_cr3){
+        int shared = 0;
+        for(int i = 1; i < MAX_PROCS; i++)
+            if(&procs[i] != p && procs[i].state != P_FREE && procs[i].cr3 == p->cr3){ shared = 1; break; }
+        if(!shared){
+            if(p->is_linux) vm_free_space_linux(p->cr3); else vm_free_space(p->cr3);
+        }
+    }
     p->cr3 = 0;
     p->state = P_FREE;
 }
@@ -236,10 +318,23 @@ int proc_sigreturn(u64 *frame){
     return 0;
 }
 
+static void save_fs_gs(proc_t *p){
+    u32 lo, hi;
+    __asm__ volatile("rdmsr":"=a"(lo),"=d"(hi):"c"(0xC0000100u));
+    p->fs_base = ((u64)hi << 32) | lo;
+    __asm__ volatile("rdmsr":"=a"(lo),"=d"(hi):"c"(0xC0000101u));
+    p->gs_base = ((u64)hi << 32) | lo;
+}
+static void restore_fs_gs(proc_t *p){
+    __asm__ volatile("wrmsr"::"a"((u32)p->fs_base),"d"((u32)(p->fs_base >> 32)),"c"(0xC0000100u):"memory");
+    __asm__ volatile("wrmsr"::"a"((u32)p->gs_base),"d"((u32)(p->gs_base >> 32)),"c"(0xC0000101u):"memory");
+}
+
 u64 *sched_switch(u64 *frame){
     charge();
     proc_t *from = &procs[cur];
     from->krsp = frame;
+    save_fs_gs(from);
     if(from->state == P_RUNNING) from->state = P_READY;
 
     proc_t *to = 0;
@@ -273,12 +368,29 @@ u64 *sched_switch(u64 *frame){
         if(i != cur && procs[i].state == P_ZOMBIE && procs[i].detached) reap(&procs[i]);
     if(to->kstack_top) gdt_set_rsp0(to->kstack_top);
     cur_fx_ptr = to->fx;
+    restore_fs_gs(to);
+    {   /* Linux ABI: the `syscall` entry stub switches to this stack */
+        extern u64 linux_kstack_top;
+        linux_kstack_top = to->kstack_top;
+    }
     return to->krsp;
 }
 
 /* Called by the timer. Only user-mode code is preempted. */
 u64 *sched_preempt(u64 *frame){
     if((frame[18] & 3) != 3) return frame;
+    /* Linux threads of one process still switch cooperatively (futex,
+     * sched_yield, exit, blocking I/O), but a timer-forced switch between
+     * threads sharing one address space intermittently corrupts dynamic
+     * glibc TLS/first-touch state in the resumed thread (workers fault in
+     * __ctype_init/strlen/malloc with NULL TLS-derived pointers). Until the
+     * timer-switch corruption is root-caused, don't preempt a Linux thread
+     * while a sibling thread is runnable; single-threaded Linux processes
+     * are still preempted normally. */
+    if(proc_is_linux(cur)){
+        for(int i = 1; i < MAX_PROCS; i++)
+            if(i != cur && procs[i].cr3 == procs[cur].cr3 && runnable(i)) return frame;
+    }
     return sched_switch(frame);
 }
 
@@ -290,6 +402,13 @@ u64 *proc_exit(u64 *frame, int code){
     proc_t *p = &procs[cur];
     syscall_release(cur);            /* close its files (flushes writes) */
     p->exit_code = code;
+    if(p->is_thread && p->tidptr){
+        /* CLONE_CHILD_CLEARTID: zero the tid word and wake joiners */
+        u32 zero = 0;
+        vm_copy_to_user(p->cr3, p->tidptr, &zero, 4);
+        proc_futex_wake(p->tidptr, MAX_PROCS);
+        p->tidptr = 0;
+    }
     p->state = P_ZOMBIE;
     wake_waiters();
     return sched_switch(frame);
@@ -313,6 +432,7 @@ void proc_sleep_ticks(u64 n){
     u64 target = timer_ticks() + n;
     procs[me].sleep_until = target;
     while(timer_ticks() < target && !procs[me].wake){
+        net_poll();   /* a sleeping poll() must still process arriving packets */
         if(any_other_ready()) yield_now();
         else idle_hlt();
     }
@@ -393,4 +513,17 @@ int proc_wait(int pid){
         procs[cur].state = P_BLOCKED;
         proc_idle();
     }
+}
+
+/* Non-blocking proc_wait: exit code (reaped), -1 still running, -2 gone. */
+int proc_try_wait(int pid){
+    if(pid <= 0 || pid >= MAX_PROCS) return -2;
+    proc_t *p = &procs[pid];
+    if(p->state == P_ZOMBIE){
+        int code = p->exit_code;
+        reap(p);
+        return code;
+    }
+    if(p->state == P_FREE) return -2;
+    return -1;
 }

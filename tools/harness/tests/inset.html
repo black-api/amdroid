@@ -1,0 +1,10 @@
+<!DOCTYPE html><html><head><style>
+body{margin:16px;font:15px sans-serif;background:#cfd6de;color:#222}
+.a{width:360px;height:90px;background:#eee;box-shadow:inset 0 0 30px #000;padding:8px;margin-bottom:22px}
+.b{width:360px;height:90px;background:#eee;box-shadow:inset 14px 0 22px rgba(0,0,0,.8);padding:8px;margin-bottom:22px}
+.c{width:360px;height:90px;background:#eee;box-shadow:inset 0 0 26px rgba(0,0,0,.55);padding:8px}
+</style></head><body>
+<div class="a">A hex black inset, zero offset</div>
+<div class="b">B offset-x inset rgba .8</div>
+<div class="c">C zero offset rgba .55 (the failing case)</div>
+</body></html>

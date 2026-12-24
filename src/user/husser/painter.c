@@ -31,6 +31,113 @@ static void blendpx(u32 x, u32 y, u32 c, u32 a){
     *p = rb | g;
 }
 
+/* Is (x, y) cut off by a rounded corner of the rect at (x0, y0, w, h) with radii (rx, ry)? */
+static int corner_out(int x, int y, int x0, int y0, int w, int h, int rx, int ry){
+    if(rx <= 0 || ry <= 0) return 0;
+    int cx = -1, cy = -1;
+    if(x < x0 + rx) cx = x0 + rx; else if(x >= x0 + w - rx) cx = x0 + w - rx;
+    if(y < y0 + ry) cy = y0 + ry; else if(y >= y0 + h - ry) cy = y0 + h - ry;
+    if(cx < 0 || cy < 0) return 0;
+    long long dx = (long long)(x - cx) * (x - cx), dy = (long long)(y - cy) * (y - cy);
+    long long rx2 = (long long)rx * rx, ry2 = (long long)ry * ry;
+    return dx * ry2 + dy * rx2 > rx2 * ry2;
+}
+static void rr_put(int x, int y, u32 c, int alpha){
+    if(x < 0 || y < 0) return;
+    if(alpha >= 256) pxfill((u32)x, (u32)y, 1, 1, c);
+    else blendpx((u32)x, (u32)y, c, (u32)alpha);
+}
+static void pxfill_clip(int x, int y, int w, int h, u32 c){
+    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int x1 = x + w, y1 = y + h;
+    if(x1 > (int)vp_w) x1 = (int)vp_w;
+    if(y1 > (int)vp_h) y1 = (int)vp_h;
+    if(x1 > x0 && y1 > y0) pxfill((u32)x0, (u32)y0, (u32)(x1 - x0), (u32)(y1 - y0), c);
+}
+/* Filled rounded rect; alpha 256 = solid, less = blended (shadows). */
+static void rr_fill(int x, int y, int w, int h, int rx, int ry, u32 c, int alpha){
+    if(w <= 0 || h <= 0) return;
+    if(rx <= 0 || ry <= 0){
+        if(alpha >= 256) pxfill_clip(x, y, w, h, c);
+        else for(int yy = y; yy < y + h; yy++) for(int xx = x; xx < x + w; xx++) rr_put(xx, yy, c, alpha);
+        return;
+    }
+    if(rx > w / 2) rx = w / 2;
+    if(ry > h / 2) ry = h / 2;
+    /* middle band: full width, no corners involved */
+    if(alpha >= 256) pxfill_clip(x, y + ry, w, h - 2 * ry, c);
+    else for(int yy = y + ry; yy < y + h - ry; yy++) for(int xx = x; xx < x + w; xx++) rr_put(xx, yy, c, alpha);
+    /* top and bottom corner bands, pixel by pixel */
+    for(int yy = y; yy < y + ry; yy++)
+        for(int xx = x; xx < x + w; xx++)
+            if(!corner_out(xx, yy, x, y, w, h, rx, ry)) rr_put(xx, yy, c, alpha);
+    int yb = y + h - ry;
+    for(int yy = yb; yy < y + h; yy++)
+        for(int xx = x; xx < x + w; xx++)
+            if(!corner_out(xx, yy, x, y, w, h, rx, ry)) rr_put(xx, yy, c, alpha);
+}
+/* inset box-shadow: the shadow of the box shifted by (dx, dy), seen from inside:
+   pixels inside the box but outside the shifted rect fade in over blur px
+   (spread px at full strength first). Clipped to the rounded corners. */
+static void paint_inset_shadow(int x, int y, int w, int h, int rx, int ry, const web_cmd_t *c){
+    int blur = c->sh_blur > 40 ? 40 : c->sh_blur;
+    int spread = c->sh_spread > 0 ? c->sh_spread : 0;
+    int thick = blur + spread;
+    if(thick <= 0) return;
+    int sx = x + c->sh_dx, sy = y + c->sh_dy;
+    int band = thick + (c->sh_dx < 0 ? -c->sh_dx : c->sh_dx) + (c->sh_dy < 0 ? -c->sh_dy : c->sh_dy) + 2;
+    for(int yy = y; yy < y + h; yy++){
+        /* spans: full width in the top/bottom bands, edge columns in the middle */
+        for(int span = 0; span < 2; span++){
+            int sp_lo, sp_hi;
+            if(yy < y + band || yy >= y + h - band){ if(span) continue; sp_lo = x; sp_hi = x + w; }
+            else if(span == 0){ sp_lo = x; sp_hi = x + band; }
+            else { sp_lo = x + w - band; sp_hi = x + w; }
+            for(int xx = sp_lo; xx < sp_hi; xx++){
+                if(rx > 0 && ry > 0 && corner_out(xx, yy, x, y, w, h, rx, ry)) continue;
+                /* signed distance to the shifted shadow rect (negative inside it):
+                   full alpha outside/at its edge, fading to 0 blur px inside it */
+                int ddx, ddy;
+                if(xx < sx) ddx = sx - xx;
+                else if(xx >= sx + w) ddx = xx - (sx + w - 1);
+                else { int dl = xx - sx, dr = sx + w - 1 - xx; ddx = -(dl < dr ? dl : dr); }
+                if(yy < sy) ddy = sy - yy;
+                else if(yy >= sy + h) ddy = yy - (sy + h - 1);
+                else { int dt = yy - sy, db = sy + h - 1 - yy; ddy = -(dt < db ? dt : db); }
+                int sd = ddx > ddy ? ddx : ddy;
+                int a;
+                if(blur <= 0){
+                    if(sd <= spread) continue;
+                    a = c->sh_alpha;
+                } else {
+                    int eff = sd - spread;
+                    if(eff <= -blur) continue;
+                    a = eff >= 0 ? c->sh_alpha : c->sh_alpha * (eff + blur) / blur;
+                }
+                if(a < 1) a = 1;
+                if(a > 255) a = 255;
+                rr_put(xx, yy, c->sh_color, a);
+            }
+        }
+    }
+}
+/* box-shadow: a few expanding, fading rounded rects under the box (offset dx/dy, blur, spread). */
+static void paint_shadow(int x, int y, int w, int h, int rx, int ry, const web_cmd_t *c){
+    if(!c->sh_alpha || (!c->sh_blur && !c->sh_spread && !c->sh_dx && !c->sh_dy)) return;
+    if(c->sh_inset){ paint_inset_shadow(x, y, w, h, rx, ry, c); return; }
+    int blur = c->sh_blur > 80 ? 80 : c->sh_blur;
+    int steps = blur >= 8 ? 8 : (blur > 0 ? 4 : 1);
+    for(int s = 0; s < steps; s++){
+        int ex = c->sh_spread + (blur * (steps - s)) / steps;
+        if(ex < 0 && blur == 0) ex = 0;
+        /* outermost step faintest, converging to the full alpha under the box */
+        int a = c->sh_alpha * (s + 1) / (steps * (steps + 1) / 2);
+        if(a < 1) a = 1;
+        rr_fill(x + c->sh_dx - ex, y + c->sh_dy - ex, w + 2 * ex, h + 2 * ex,
+                rx + ex > 0 ? rx + ex : 0, ry + ex > 0 ? ry + ex : 0, c->sh_color, a);
+    }
+}
+
 void painter_target(u32 *buf, u32 w, u32 h){ vram = buf; vp_w = w; vp_h = h; }
 
 void painter_clear(u32 c){ pxfill(0, 0, vp_w, vp_h, c); }
@@ -184,6 +291,7 @@ static void blit_bgimg(const web_cmd_t *c, int y, const u32 *px, u32 iw, u32 ih)
         for(int dx = x0; dx < x1; dx++){
             int u = dx - (c->x + c->ox);
             if(rep_x){ u %= dw; if(u < 0) u += dw; } else if(u < 0 || u >= dw) continue;
+            if((c->rad || c->rady) && corner_out(dx, dy, c->x, y, c->w, c->h, c->rad, c->rady)) continue;
             u32 sx0 = (u32)((i64)u * iw / dw), sx1 = (u32)((i64)(u + 1) * iw / dw);
             u32 p = small ? px[(u64)(sy0 >= ih ? ih - 1 : sy0) * iw + (sx0 >= iw ? iw - 1 : sx0)] : sample_box(px, iw, ih, sx0, sx1, sy0, sy1);
             put_px(dx, dy, p);
@@ -192,38 +300,66 @@ static void blit_bgimg(const web_cmd_t *c, int y, const u32 *px, u32 iw, u32 ih)
 }
 
 static void blit_image(const web_cmd_t *c, const u32 *px, u32 iw, u32 ih){
-    /* nearest neighbour, scaled to c->w x c->h, clipped to the viewport. The top byte of a
-       pixel is its transparency: 0 opaque, 255 clear, in between blended over the page. */
+    /* nearest neighbour, scaled to c->w x c->h (or the object-fit sub-rect inside it),
+       clipped to the viewport. The top byte of a pixel is its transparency:
+       0 opaque, 255 clear, in between blended over the page. */
     int dw = c->w, dh = c->h;
     if(dw <= 0 || dh <= 0 || !px) return;
-    int x0 = c->x, y0 = c->y;
-    if(x0 < 0) x0 = 0;
-    if(y0 < 0) y0 = 0;
-    int x1 = c->x + dw, y1 = c->y + dh;
+    /* object-fit: the destination sub-rect (dx0, dy0, dw2, dh2) and the source rect it maps from */
+    int dx0 = c->x, dy0 = c->y, dw2 = dw, dh2 = dh;
+    i64 sx0 = 0, sy0 = 0, sw = iw, sh = ih;
+    if(c->fit == 1){                     /* cover: crop the source to the box aspect, centred */
+        if((i64)iw * dh > (i64)dw * ih){ sw = (i64)ih * dw / dh; if(sw < 1) sw = 1; sx0 = ((i64)iw - sw) / 2; }
+        else { sh = (i64)iw * dh / dw; if(sh < 1) sh = 1; sy0 = ((i64)ih - sh) / 2; }
+    } else if(c->fit == 2){              /* contain: fit inside, centred (the rest is left alone) */
+        dw2 = dw; dh2 = (int)((i64)dw * ih / iw);
+        if(dh2 > dh){ dh2 = dh; dw2 = (int)((i64)dh * iw / ih); }
+        if(dw2 < 1) dw2 = 1;
+        if(dh2 < 1) dh2 = 1;
+        dx0 = c->x + (dw - dw2) / 2; dy0 = c->y + (dh - dh2) / 2;
+    } else if(c->fit == 3){              /* none: natural size (3/2 device px per CSS px), centred, cropped */
+        i64 nw = (i64)iw * 3 / 2, nh = (i64)ih * 3 / 2;
+        dw2 = nw > dw ? dw : (int)nw; dh2 = nh > dh ? dh : (int)nh;
+        if(dw2 < 1) dw2 = 1;
+        if(dh2 < 1) dh2 = 1;
+        dx0 = c->x + (dw - dw2) / 2; dy0 = c->y + (dh - dh2) / 2;
+        sw = (i64)dw2 * 2 / 3; sh = (i64)dh2 * 2 / 3;
+        if(sw > (i64)iw) sw = iw;
+        if(sh > (i64)ih) sh = ih;
+        if(sw < 1) sw = 1;
+        if(sh < 1) sh = 1;
+        sx0 = ((i64)iw - sw) / 2; sy0 = ((i64)ih - sh) / 2;
+    }
+    int x0 = dx0 < 0 ? 0 : dx0, y0 = dy0 < 0 ? 0 : dy0;
+    int x1 = dx0 + dw2, y1 = dy0 + dh2;
     if(x1 > (int)vp_w) x1 = (int)vp_w;
     if(y1 > (int)vp_h) y1 = (int)vp_h;
-    if(x1 <= x0) return;
-    if(iw > (u32)dw * 3 / 2 || ih > (u32)dh * 3 / 2){          /* shrunk a lot: average, do not skip pixels */
+    if(x1 <= x0 || y1 <= y0) return;
+    int rad = c->rad, rady = c->rady;
+    if(sw * 2 > (i64)dw2 * 3 || sh * 2 > (i64)dh2 * 3){          /* shrunk a lot: average, do not skip pixels */
         for(int dy = y0; dy < y1; dy++){
-            u32 sy0 = (u32)((i64)(dy - c->y) * ih / dh), sy1 = (u32)((i64)(dy - c->y + 1) * ih / dh);
+            u32 sy0p = (u32)(sy0 + (i64)(dy - dy0) * sh / dh2), sy1p = (u32)(sy0 + (i64)(dy - dy0 + 1) * sh / dh2);
             for(int dx = x0; dx < x1; dx++){
-                u32 sx0 = (u32)((i64)(dx - c->x) * iw / dw), sx1 = (u32)((i64)(dx - c->x + 1) * iw / dw);
-                put_px(dx, dy, sample_box(px, iw, ih, sx0, sx1, sy0, sy1));
+                if(rad && corner_out(dx, dy, c->x, c->y, dw, dh, rad, rady)) continue;
+                u32 sx0p = (u32)(sx0 + (i64)(dx - dx0) * sw / dw2), sx1p = (u32)(sx0 + (i64)(dx - dx0 + 1) * sw / dw2);
+                put_px(dx, dy, sample_box(px, iw, ih, sx0p, sx1p, sy0p, sy1p));
             }
         }
         return;
     }
     static u32 sxs[HUSSER_MAX_W];            /* the source column of each target column */
     for(int dx = x0; dx < x1; dx++){
-        u32 sx = (u32)(((i64)(dx - c->x) * (i64)iw) / (i64)dw);
-        sxs[dx - x0] = sx >= iw ? iw - 1 : sx;
+        i64 sx = sx0 + (i64)(dx - dx0) * sw / dw2;
+        sxs[dx - x0] = sx >= (i64)iw ? iw - 1 : (u32)sx;
     }
     for(int dy = y0; dy < y1; dy++){
-        u32 sy = (u32)(((i64)(dy - c->y) * (i64)ih) / (i64)dh);
-        if(sy >= ih) sy = ih - 1;
+        i64 sy = sy0 + (i64)(dy - dy0) * sh / dh2;
+        if(sy >= (i64)ih) sy = ih - 1;
+        if(sy < 0) sy = 0;
         const u32 *row = px + (u64)sy * iw;
         u32 *dst = (u32 *)((u8 *)vram + (u64)dy * VP_PITCH * 4);
         for(int dx = x0; dx < x1; dx++){
+            if(rad && corner_out(dx, dy, c->x, c->y, dw, dh, rad, rady)) continue;
             u32 p = row[sxs[dx - x0]];
             u32 t = p >> 24;
             if(t == 0) dst[dx] = p;
@@ -239,17 +375,34 @@ void painter_cmds(const web_cmd_t *cmds, int n, int scroll, const void *hover_no
         const web_cmd_t *c = &cmds[i];
         int y = c->y - scroll;
         if(c->kind == WEB_CMD_RECT || c->kind == WEB_CMD_VIDEO){     /* a video box is black until the browser draws in it */
-            int x0 = c->x < 0 ? 0 : c->x, y0 = y < 0 ? 0 : y;
-            int x1 = c->x + c->w, y1 = y + c->h;
-            if(x1 > (int)vp_w) x1 = (int)vp_w;
-            if(y1 > (int)vp_h) y1 = (int)vp_h;
-            if(x1 > x0 && y1 > y0) pxfill((u32)x0, (u32)y0, (u32)(x1 - x0), (u32)(y1 - y0), c->color);
+            int inset = c->kind == WEB_CMD_RECT && c->sh_inset;
+            if(c->kind == WEB_CMD_RECT && !inset) paint_shadow(c->x, y, c->w, c->h, c->rad, c->rady, c);
+            int alpha = c->alpha ? c->alpha : 255;
+            if(c->kind == WEB_CMD_RECT && (c->rad || c->rady || alpha < 255)) rr_fill(c->x, y, c->w, c->h, c->rad, c->rady, c->color, alpha);
+            else {
+                int x0 = c->x < 0 ? 0 : c->x, y0 = y < 0 ? 0 : y;
+                int x1 = c->x + c->w, y1 = y + c->h;
+                if(x1 > (int)vp_w) x1 = (int)vp_w;
+                if(y1 > (int)vp_h) y1 = (int)vp_h;
+                if(x1 > x0 && y1 > y0) pxfill((u32)x0, (u32)y0, (u32)(x1 - x0), (u32)(y1 - y0), c->color);
+            }
+            if(inset) paint_shadow(c->x, y, c->w, c->h, c->rad, c->rady, c);   /* over the fill, under the content */
             continue;
         }
         if(c->kind == WEB_CMD_BGIMG){
             u32 iw = 0, ih = 0;
             const u32 *px = web_image_pixels(c->img, &iw, &ih);
             if(px && y + c->h > 0 && y < (int)vp_h) blit_bgimg(c, y, px, iw, ih);
+            continue;
+        }
+        if(c->kind == WEB_CMD_CANVAS){
+            u32 iw = 0, ih = 0;
+            const u32 *px = web_canvas_pixels(c->dom, &iw, &ih);
+            if(px){
+                web_cmd_t sc = *c;
+                sc.x = c->x; sc.y = y;                       /* already scrolled */
+                blit_image(&sc, px, (int)iw, (int)ih);
+            }
             continue;
         }
         if(c->kind == WEB_CMD_IMAGE){

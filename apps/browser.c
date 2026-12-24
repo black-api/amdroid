@@ -17,6 +17,7 @@
 #include "amdroid/timer.h"
 #include "amdroid/serial.h"
 #include "amdroid/markdown.h"
+#include "amdroid/netclock.h"
 #include "amdroid/fat32.h"
 #include "string.h"
 
@@ -47,6 +48,24 @@ static char status[128] = "";
 static char hist[HIST_MAX][URL_MAX];
 static int hist_scroll[HIST_MAX];   /* where each earlier page was scrolled to */
 static int nhist = 0;
+static char fwd_stack[HIST_MAX][URL_MAX];
+static int fwd_scroll[HIST_MAX];
+static int nfwd = 0;
+
+/* ---- tabs: each tab keeps its address, scroll and a copy of its page, so switching
+ * back is instant and offline; subresources are fetched again by Husser as usual ---- */
+#define MAX_TABS 8
+#define TAB_CACHE_MAX (8u * 1024 * 1024)
+typedef struct { char url[URL_MAX]; char title[64]; int scroll; u8 *html; u32 hlen; } tab_t;
+static tab_t tabs[MAX_TABS];
+static int ntabs = 0, tab_cur = 0;
+static int suppress_tab_cache;          /* show() during a tab switch must not re-copy the page */
+static int menu_open;
+static int click_x = -1, click_y = -1;  /* where the last click landed (a download's ball starts there) */
+static int dl_on;                       /* a download is feeding the Island live activity */
+static void tab_save(void);
+static void tab_load_current(void);
+static void internal_page(const char *url, int remember, int scroll_to);
 static char num_buf[4];
 static int num_len = 0;
 static int scroll = 0;              /* pixels */
@@ -241,6 +260,30 @@ static void esc_cat(char *d, const char *s, u32 max){
     }
 }
 
+/* ---- the history / bookmarks / downloads files on the disk ---- */
+#define LIST_FILE_MAX 16384
+static char list_buf[LIST_FILE_MAX + 1];
+
+/* appends one line to a list file (kept to the newest ~14 KB), skipping a repeat of the last line */
+static void list_append(const char *file, const char *line){
+    if(!fat32_ready() || !line || !line[0]) return;
+    u32 n = 0;
+    list_buf[0] = 0;
+    fat32_read_path(file, list_buf, LIST_FILE_MAX, &n);
+    if(n > LIST_FILE_MAX) n = LIST_FILE_MAX;
+    list_buf[n] = 0;
+    u32 ll = ui_len(line);
+    if(n >= ll + 1 && same(list_buf + n - ll - 1, line) && list_buf[n - ll - 1] == '\n') return;
+    if(n + ll + 2 > LIST_FILE_MAX){                     /* keep the newest lines only */
+        u32 cut = n / 2;
+        while(cut < n && list_buf[cut] != '\n') cut++;
+        if(cut < n){ memmove(list_buf, list_buf + cut + 1, n - cut - 1); n -= cut + 1; list_buf[n] = 0; }
+    }
+    memcpy(list_buf + n, line, ll); n += ll;
+    list_buf[n++] = '\n'; list_buf[n] = 0;
+    fat32_write_path(file, list_buf, n);
+}
+
 static const char start_page[] =
     "<!DOCTYPE html><html><head><title>New tab</title><style>"
     "html{background:#1c2328}body{margin:0;color:#c9d4dc}"
@@ -370,6 +413,14 @@ static int show(const char *url, const char *html, u32 len){
         cookie_off = 0;
     }
     husser_load(html, len, (u32)scroll);
+    /* keep this tab's page (a copy; the buffers shown from are freed by the loaders) */
+    if(!suppress_tab_cache && ntabs > 0 && tab_cur >= 0 && tab_cur < ntabs && len && len <= TAB_CACHE_MAX){
+        tab_t *t = &tabs[tab_cur];
+        u8 *copy = kmalloc(len);
+        if(copy){ memcpy(copy, html, len); if(t->html) kfree(t->html); t->html = copy; t->hlen = len; }
+    }
+    if((starts(url, "http://") || starts(url, "https://")) && ld_kind == 0)
+        list_append("HISTORY.TXT", url);                /* the persistent history (b-setting://history) */
     for(int j = 0; j < RES_KINDS; j++) for(int k = 0; k < RES_IDX; k++) res_done[j][k] = 0;
     need_seq_consumed = 0;
     no_more_needs = 0;
@@ -382,9 +433,131 @@ static int show(const char *url, const char *html, u32 len){
     return 0;
 }
 
+/* ---- internal pages: b-setting://history, b-setting://downloads, b-setting://bookmarks ----
+ * The address bar shows the b-setting:// address like Chrome shows chrome://, but the actual
+ * website is untouched until the user clicks through — and a download never lands here at all. */
+static void fetch_cancel_all(void);
+static void media_close(void);
+static int show(const char *url, const char *html, u32 len);
+static void internal_page(const char *url, int remember, int scroll_to){
+    ld_cleanup();
+    fetch_cancel_all();
+    media_close();
+    ld_kind = 0;
+    ld_remember = remember;
+    ld_scroll = scroll_to;
+    int downloads = same(url, "b-setting://downloads");
+    const char *file = downloads ? "DOWNLOAD.DB" : same(url, "b-setting://bookmarks") ? "BOOKMARKS.TXT" : "HISTORY.TXT";
+    const char *title = downloads ? "Downloads" : same(url, "b-setting://bookmarks") ? "Bookmarks" : "History";
+    static char page[32768];
+    ui_copy(page, "<!DOCTYPE html><html><head><title>", sizeof page); cat_n(page, title, sizeof page);
+    cat_n(page, "</title><style>html{background:#1c2328}body{margin:24px;color:#c9d4dc}"
+                "h1{color:#4cc2ff}li{margin:8px 0}a{color:#f2f5f7}span{color:#63717b}</style></head><body><h1>", sizeof page);
+    cat_n(page, title, sizeof page); cat_n(page, "</h1><ul>", sizeof page);
+    u32 n = 0;
+    list_buf[0] = 0;
+    if(fat32_ready()) fat32_read_path(file, list_buf, LIST_FILE_MAX, &n);
+    if(n > LIST_FILE_MAX) n = LIST_FILE_MAX;
+    list_buf[n] = 0;
+    /* line starts, newest first */
+    static u32 starts_at[256];
+    int nlines = 0;
+    for(u32 i = 0; i < n && nlines < 256; i++)
+        if(i == 0 || list_buf[i - 1] == '\n') starts_at[nlines++] = i;
+    int shown = 0;
+    for(int li = nlines - 1; li >= 0 && shown < 100; li--){
+        char *line = list_buf + starts_at[li];
+        char *eol = line; while(*eol && *eol != '\n') eol++; *eol = 0;
+        if(!line[0]) continue;
+        shown++;
+        cat_n(page, "<li>", sizeof page);
+        if(downloads){
+            /* DOWNLOAD.DB lines: path|name|kb|from-url */
+            char *p1 = line; while(*p1 && *p1 != '|') p1++;
+            char *p2 = p1[0] ? p1 + 1 : p1; while(*p2 && *p2 != '|') p2++;
+            char *p3 = p2[0] ? p2 + 1 : p2; while(*p3 && *p3 != '|') p3++;
+            char *from = p3[0] ? p3 + 1 : p3;
+            char *name = p1[0] == '|' ? p1 + 1 : line;
+            char *kb = p2[0] == '|' ? p2 + 1 : p2;
+            if(p1[0] == '|') *p1 = 0;
+            if(p2[0] == '|') *p2 = 0;
+            if(p3[0] == '|') *p3 = 0;
+            esc_cat(page, name, sizeof page);
+            cat_n(page, " <span>", sizeof page); esc_cat(page, line, sizeof page);
+            if(kb[0]){ cat_n(page, " (", sizeof page); esc_cat(page, kb, sizeof page); cat_n(page, " KB)", sizeof page); }
+            cat_n(page, "</span>", sizeof page);
+            if(starts(from, "http")){ cat_n(page, " from <a href=\"", sizeof page); esc_cat(page, from, sizeof page); cat_n(page, "\">", sizeof page); esc_cat(page, from, sizeof page); cat_n(page, "</a>", sizeof page); }
+        } else {
+            cat_n(page, "<a href=\"", sizeof page); esc_cat(page, line, sizeof page);
+            cat_n(page, "\">", sizeof page); esc_cat(page, line, sizeof page); cat_n(page, "</a>", sizeof page);
+        }
+        cat_n(page, "</li>", sizeof page);
+    }
+    if(!shown) cat_n(page, "<li><span>Nothing here yet.</span></li>", sizeof page);
+    cat_n(page, "</ul></body></html>", sizeof page);
+    show(url, page, ui_len(page));
+    ui_copy(status, "", sizeof status);
+}
+
+/* ---- tabs ---- */
+static void tab_save(void){
+    if(ntabs <= 0 || tab_cur < 0 || tab_cur >= ntabs) return;
+    tab_t *t = &tabs[tab_cur];
+    ui_copy(t->url, cur_url, sizeof t->url);
+    t->scroll = scroll;
+    const volatile husser_shm_t *h = husser_header();
+    if(h && h->title[0]) ui_copy(t->title, (const char *)h->title, sizeof t->title);
+}
+static void tab_load_current(void){
+    ld_cleanup();
+    fetch_cancel_all();
+    media_close();
+    ld_kind = 0;
+    ld_remember = 0;
+    menu_open = 0;
+    tab_t *t = &tabs[tab_cur];
+    ld_scroll = t->scroll;
+    suppress_tab_cache = 1;
+    if(t->html && t->url[0]) show(t->url, (const char *)t->html, t->hlen);
+    else { ld_scroll = 0; show("about:start", start_page, sizeof start_page - 1); }
+    suppress_tab_cache = 0;
+}
+static void tab_switch(int i){
+    if(i < 0 || i >= ntabs || i == tab_cur) return;
+    tab_save();
+    tab_cur = i;
+    tab_load_current();
+    ui_redraw();
+}
+static void tab_new(void){
+    if(ntabs >= MAX_TABS){ ui_copy(status, "No more tabs (8 at most).", sizeof status); return; }
+    tab_save();
+    memset(&tabs[ntabs], 0, sizeof tabs[ntabs]);
+    ui_copy(tabs[ntabs].url, "about:start", sizeof tabs[ntabs].url);
+    tab_cur = ntabs++;
+    tab_load_current();
+    ui_redraw();
+}
+static void tab_close(int i){
+    if(i < 0 || i >= ntabs) return;
+    if(tabs[i].html) kfree(tabs[i].html);
+    for(int k = i + 1; k < ntabs; k++) tabs[k - 1] = tabs[k];
+    ntabs--;
+    memset(&tabs[ntabs], 0, sizeof tabs[ntabs]);
+    if(ntabs == 0){
+        memset(&tabs[0], 0, sizeof tabs[0]);
+        ui_copy(tabs[0].url, "about:start", sizeof tabs[0].url);
+        ntabs = 1; tab_cur = 0;
+    } else if(tab_cur > i) tab_cur--;
+    else if(tab_cur >= ntabs) tab_cur = ntabs - 1;
+    tab_load_current();
+    ui_redraw();
+}
+
 static int page_failed;      /* the page on screen is our error page: no padlock */
 static void fail(const char *why){
     static char page[2048];
+    if(dl_on && ld_kind == 0){ ui_download_done(0, ld_url); dl_on = 0; }
     ld_cleanup();
     if(ld_kind >= 1 && ld_kind <= 3){   /* a stylesheet/image/script that fails is just left out */
         int idx = ld_kind == 1 ? ld_sheet_idx : ld_kind == 2 ? ld_img_idx : ld_script_idx;
@@ -435,12 +608,15 @@ static void skip_redirector(char *url, u32 max){
 static void fetch_cancel_all(void);
 static int fetch_active(void);
 static void download(const u8 *body, u32 blen, const char *ctype, const char *disp);
+static void dl_display_name(const char *ctype, const char *disp, char *name, u32 cap);
 static int ad_url(const char *url);
 /* a page's own fetch() calls (a video streaming) do not count as loading the page */
 static int page_fetches(void);
 static int loading(void){ return ld != LD_IDLE || page_fetches(); }
 static void media_close(void);
 static void go(const char *url, int remember, int scroll_to){
+    if(starts(url, "b-setting://")){ menu_open = 0; internal_page(url, remember, scroll_to); return; }
+    if(remember) nfwd = 0;                        /* a fresh navigation forgets the forward stack */
     ui_keyboard_show(0);
     ld_cleanup();
     fetch_cancel_all();
@@ -485,6 +661,7 @@ static void go(const char *url, int remember, int scroll_to){
 }
 
 static void stop(void){
+    if(dl_on){ ui_download_done(0, "Cancelled"); dl_on = 0; }
     if(!loading()) return;
     if(ld_kind >= 1 && ld_kind <= 3){   /* stop a subresource: the page itself is here */
         int idx = ld_kind == 1 ? ld_sheet_idx : ld_kind == 2 ? ld_img_idx : ld_script_idx;
@@ -647,8 +824,9 @@ static void ld_finish(void){
     char disp[160] = "";
     int attachment = header("content-disposition:", disp, sizeof disp) && (disp[0] == 'a' || disp[0] == 'A');
     if((!html && !text && !markdown) || attachment){
-        /* not a page: a download, saved to the disk */
-        if(ld_len >= LOAD_MAX){ fail("The file is too big to download here."); return; }
+        /* not a page: a download — the clicked file becomes a ball and flies to the Island;
+         * the website on screen stays exactly as it was */
+        if(ld_len >= LOAD_MAX){ if(dl_on){ ui_download_done(0, "too big"); dl_on = 0; } fail("The file is too big to download here."); return; }
         download(body, blen, ctype, disp);
         return;
     }
@@ -783,6 +961,30 @@ static void ld_recv(void){
                 break;
             }
     }
+    if(ld_hdr && ld_kind == 0 && !dl_on){
+        /* the headers say whether this is a page or a file: the moment it is a file, the
+         * ball starts from where the user clicked and the Island takes the progress */
+        char ct[80] = "text/html", dp[32] = "";
+        header("content-type:", ct, sizeof ct);
+        int is_html = 0, is_text = 0;
+        for(char *q = ct; *q; q++) *q = (char)lower(*q);
+        for(char *q = ct; *q; q++) if(starts(q, "html") || starts(q, "xml")) is_html = 1;
+        if(starts(ct, "text/")) is_text = 1;
+        int att = header("content-disposition:", dp, sizeof dp) && (dp[0] == 'a' || dp[0] == 'A');
+        if((!is_html && !is_text && !md_is_markdown_path(ld_url)) || att){
+            char nm[128] = "", dsp[160] = "";
+            header("content-disposition:", dsp, sizeof dsp);
+            dl_display_name(ct, dsp, nm, sizeof nm);
+            int fx = click_x >= 0 ? click_x : (int)(last_body.x + last_body.w / 2);
+            int fy = click_y >= 0 ? click_y : (int)(last_body.y + last_body.h / 2);
+            ui_download_begin(nm[0] ? nm : "download", fx, fy);
+            dl_on = 1;
+        }
+    }
+    if(dl_on){
+        int pct = (ld_have_clen && ld_clen) ? (int)(((u64)(ld_len - ld_hdr) * 100) / ld_clen) : -1;
+        ui_download_progress(pct, ld_len > ld_hdr ? ld_len - ld_hdr : 0);
+    }
     if(ld_len > 0 && ld_kind == 0){
         char kb[12] = "";
         ui_num(ld_len / 1024, kb);
@@ -867,23 +1069,23 @@ static int file_exists(const char *path){
     return 1;
 }
 
-static void download(const u8 *body, u32 blen, const char *ctype, const char *disp){
-    /* the file's name: Content-Disposition's filename=, or the end of the address */
-    char name[128] = "";
+/* the file name a download will have: Content-Disposition's filename=, or the end of the address */
+static void dl_display_name(const char *ctype, const char *disp, char *name, u32 cap){
+    name[0] = 0;
     const char *fn = disp;
     while(*fn && !starts(fn, "filename=")) fn++;
     if(*fn){
         fn += 9;
         if(*fn == '"') fn++;
         u32 k = 0;
-        while(*fn && *fn != '"' && *fn != ';' && k + 1 < sizeof name) name[k++] = *fn++;
+        while(*fn && *fn != '"' && *fn != ';' && k + 1 < cap) name[k++] = *fn++;
         name[k] = 0;
     }
     if(!name[0]){
         const char *slash = ld_url;
         for(const char *q = ld_url; *q && *q != '?' && *q != '#'; q++) if(*q == '/') slash = q + 1;
         u32 k = 0;
-        for(const char *q = slash; *q && *q != '?' && *q != '#' && k + 1 < sizeof name; q++){
+        for(const char *q = slash; *q && *q != '?' && *q != '#' && k + 1 < cap; q++){
             if(*q == '%' && q[1] && q[2]){                  /* %20 and the like */
                 int hi = q[1] <= '9' ? q[1] - '0' : (q[1] | 32) - 'a' + 10, lo = q[2] <= '9' ? q[2] - '0' : (q[2] | 32) - 'a' + 10;
                 if(hi >= 0 && hi < 16 && lo >= 0 && lo < 16){ name[k++] = (char)(hi * 16 + lo); q += 2; continue; }
@@ -902,8 +1104,13 @@ static void download(const u8 *body, u32 blen, const char *ctype, const char *di
             { "video/webm", ".webm" }, { "audio/mpeg", ".mp3" }, { "audio/wav", ".wav" }, { "application/pdf", ".pdf" },
             { "application/zip", ".zip" }, { "application/json", ".json" },
         };
-        for(u32 i = 0; i < sizeof te / sizeof te[0]; i++) if(starts(ctype, te[i].t)){ cat_n(name, te[i].e, sizeof name); break; }
+        for(u32 i = 0; i < sizeof te / sizeof te[0]; i++) if(starts(ctype, te[i].t)){ cat_n(name, te[i].e, cap); break; }
     }
+}
+
+static void download(const u8 *body, u32 blen, const char *ctype, const char *disp){
+    char name[128] = "";
+    dl_display_name(ctype, disp, name, sizeof name);
     const char *ext = "";
     for(const char *q = name; *q; q++) if(*q == '.') ext = q + 1;
     char sn[16];
@@ -933,31 +1140,24 @@ static void download(const u8 *body, u32 blen, const char *ctype, const char *di
         cat_n(path, base, sizeof path); cat_n(path, "~", sizeof path); cat_n(path, num, sizeof path); cat_n(path, ex, sizeof path);
     }
     int ok = fat32_write_path(path, body, blen) == 0;
-    static char page[2048];
     char kb[12] = ""; ui_num((blen + 1023) / 1024, kb);
-    ui_copy(page, "<!DOCTYPE html><html><head><title>Download</title><style>"
-                  "html{background:#1c2328}body{margin:24px;color:#c9d4dc}h1{color:#3ddc97}p{color:#9aa7b0}b{color:#f2f5f7}a{color:#4cc2ff}"
-                  ".bad{color:#ffb547}</style></head><body>", sizeof page);
+    /* the page on screen does not change: the Island showed the flight, the progress and now
+     * the check; the record below is what b-setting://downloads lists */
+    ui_download_done(ok, ok ? path : "is a disk attached? is there room?");
+    dl_on = 0;
     if(ok){
-        cat_n(page, "<h1>Downloaded</h1><p><b>", sizeof page); esc_cat(page, name[0] ? name : sn, sizeof page);
-        cat_n(page, "</b> (", sizeof page); cat_n(page, kb, sizeof page);
-        cat_n(page, " KB) was saved as</p><p><b>", sizeof page); esc_cat(page, path, sizeof page);
-        cat_n(page, "</b></p><p>Open it from the Files app.", sizeof page);
-        if(browser_sort_downloads) cat_n(page, " Downloads are sorted into folders by kind (Settings can turn that off).", sizeof page);
-        cat_n(page, "</p>", sizeof page);
-    } else {
-        cat_n(page, "<h1 class=\"bad\">Could not save the download</h1><p>Writing <b>", sizeof page);
-        esc_cat(page, path, sizeof page);
-        cat_n(page, "</b> failed: is a disk attached, and is there room on it?</p>", sizeof page);
+        char line[512];
+        for(char *q = name; *q; q++) if(*q == '|') *q = '/';
+        ui_copy(line, path, sizeof line); cat_n(line, "|", sizeof line);
+        cat_n(line, name[0] ? name : sn, sizeof line); cat_n(line, "|", sizeof line);
+        cat_n(line, kb, sizeof line); cat_n(line, "|", sizeof line); cat_n(line, ld_url, sizeof line);
+        list_append("DOWNLOAD.DB", line);
     }
-    cat_n(page, "<p>From: ", sizeof page); esc_cat(page, ld_url, sizeof page); cat_n(page, "</p></body></html>", sizeof page);
-    char from[URL_MAX]; ui_copy(from, ld_url, sizeof from);
-    show(from, page, ui_len(page));
     ld_cleanup();
     char m[128];
     ui_copy(m, ok ? "Downloaded to " : "Download failed: ", sizeof m); cat_n(m, path, sizeof m);
     ui_copy(status, m, sizeof status);
-    tell(ok ? "Download finished" : "Download failed", path);
+    if(!ui_app_is_front(ui_app_index(&app_browser))) tell(ok ? "Download finished" : "Download failed", path);
     serial_log(m);
 }
 
@@ -1292,11 +1492,26 @@ static void ld_step(void){
 
 static void back(void){
     if(nhist == 0){ ui_copy(status, "No earlier page.", sizeof status); return; }
+    if(cur_url[0]){
+        if(nfwd >= HIST_MAX){ for(int i = 1; i < HIST_MAX; i++){ ui_copy(fwd_stack[i - 1], fwd_stack[i], URL_MAX); fwd_scroll[i - 1] = fwd_scroll[i]; } nfwd = HIST_MAX - 1; }
+        ui_copy(fwd_stack[nfwd], cur_url, URL_MAX); fwd_scroll[nfwd] = scroll; nfwd++;
+    }
     nhist--;
     char u[URL_MAX];
     ui_copy(u, hist[nhist], URL_MAX);
     go(u, 0, hist_scroll[nhist]);
 }
+
+static void forward(void){
+    if(nfwd == 0){ ui_copy(status, "No later page.", sizeof status); return; }
+    push_history();
+    nfwd--;
+    char u[URL_MAX];
+    ui_copy(u, fwd_stack[nfwd], URL_MAX);
+    go(u, 0, fwd_scroll[nfwd]);
+}
+
+static void home(void){ go("about:start", 1, 0); }
 
 static void reload(void){
     if(cur_url[0]) go(cur_url, 0, scroll);
@@ -1327,18 +1542,59 @@ static void follow_number(int n){
 /* ---- layout on screen ---- */
 
 #define BAR_H 44
-static rect_t back_btn(rect_t b){ return (rect_t){ b.x, b.y, 96, BAR_H }; }
-static rect_t reload_btn(rect_t b){ return (rect_t){ b.x + 104, b.y, 112, BAR_H }; }
-static rect_t go_btn(rect_t b){ return (rect_t){ b.x + b.w - 104, b.y, 104, BAR_H }; }
-static rect_t addr_box(rect_t b){ return (rect_t){ b.x + 224, b.y, b.w - 224 - 112, BAR_H }; }
+#define TAB_H 30
+static rect_t back_btn(rect_t b){ return (rect_t){ b.x, b.y + TAB_H, 64, BAR_H }; }
+static rect_t fwd_btn(rect_t b){ return (rect_t){ b.x + 70, b.y + TAB_H, 64, BAR_H }; }
+static rect_t reload_btn(rect_t b){ return (rect_t){ b.x + 140, b.y + TAB_H, 72, BAR_H }; }
+static rect_t home_btn(rect_t b){ return (rect_t){ b.x + 218, b.y + TAB_H, 64, BAR_H }; }
+static rect_t menu_btn(rect_t b){ return (rect_t){ b.x + b.w - 56, b.y + TAB_H, 48, BAR_H }; }
+static rect_t go_btn(rect_t b){ return (rect_t){ b.x + b.w - 136, b.y + TAB_H, 72, BAR_H }; }
+static rect_t addr_box(rect_t b){ return (rect_t){ b.x + 288, b.y + TAB_H, b.w - 288 - 144, BAR_H }; }
+static rect_t newtab_btn(rect_t b){ return (rect_t){ b.x + b.w - 38, b.y + 2, 34, TAB_H - 4 }; }
+static int tab_tw(rect_t b){
+    if(ntabs <= 0) return 120;
+    int tw = (int)(b.w - 44) / ntabs;
+    if(tw > 180) tw = 180;
+    if(tw < 64) tw = 64;
+    return tw;
+}
+static rect_t tab_rect(rect_t b, int i){ int tw = tab_tw(b); return (rect_t){ b.x + 4 + (u32)(i * tw), b.y + 3, (u32)tw - 4, TAB_H - 5 }; }
 static rect_t area_of(rect_t b){
-    if(b.h < BAR_H + 12 + 36 + 8) return (rect_t){ b.x, b.y, b.w, 8 };
-    return (rect_t){ b.x, b.y + BAR_H + 12, b.w, b.h - BAR_H - 12 - 36 };
+    if(b.h < TAB_H + BAR_H + 12 + 36 + 8) return (rect_t){ b.x, b.y, b.w, 8 };
+    return (rect_t){ b.x, b.y + TAB_H + BAR_H + 12, b.w, b.h - TAB_H - BAR_H - 12 - 36 };
 }
 
 static void button(rect_t r, const char *label, u32 bg, u32 fg){
     ui_rrect(r.x, r.y, r.w, r.h, 10, bg);
     ui_text(r.x + (r.w - ui_text_w(label, UI_SCALE)) / 2, r.y + (r.h - UI_CH) / 2, label, fg, UI_SCALE);
+}
+static void button1(rect_t r, const char *label, u32 bg, u32 fg){
+    ui_rrect(r.x, r.y, r.w, r.h, 10, bg);
+    ui_text(r.x + (r.w - ui_text_w(label, 1)) / 2, r.y + (r.h - 16) / 2, label, fg, 1);
+}
+
+/* the menu dropdown (the three dots at the right of the toolbar) */
+static const char *menu_items[] = { "New tab", "Downloads", "History", "Bookmarks", "Bookmark this page", "Home", "Reload" };
+#define MENU_N (int)(sizeof menu_items / sizeof menu_items[0])
+static rect_t menu_rect(rect_t b){
+    u32 w = 216;
+    return (rect_t){ b.x + b.w - w - 8, b.y + TAB_H + BAR_H + 6, w, (u32)MENU_N * 36 + 12 };
+}
+static void menu_action(int i){
+    menu_open = 0;
+    switch(i){
+        case 0: tab_new(); break;
+        case 1: go("b-setting://downloads", 1, 0); break;
+        case 2: go("b-setting://history", 1, 0); break;
+        case 3: go("b-setting://bookmarks", 1, 0); break;
+        case 4:
+            if(starts(cur_url, "http")){ list_append("BOOKMARKS.TXT", cur_url); ui_copy(status, "Bookmarked.", sizeof status); }
+            else ui_copy(status, "Only web pages can be bookmarked.", sizeof status);
+            break;
+        case 5: home(); break;
+        case 6: reload(); break;
+    }
+    ui_redraw();
 }
 
 /* Closing the window gives all its memory back: Husser exits, passing the page on. */
@@ -1355,7 +1611,9 @@ static void b_close(void){
     last_body.w = 0;
     cur_url[0] = 0;
     addr[0] = 0; addr_len = 0;
-    nhist = 0;
+    nhist = 0; nfwd = 0;
+    for(int i = 0; i < ntabs; i++){ if(tabs[i].html) kfree(tabs[i].html); memset(&tabs[i], 0, sizeof tabs[i]); }
+    ntabs = 0; tab_cur = 0; menu_open = 0; dl_on = 0;
     scroll = 0;
     status[0] = 0;
     last_hx = -1; last_hy = -1;
@@ -1472,6 +1730,16 @@ static void poll_husser(void){
  * drawn into the <video> element's box, over the page Husser painted. */
 static int media_open = 0;
 static u8 *media_buf = NULL;
+/* a Blob the page generated (a blob: download click): BEGIN carries mime+name and the
+ * total, DATA chunks fill the buffer; at the total the file is saved like a download */
+static u8 *blob_buf = NULL;
+static u32 blob_total, blob_got;
+static char blob_name[128], blob_type[64];
+static void blob_reset(void){
+    if(blob_buf) kfree(blob_buf);
+    blob_buf = NULL; blob_total = blob_got = 0;
+    blob_name[0] = blob_type[0] = 0;
+}
 static void serial_log_line(const char *a, const char *b){
     for(const char *q = "browser: "; *q; q++) serial_putc(*q);
     for(const char *q = a; *q; q++) serial_putc(*q);
@@ -1501,7 +1769,7 @@ static void media_step(void){
     if(h->media_seq != h->media_ack){
         u32 cmd = h->media_cmd;
         int a = h->media_a, done = 1;
-        if(cmd != M_CMD_OPEN && cmd != M_CMD_CLOSE && !media_open){ h->media_ack = h->media_seq; return; }
+        if(cmd != M_CMD_OPEN && cmd != M_CMD_CLOSE && cmd != M_CMD_BLOBBEGIN && cmd != M_CMD_BLOBDATA && !media_open){ h->media_ack = h->media_seq; return; }
         switch(cmd){
         case M_CMD_OPEN:
             if(reel_begin(&app_browser) == 0){ media_open = 1; reel_error(&media_err_seq); }
@@ -1522,6 +1790,65 @@ static void media_step(void){
         case M_CMD_PAUSE:  reel_pause(); break;
         case M_CMD_SEEK:   reel_seek(h->media_t0); break;
         case M_CMD_VOLUME: reel_set_volume(a * ui_prefs.volume / 100); break;
+        case M_CMD_BLOBBEGIN: {
+            blob_reset();
+            u32 len = h->media_len;
+            if(len > HUSSER_MEDIA_BYTES) len = HUSSER_MEDIA_BYTES;
+            if(!media_buf) media_buf = kmalloc(HUSSER_MEDIA_BYTES);
+            if(!media_buf) break;
+            husser_read(HUSSER_MEDIA_OFF, media_buf, len);
+            /* header in the media area: mime\0name\0 */
+            u32 i = 0, k = 0;
+            while(i < len && media_buf[i] && k + 1 < sizeof blob_type){ blob_type[k++] = (char)media_buf[i++]; }
+            blob_type[k] = 0;
+            k = 0;
+            for(i = i < len ? i + 1 : i; i < len && media_buf[i] && k + 1 < sizeof blob_name; i++){
+                u8 c = media_buf[i];
+                if(c == '"') c = '\'';
+                if(c < 32) c = ' ';
+                blob_name[k++] = (char)c;
+            }
+            blob_name[k] = 0;
+            blob_total = h->media_t0 > 0 ? (u32)h->media_t0 : 0;
+            if(blob_total <= LOAD_MAX) blob_buf = kmalloc(blob_total ? blob_total : 1);
+            int fx = click_x >= 0 ? click_x : (int)(last_body.x + last_body.w / 2);
+            int fy = click_y >= 0 ? click_y : (int)(last_body.y + last_body.h / 2);
+            ui_download_begin(blob_name[0] ? blob_name : "download", fx, fy);
+            dl_on = 1;
+            if(!blob_buf){
+                ui_download_done(0, "too big");
+                dl_on = 0;
+            } else if(blob_total == 0){
+                char disp[200] = "attachment; filename=\"";
+                cat_n(disp, blob_name, sizeof disp); cat_n(disp, "\"", sizeof disp);
+                download(blob_buf, 0, blob_type[0] ? blob_type : "application/octet-stream", disp);
+                blob_reset();
+            }
+            break; }
+        case M_CMD_BLOBDATA:
+            if(h->media_len > 0 && blob_buf){
+                u32 len = h->media_len;
+                if(len > HUSSER_MEDIA_BYTES) len = HUSSER_MEDIA_BYTES;
+                if(!media_buf) media_buf = kmalloc(HUSSER_MEDIA_BYTES);
+                if(media_buf && blob_got < blob_total){
+                    husser_read(HUSSER_MEDIA_OFF, media_buf, len);
+                    u32 room = blob_total - blob_got;
+                    if(len > room) len = room;
+                    memcpy(blob_buf + blob_got, media_buf, len);
+                    blob_got += len;
+                }
+            }
+            if(dl_on) ui_download_progress(blob_total ? (int)(((u64)blob_got * 100) / blob_total) : 100, blob_got);
+            if(blob_buf && blob_got >= blob_total){
+                char disp[200] = "attachment; filename=\"";
+                cat_n(disp, blob_name, sizeof disp); cat_n(disp, "\"", sizeof disp);
+                const u8 *body = blob_buf;
+                u32 blen = blob_total;
+                char ct[64]; ui_copy(ct, blob_type[0] ? blob_type : "application/octet-stream", sizeof ct);
+                download(body, blen, ct, disp);    /* copies nothing: writes the file now */
+                blob_reset();
+            }
+            break;
         case M_CMD_CLOSE:  media_close(); break;
         }
         if(done) h->media_ack = h->media_seq;
@@ -1604,12 +1931,36 @@ static void b_draw(rect_t b, int focused){
     last_body = b;
     u64 now = timer_ticks();
 
+    /* tabs strip */
+    if(ntabs == 0){ memset(&tabs[0], 0, sizeof tabs[0]); ui_copy(tabs[0].url, "about:start", sizeof tabs[0].url); ntabs = 1; tab_cur = 0; }
+    ui_fill((rect_t){ b.x, b.y + TAB_H - 1, b.w, 1 }, C_SEP);   /* no slab under the tabs: glass shows through */
+    for(int i = 0; i < ntabs; i++){
+        rect_t tr = tab_rect(b, i);
+        int on = i == tab_cur;
+        ui_rrect(tr.x, tr.y, tr.w, tr.h, 8, on ? C_CARD_HI : C_CARD);
+        if(on) ui_fill((rect_t){ tr.x + 6, tr.y + tr.h - 2, tr.w - 12, 2 }, ui_accent());
+        if(on){ const volatile husser_shm_t *hh = husser_header(); if(hh && hh->title[0]) ui_copy(tabs[i].title, (const char *)hh->title, sizeof tabs[i].title); }
+        char t[64];
+        if(tabs[i].title[0]) ui_copy(t, tabs[i].title, sizeof t);
+        else ui_copy(t, tabs[i].url[0] ? tabs[i].url : "New tab", sizeof t);
+        int chars = (int)(tr.w - (on ? 26 : 12)) / 8;
+        if(chars < 3) chars = 3;
+        if((int)ui_len(t) > chars){ t[chars] = 0; if(chars > 2){ t[chars - 1] = '.'; t[chars - 2] = '.'; } }
+        ui_text(tr.x + 8, tr.y + (tr.h - 16) / 2, t, on ? C_TEXT : C_MUTED, 1);
+        if(on) ui_text(tr.x + tr.w - 20, tr.y + (tr.h - 16) / 2, "x", C_MUTED, 1);
+    }
+    { rect_t nb = newtab_btn(b); ui_rrect(nb.x, nb.y, nb.w, nb.h, 8, C_CARD); ui_icon(UI_ICO_PLUS, nb.x + (nb.w - 32) / 2, nb.y + (nb.h - 32) / 2, C_TEXT); }
+
     /* toolbar */
-    rect_t bb = back_btn(b), rb = reload_btn(b), gb = go_btn(b), ab = addr_box(b);
-    button(bb, "Back", hover_btn == 0 && nhist ? C_HOVER : C_CARD, nhist ? C_TEXT : C_DIM);
-    button(rb, "Reload", hover_btn == 1 && cur_url[0] ? C_HOVER : C_CARD, cur_url[0] ? C_TEXT : C_DIM);
+    rect_t bb = back_btn(b), fb = fwd_btn(b), rb = reload_btn(b) , hb2 = home_btn(b), gb = go_btn(b), mb = menu_btn(b), ab = addr_box(b);
+    button1(bb, "Back", hover_btn == 0 && nhist ? C_HOVER : C_CARD, nhist ? C_TEXT : C_DIM);
+    button1(fb, "Fwd", hover_btn == 3 && nfwd ? C_HOVER : C_CARD, nfwd ? C_TEXT : C_DIM);
+    button1(rb, "Reload", hover_btn == 1 && cur_url[0] ? C_HOVER : C_CARD, cur_url[0] ? C_TEXT : C_DIM);
+    button1(hb2, "Home", hover_btn == 4 ? C_HOVER : C_CARD, C_TEXT);
     if(loading()) button(gb, "Stop", hover_btn == 2 ? 0xC42B1C : 0x8E2A20, C_TEXT);
     else button(gb, "Go", ui_accent(), C_BAR);
+    ui_rrect(mb.x, mb.y, mb.w, mb.h, 10, menu_open ? C_HOVER : C_CARD);
+    ui_icon(UI_ICO_MORE, mb.x + (mb.w - 32) / 2, mb.y + (mb.h - 32) / 2, C_TEXT);
 
     ui_rrect(ab.x, ab.y, ab.w, ab.h, 10, editing ? ui_accent() : C_CARD);
     ui_rrect(ab.x + 2, ab.y + 2, ab.w - 4, ab.h - 4, 9, editing ? C_CARD_HI : C_CARD);
@@ -1730,11 +2081,23 @@ static void b_draw(rect_t b, int focused){
     u32 fmax = b.w / 8;                       /* the small font is 8 pixels wide */
     if(ui_len(foot) > fmax && fmax > 2){ foot[fmax - 2] = '.'; foot[fmax - 1] = '.'; foot[fmax] = 0; }
     ui_text(b.x + 4, b.y + b.h - 26, foot, loading() ? C_TEXT : C_MUTED, 1);
+
+    if(menu_open){
+        rect_t mr = menu_rect(b);
+        ui_rrect(mr.x + 3, mr.y + 5, mr.w, mr.h, 10, C_SHADOW);
+        ui_rrect(mr.x, mr.y, mr.w, mr.h, 10, C_CARD_HI);
+        for(int i = 0; i < MENU_N; i++){
+            rect_t ir = { mr.x + 6, mr.y + 6 + (u32)i * 36, mr.w - 12, 32 };
+            if(i == 1 || i == 2) ui_fill((rect_t){ ir.x, ir.y + ir.h, ir.w, 1 }, C_SEP);
+            ui_text(ir.x + 12, ir.y + 8, menu_items[i], C_TEXT, 1);
+        }
+    }
 }
 
 static void b_move(rect_t b, int x, int y){
     int hb = ui_contains(back_btn(b), x, y) ? 0 : ui_contains(reload_btn(b), x, y) ? 1 :
-             ui_contains(go_btn(b), x, y) ? 2 : -1;
+             ui_contains(go_btn(b), x, y) ? 2 : ui_contains(fwd_btn(b), x, y) ? 3 :
+             ui_contains(home_btn(b), x, y) ? 4 : -1;
     if(hb != hover_btn){ hover_btn = hb; ui_redraw(); }
     rect_t area = area_of(b);
     if(!have_page || !ui_contains(area, x, y)) return;
@@ -1745,8 +2108,35 @@ static void b_move(rect_t b, int x, int y){
 }
 
 static void b_click(rect_t b, int x, int y){
+    click_x = x; click_y = y;                     /* a download's ball starts where the user clicked */
+    /* the menu dropdown swallows clicks inside it, and the first click outside just closes it */
+    if(menu_open){
+        rect_t mr = menu_rect(b);
+        if(ui_contains(mr, x, y)){
+            int i = (y - (int)mr.y - 6) / 36;
+            if(i >= 0 && i < MENU_N) menu_action(i);
+            return;
+        }
+        menu_open = 0; ui_redraw();
+        if(!ui_contains(menu_btn(b), x, y)) return;
+    }
+    /* tabs */
+    if(y < (int)b.y + TAB_H){
+        if(ui_contains(newtab_btn(b), x, y)){ tab_new(); return; }
+        for(int i = 0; i < ntabs; i++){
+            rect_t tr = tab_rect(b, i);
+            if(!ui_contains(tr, x, y)) continue;
+            if(i == tab_cur && x >= (int)tr.x + (int)tr.w - 22){ tab_close(i); return; }
+            tab_switch(i);
+            return;
+        }
+        return;
+    }
     if(ui_contains(back_btn(b), x, y)){ back(); return; }
+    if(ui_contains(fwd_btn(b), x, y)){ forward(); return; }
     if(ui_contains(reload_btn(b), x, y)){ reload(); return; }
+    if(ui_contains(home_btn(b), x, y)){ home(); return; }
+    if(ui_contains(menu_btn(b), x, y)){ menu_open = !menu_open; ui_redraw(); return; }
     if(ui_contains(go_btn(b), x, y)){
         if(loading()){ stop(); return; }
         if(addr_len) go(addr, 1, -1);
@@ -1778,6 +2168,10 @@ static int b_key(int c){
         return 1;
     }
     if(c == 27 && loading()){ stop(); return 1; }
+    if(c == 20){ tab_new(); return 1; }                 /* Ctrl+T: new tab */
+    if(c == 23){ tab_close(tab_cur); return 1; }        /* Ctrl+W: close tab */
+    if(c == 12){ editing = 1; ui_keyboard_show(1); ui_redraw(); return 1; }   /* Ctrl+L: address bar */
+    if(c == 4){ menu_action(4); return 1; }             /* Ctrl+D: bookmark */
     /* an input box on the page has focus: keys go to Husser, and it decides */
     {
         const volatile husser_shm_t *h = husser_header();

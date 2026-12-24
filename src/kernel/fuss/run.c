@@ -123,6 +123,11 @@ int fz_read_fat(const char *name, char **text, u32 *len){
 /* Runs a program from the FAT32 root. Output goes to the console. */
 int fuss_run_file(const char *name){
     fz_reset();
+    /* plain (non-windowed) runs never went through fuss_task_new, so nobody
+     * set arena_want and they silently got the 16 MiB default arena whatever
+     * Settings says; ask for the Settings size here (windowed tasks get the
+     * same value per-state, and the setter is a no-op once an arena exists) */
+    fz_gc_arena_want((u32)(fz_task_arena_mb >= 2 && fz_task_arena_mb <= 90 ? fz_task_arena_mb : 90) << 20);
     fz_file = NULL;
     fz_line = 0;
     fz_error_count = 0;

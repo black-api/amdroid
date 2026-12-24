@@ -2,9 +2,36 @@
 #include "amdroid/heap.h"
 #include "amdroid/types.h"
 #include "amdroid/console.h"
+#include "amdroid/pmm.h"
 #include <string.h>
 
 static vfs_node_t root;
+static vfs_node_t *tmp_root;                 /* the /tmp directory node, once created */
+static u64 tmp_quota;                        /* RAM/4, detected — not hardcoded */
+
+/* bytes held in this subtree */
+static u64 subtree_bytes(vfs_node_t *n){
+    u64 t = n->is_dir ? 0 : n->size;
+    for(vfs_node_t *c = n->children; c; c = c->next) t += subtree_bytes(c);
+    return t;
+}
+
+void vfs_tmp_stats(u64 *quota, u64 *used){
+    if(!tmp_quota){
+        u64 ram = pmm_total_pages() * 4096ull;
+        tmp_quota = ram / 4;
+        if(tmp_quota < 16ull * 1024 * 1024) tmp_quota = 16ull * 1024 * 1024;   /* a floor so tiny VMs still have a usable /tmp */
+    }
+    if(quota) *quota = tmp_quota;
+    if(used) *used = tmp_root ? subtree_bytes(tmp_root) : 0;
+}
+
+/* is this node inside /tmp? */
+static int under_tmp(vfs_node_t *n){
+    if(!tmp_root) return 0;
+    for(vfs_node_t *c = n; c; c = c->parent) if(c == tmp_root) return 1;
+    return 0;
+}
 
 static vfs_node_t *alloc_node(const char *name, int is_dir){
     vfs_node_t *n = kcalloc(1, sizeof(vfs_node_t));
@@ -80,11 +107,17 @@ int vfs_read(vfs_node_t *n, u64 off, u64 len, void *buf){
 int vfs_write(vfs_node_t *n, u64 off, const void *buf, u64 len){
     if(!n || n->is_dir) return -1;
     u64 end = off + len;
+    if(end > n->size && under_tmp(n)){
+        u64 quota = 0, used = 0;
+        vfs_tmp_stats(&quota, &used);
+        if(used + (end - n->size) > quota) return -1;       /* /tmp is full: RAM/4, nothing more */
+    }
     if(end > n->size){
         u8 *nd = kmalloc(end);
+        if(!nd) return -1;
         if(n->data){ for(u64 i=0;i<n->size;i++) nd[i]=n->data[i]; }
         for(u64 i=n->size;i<end;i++) nd[i]=0;
-        /* free old? skip */
+        if(n->data) kfree(n->data);                          /* the old copy used to leak on every growth */
         n->data = nd;
         n->size = end;
     }
@@ -112,7 +145,7 @@ void vfs_init(void){
     const char *msg = "Welcome to am-droid OS!\nA lightweight operating system.\n";
     vfs_write(f,0,msg,strlen(msg));
     vfs_create("/bin",1);
-    vfs_create("/tmp",1);
+    tmp_root = vfs_create("/tmp",1);
     vfs_create("/home",1);
     vfs_create("/disk",1);
 }

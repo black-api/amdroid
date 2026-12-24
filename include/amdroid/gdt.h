@@ -7,7 +7,10 @@
 #define SEL_KDATA 0x10
 #define SEL_UCODE 0x1B   /* 0x18 | 3 */
 #define SEL_UDATA 0x23   /* 0x20 | 3 */
-#define SEL_TSS   0x28
+/* sysretq pair (STAR user field 0x28: CS=field+16 -> idx7, SS=field+8 -> idx6) */
+#define SEL_UCODE64 0x3B /* 0x38 | 3 */
+#define SEL_UDATA64 0x33 /* 0x30 | 3 */
+#define SEL_TSS   0x40
 
 void gdt_init(void);
 void gdt_load_ap(void);              /* the same GDT on another CPU core */

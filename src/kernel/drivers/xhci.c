@@ -10,6 +10,7 @@
 #include "amdroid/keyboard.h"
 #include "amdroid/mouse.h"
 #include "amdroid/usb.h"
+#include "amdroid/uvc.h"
 #include "amdroid/console.h"
 #include "amdroid/timer.h"
 #include "amdroid/types.h"
@@ -73,6 +74,9 @@ typedef struct {
     int bo_i, bo_c, bi_i, bi_c;
     u8 *cbuf, *dbuf, *sbuf;
     u32 tag;
+    /* UVC streaming IN endpoint (isochronous or bulk), configured on demand */
+    trb_t *strm_ring;
+    int strm_i, strm_c, strm_dci;
 } dev_t_;
 static dev_t_ slots[MAX_SLOTS + 1];
 
@@ -341,20 +345,27 @@ static void enumerate(int port, u32 route, int speed, int tt_slot, int tt_port, 
     console_printf("[usb] port %d%s: device %04x:%04x class %02x\n", port + 1,
                    depth ? " (behind a hub)" : "", dd[8] | (dd[9] << 8), dd[10] | (dd[11] << 8), dd[4]);
     if(dd[4] == 0xE0) wireless_note_usb((u16)(dd[8] | (dd[9] << 8)), (u16)(dd[10] | (dd[11] << 8)));  /* a Bluetooth adapter */
-    u8 cfg[256];
+    /* UVC configurations exceed 256 bytes; one static page buffer (device
+     * enumeration is polled and never re-entered while a parent needs its
+     * copy: saved values live in locals before any recursive call). */
+    static u8 cfg_buf[4096];
+    u8 *cfg = cfg_buf;
+    memset(cfg, 0, sizeof cfg_buf);
     if(get_descriptor(slot, 2, 0, cfg, 9) != 0) return;
     u16 total = (u16)(cfg[2] | (cfg[3] << 8));
-    if(total > sizeof cfg) total = sizeof cfg;
+    if(total > sizeof cfg_buf) total = sizeof cfg_buf;   /* cfg is a pointer: sizeof cfg would be 8 */
     if(get_descriptor(slot, 2, 0, cfg, total) != 0) return;
 
     /* a hub: its interrupt endpoint reports which downstream ports changed */
     int hub_iface = -1, hub_ep = -1, hub_mps = 8, hub_int = 12;
+    int uvc_vc_iface = -1;
     int msd_iface = -1, bo_ep = -1, bi_ep = -1, bo_mps = 512, bi_mps = 512;
     int iface = -1, ep_addr = -1, mps = 8, interval = 10, cfg_value = cfg[5], kind = 0;
     for(int i = cfg[0]; i + 1 < total; ){
         int len = cfg[i], type = cfg[i + 1];
         if(len < 2) break;
         if(type == 4){
+            if(cfg[i + 5] == 0x0E && cfg[i + 6] == 1){ uvc_vc_iface = cfg[i + 2]; }  /* UVC VideoControl */
             if(cfg[i + 5] == 8 && cfg[i + 6] == 6 && cfg[i + 7] == 0x50){ msd_iface = cfg[i + 2]; }
             if(cfg[i + 5] == 0xE0 && cfg[i + 6] == 1 && cfg[i + 7] == 1)      /* Bluetooth interface */
                 wireless_note_usb((u16)(dd[8] | (dd[9] << 8)), (u16)(dd[10] | (dd[11] << 8)));
@@ -426,6 +437,14 @@ static void enumerate(int port, u32 route, int speed, int tt_slot, int tt_port, 
         return;
     }
 
+    if(uvc_vc_iface >= 0){
+        /* UVC camera: the class driver sets the configuration, negotiates a
+         * format and configures the streaming endpoint (uvc.c). */
+        if(uvc_attach(slot, cfg, total, (u16)(dd[8] | (dd[9] << 8)),
+                       (u16)(dd[10] | (dd[11] << 8)), (u8)cfg_value) != 0)
+            console_printf("[usb] port %d: UVC camera present but setup failed\n", port + 1);
+        return;
+    }
     if(msd_iface >= 0 && bo_ep >= 0 && bi_ep >= 0){
         /* mass storage: configure both bulk endpoints in one command */
         d->msd = 1;
@@ -529,6 +548,78 @@ static int bulk(int slot, int dci, trb_t *ring, int *idx, int *cyc, void *buf, u
     int code = wait_event(EV_TRANSFER, slot, dci, 3000);
     if(code != 1 && code != 13) return -1;
     return (int)xfer_done_resid;
+}
+
+/* ---------- class-driver plumbing: control, interface, streaming IN ---------- */
+
+int usb_xfer_control(int slot, const u8 setup[8], int dir_in, u8 *data, u16 len){
+    if(slot < 1 || slot > MAX_SLOTS || !slots[slot].used) return -1;
+    return control_xfer(slot, setup, dir_in, data, len);
+}
+
+int usb_set_interface(int slot, int iface, int alt){
+    u8 setup[8] = { 0x01, 0x0B, (u8)alt, 0, (u8)iface, 0, 0, 0 };
+    return usb_xfer_control(slot, setup, 0, 0, 0);
+}
+
+/* Configure one streaming IN endpoint. Endpoint type from bmAttributes:
+ * 1 = isochronous (EpType 5), 2 = bulk (6), 3 = interrupt (7). The packet
+ * size field takes the base wMaxPacketSize (high-speed isochronous
+ * multiplier bits are not expressible in this field; usb_stream_in still
+ * queues raw-length transfers). Additive: existing HID/MSD paths untouched. */
+int usb_configure_stream_ep(int slot, u8 ep_addr, u16 mps_raw, u8 attrs){
+    if(slot < 1 || slot > MAX_SLOTS || !slots[slot].used) return -1;
+    if(!(ep_addr & 0x80)) return -1;
+    dev_t_ *d = &slots[slot];
+    int epn = ep_addr & 0xF;
+    int dci = epn * 2 + 1;
+    int kind = attrs & 3;
+    u32 eptype = kind == 1 ? 5u : kind == 2 ? 6u : 7u;
+    u32 cerr = kind == 1 ? 0u : 3u;             /* CErr must be 0 for isochronous */
+    u32 mps = mps_raw & 0x7FFu;
+    if(!mps) mps = 512;
+    if(!d->strm_ring){
+        d->strm_ring = alloc_page_zeroed();
+        if(!d->strm_ring) return -1;
+        d->strm_i = 0; d->strm_c = 1;
+    }
+    memset(in_ctx, 0, 4096);
+    u32 *icc = (u32*)in_ctx;
+    icc[1] = 1u | (1u << dci);
+    u32 *sc = ctx_at(in_ctx, 1);
+    sc[0] = ((u32)d->speed << 20) | ((u32)dci << 27) | (d->route & 0xFFFFF);
+    sc[1] = (u32)(d->port + 1) << 16;
+    if(d->speed != 3 && d->speed != 4 && d->tt_slot)
+        sc[2] = (u32)(d->tt_slot & 0xFF) | ((u32)(d->tt_port & 0xFF) << 8);
+    u32 *ec = ctx_at(in_ctx, dci + 1);
+    /* interval 2^0 (every microframe/frame): streaming endpoints are fed by
+     * queued transfers, and UVC cameras send when their altsetting is on */
+    ec[0] = 0;
+    ec[1] = (eptype << 3) | (cerr << 1) | (mps << 16);
+    u64 ring = (u64)(unsigned long)d->strm_ring;
+    ec[2] = (u32)ring | 1u;
+    ec[3] = (u32)(ring >> 32);
+    ec[4] = mps;
+    d->strm_dci = dci;
+    if(command((u64)(unsigned long)in_ctx, 0, (TRB_CONFIGURE_EP << 10) | ((u32)slot << 24), 0) != 1) return -1;
+    return dci;
+}
+
+/* One IN transfer of len bytes on a streaming endpoint. For isochronous
+ * endpoints len is the per-service-interval packet size; for bulk it is the
+ * requested chunk. Returns bytes transferred or -1. */
+int usb_stream_in(int slot, int dci, u8 *buf, u32 len, u32 timeout_ms){
+    if(slot < 1 || slot > MAX_SLOTS || !slots[slot].used || !buf || !len) return -1;
+    dev_t_ *d = &slots[slot];
+    if(!d->strm_ring || d->strm_dci != dci) return -1;
+    xfer_done_code = -1; xfer_done_slot = -1; xfer_done_ep = -1;
+    ring_push(d->strm_ring, &d->strm_i, &d->strm_c, (u64)(unsigned long)buf, len,
+              (TRB_NORMAL << 10) | (1u << 5));   /* IOC only (bit 4 would be Chain) */
+    db[slot] = (u32)dci;
+    int code = wait_event(EV_TRANSFER, slot, dci, timeout_ms);
+    if(code != 1 && code != 13) return -1;
+    int got = (int)len - xfer_done_resid;
+    return got < 0 ? 0 : got;
 }
 
 /* sends a SCSI command block; moves dlen bytes in the given direction */

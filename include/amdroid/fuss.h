@@ -18,6 +18,10 @@ int         fuss_task_code(fz_task_t *t);       /* 0 ok, 1 error */
 const char *fuss_task_error(fz_task_t *t);      /* the first error message, or "" */
 void        fuss_task_key(fz_task_t *t, int c);
 void        fuss_task_click(fz_task_t *t, int x, int y);   /* canvas coordinates */
+void        fuss_task_mouse(fz_task_t *t, int x, int y, int down); /* pointer state, canvas coords (x < 0: away) */
+int         fuss_task_hide_cursor(fz_task_t *t);                   /* 1 when the program hid the cursor */
+void        fuss_task_resize(fz_task_t *t, u32 *canvas, u32 w, u32 h); /* window changed size: draw into the new canvas from now on */
 void        fuss_task_free(fz_task_t *t);
+extern int  fz_task_arena_mb;   /* heap per windowed Fuss app, MB (Settings: Developer; default 90) */
 
 #endif

@@ -1,0 +1,264 @@
+# QTerminal - a QTerminal-style terminal for Am-Droid, built on the Fuss
+# TERM widget (lib/parts/TERM.FAS): a Porter conversion of QTermWidget's
+# Konsole-derived VT102 emulation core (parser, screen buffer, scrollback).
+#
+# Commands run through the shell_run builtin (system permission): each
+# Enter runs one text-shell command in the kernel and feeds its raw output
+# (escapes included) to the emulator. Tabs keep independent screen,
+# scrollback and command-history state. "demo" shows off the ANSI engine,
+# "clear" clears the screen, PgUp/PgDn and the wheel scroll back.
+
+import "TERM.FAS"
+import "MENUBAR.FAS"
+import "TOOLBAR.FAS"
+import "STATUS.FAS"
+import "DIALOG.FAS"
+
+PROMPT = "\x1b[1;32mqterm\x1b[0m:\x1b[1;34m~\x1b[0m$ "
+
+DEMO = "\x1b[1;36m== QTerminal ANSI demo ==\x1b[0m\r\n" +
+  "normal \x1b[31mred \x1b[32mgreen \x1b[33myellow \x1b[34mblue\x1b[0m\r\n" +
+  "bright \x1b[91mred \x1b[92mgreen \x1b[94mblue\x1b[0m  \x1b[1mbold\x1b[0m \x1b[4munder\x1b[0m\r\n" +
+  "bg256: \x1b[48;5;196m  \x1b[48;5;46m  \x1b[48;5;21m  \x1b[0m true: \x1b[48;2;120;60;200m  \x1b[0m\r\n" +
+  "\x1b(0\x1b[36mlqqqqqqqqqqqqqqqqqqqqk\x1b(B\r\n" +
+  "\x1b[36m|\x1b[0m DEC graphics top     \x1b[36m|\x1b[0m\r\n" +
+  "\x1b(0\x1b[36mlqqqqqqqqqqqqqqqqqqqqj\x1b(B\x1b[0m\r\n" +
+  "\x1b[7m reversed \x1b[0m and \x1b[1;35mbright magenta bold\x1b[0m\r\n" +
+  "cursor addressing demo: \x1b[18;1H\x1b[33m<- written at row 18\x1b[0m\r\n" +
+  "\x1b[11;1Hdemo done.\r\n"
+
+bar = gui_menubar_new()
+fm = gui_menubar_add_menu(bar, "File")
+gui_menu_add_item(bar, fm, "Quit", "Esc", true)
+vm = gui_menubar_add_menu(bar, "View")
+gui_menu_add_item(bar, vm, "Clear Screen", "", true)
+gui_menu_add_item(bar, vm, "ANSI Demo", "", true)
+hm = gui_menubar_add_menu(bar, "Help")
+gui_menu_add_item(bar, hm, "About QTerminal", "", true)
+
+tb = gui_toolbar_new()
+gui_toolbar_add(tb, "Tab 1", true)
+gui_toolbar_add(tb, "Tab 2", true)
+gui_toolbar_add(tb, "Demo", true)
+gui_toolbar_add(tb, "Clear", true)
+gui_toolbar_add(tb, "About", true)
+
+st = gui_status_new()
+about = gui_msgbox_new("About QTerminal", "QTerminal 1.0 - a VT102 terminal in Fuss. Emulation core ported from QTermWidget (Konsole-derived) by Porter; shell commands run via shell_run (system permission).", "OK")
+
+terms = []
+inputs = []
+carets = []
+hists = []
+hidx = []
+tabnames = ["Tab 1", "Tab 2"]
+cur = 0
+state = 0
+running = true
+
+PRINTABLE = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+fn key_char(k) {
+  if k >= 32 and k <= 126 { ret substr(PRINTABLE, k - 32, 1) }
+  ret " "
+}
+
+fn term_of(i) { ret terms[i] }
+
+fn redraw_line() {
+  global cur, inputs, carets
+  t = terms[cur]
+  inp = inputs[cur]
+  term_feed_str(t, "\r" + PROMPT + inp + "\x1b[K")
+  back = len(inp) - carets[cur]
+  if back > 0 { term_feed_str(t, "\x1b[" + str(back) + "D") }
+}
+
+fn do_clear() {
+  global inputs, carets
+  t = terms[cur]
+  term_feed_str(t, "\x1b[2J\x1b[H" + PROMPT)
+  inputs[cur] = ""
+  carets[cur] = 0
+}
+
+fn run_command() {
+  global inputs, carets, hists, hidx, running, cur
+  t = terms[cur]
+  inp = inputs[cur]
+  term_feed_str(t, "\r\n")
+  if inp == "clear" {
+    term_feed_str(t, "\x1b[2J\x1b[H")
+  } else if inp == "demo" {
+    term_feed_str(t, DEMO)
+  } else if inp == "exit" or inp == "quit" {
+    running = false
+  } else if inp != "" {
+    out = shell_run(inp)
+    term_feed_str(t, out)
+    if len(out) == 0 or char_code_at(out, len(out) - 1) != 10 {
+      term_feed_str(t, "\r\n")
+    }
+  }
+  if inp != "" {
+    push(hists[cur], inp)
+  }
+  inputs[cur] = ""
+  carets[cur] = 0
+  hidx[cur] = len(hists[cur])
+  if running { term_feed_str(t, PROMPT) }
+}
+
+fn new_tab_state() {
+  t = term_new(80, 24)
+  push(terms, t)
+  push(inputs, "")
+  push(carets, 0)
+  push(hists, [])
+  push(hidx, 0)
+  ret t
+}
+
+t0 = new_tab_state()
+term_feed_str(t0, "\x1b[1;36mQTerminal\x1b[0m - VT102 emulation in Fuss (QTermWidget core, ported by Porter)\r\n")
+term_feed_str(t0, "Shell commands run via shell_run. Try: help, ls, dmesg, demo\r\n")
+term_feed_str(t0, PROMPT)
+t1 = new_tab_state()
+term_feed_str(t1, PROMPT)
+
+while running {
+  w = fb_width()
+  h = fb_height()
+  mx = mouse_x()
+  my2 = mouse_y()
+  cols = floor((w - 16) / 8)
+  rows = floor((h - 70 - 22) / 16)
+  if cols < 10 { cols = 10 }
+  if rows < 3 { rows = 3 }
+  t = terms[cur]
+  term_resize(t, cols, rows)
+  fb_rect(0, 0, w, h, rgb(16, 20, 28))
+  gui_menubar_draw(bar, 0, 0, w, mx, my2)
+  gui_toolbar_draw(tb, 0, 24, w, mx, my2)
+  term_draw(t, 8, 70, mx, my2)
+  left_txt = tabnames[cur]
+  if t.title != "" { left_txt = left_txt + " - " + t.title }
+  gui_status_set(st, left_txt, str(cols) + "x" + str(rows) + "  shell_run (system)")
+  gui_status_draw(st, 0, h - 22, w)
+  if state == 4 { gui_msgbox_draw(about, w, h, mx, my2) }
+  fb_present()
+
+  if poll_click() == 1 {
+    px = floor(num(env("CLICK_X")))
+    py = floor(num(env("CLICK_Y")))
+    if state == 4 {
+      if gui_msgbox_click(about, px, py) != -1 { state = 0 }
+    } else {
+      r = gui_menubar_click(bar, px, py)
+      if r[1] >= 0 {
+        if r[0] == 0 { running = false }
+        if r[0] == 1 {
+          if r[1] == 0 { do_clear() }
+          if r[1] == 1 {
+            term_feed_str(t, DEMO)
+            term_feed_str(t, PROMPT)
+          }
+        }
+        if r[0] == 2 {
+          gui_msgbox_open(about)
+          state = 4
+        }
+      } else {
+        ti = gui_toolbar_click(tb, px, py)
+        if ti == 0 or ti == 1 {
+          cur = ti
+        }
+        if ti == 2 {
+          term_feed_str(t, DEMO)
+          term_feed_str(t, PROMPT)
+        }
+        if ti == 3 { do_clear() }
+        if ti == 4 {
+          gui_msgbox_open(about)
+          state = 4
+        }
+      }
+    }
+  }
+
+  t = terms[cur]
+  k = poll_key()
+  while k != -1 {
+    if state == 4 {
+      if k == 27 or k == 13 or k == 10 {
+        about.open = false
+        state = 0
+      }
+    } else if k == 27 {
+      running = false
+    } else if k == 136 {
+      term_scroll(t, 3)
+    } else if k == 137 {
+      term_scroll(t, -3)
+    } else if k == 150 {
+      term_scroll(t, 1)
+    } else if k == 151 {
+      term_scroll(t, -1)
+    } else if k == 129 {
+      if hidx[cur] > 0 {
+        hidx[cur]--
+        inputs[cur] = hists[cur][hidx[cur]]
+        carets[cur] = len(inputs[cur])
+        redraw_line()
+      }
+    } else if k == 130 {
+      if hidx[cur] < len(hists[cur]) {
+        hidx[cur]++
+        if hidx[cur] < len(hists[cur]) {
+          inputs[cur] = hists[cur][hidx[cur]]
+        } else {
+          inputs[cur] = ""
+        }
+        carets[cur] = len(inputs[cur])
+        redraw_line()
+      }
+    } else if k == 131 {
+      if carets[cur] > 0 {
+        carets[cur]--
+        term_feed_str(t, "\x1b[D")
+      }
+    } else if k == 132 {
+      if carets[cur] < len(inputs[cur]) {
+        carets[cur]++
+        term_feed_str(t, "\x1b[C")
+      }
+    } else if k == 133 {
+      carets[cur] = 0
+      redraw_line()
+    } else if k == 134 {
+      carets[cur] = len(inputs[cur])
+      redraw_line()
+    } else if k == 135 {
+      if carets[cur] < len(inputs[cur]) {
+        inputs[cur] = substr(inputs[cur], 0, carets[cur]) + substr(inputs[cur], carets[cur] + 1, len(inputs[cur]))
+        redraw_line()
+      }
+    } else if k == 8 or k == 127 {
+      if carets[cur] > 0 {
+        inputs[cur] = substr(inputs[cur], 0, carets[cur] - 1) + substr(inputs[cur], carets[cur], len(inputs[cur]))
+        carets[cur]--
+        redraw_line()
+      }
+    } else if k == 13 or k == 10 {
+      run_command()
+    } else if k >= 32 and k < 127 {
+      if len(inputs[cur]) < cols - 12 {
+        inputs[cur] = substr(inputs[cur], 0, carets[cur]) + key_char(k) + substr(inputs[cur], carets[cur], len(inputs[cur]))
+        carets[cur]++
+        redraw_line()
+      }
+    }
+    k = poll_key()
+  }
+  sleep_ms(16)
+}

@@ -60,6 +60,8 @@ void idt_set_gate(u8 n, u64 handler, u16 sel, u8 flags){
     idt[n].reserved = 0;
 }
 
+extern void linux_syscall_entry(void);   /* src/boot/syscall_entry.asm */
+
 void idt_init(void){
     idtp.limit = sizeof(idt)-1;
     idtp.base = (u64)idt;
@@ -68,6 +70,22 @@ void idt_init(void){
     idt_set_gate(128, (u64)isr_128, SEL_KCODE, 0xEE);   /* int 0x80: callable from user mode */
     idt_set_gate(129, (u64)isr_129, SEL_KCODE, 0x8E);   /* int 0x81: kernel yield */
     __asm__ volatile("lidt %0"::"m"(idtp));
+    /* Linux ABI entry: `syscall` instruction (used by Linux static ELFs).
+     * EFER.SCE=1; LSTAR=entry; SFMASK clears IF|TF|DF on entry.
+     * STAR: kernel CS selector (bits 47:32) = SEL_KCODE (syscall loads
+     * CS=that, SS=that+8=KDATA). User field (bits 63:48) = 0x28: sysretq
+     * loads CS = field+16 (idx7, SEL_UCODE64) and SS = field+8 (idx6,
+     * SEL_UDATA64) — verified on QEMU (field 0x08 yielded SS idx2). */
+    u64 star = ((u64)0x28 << 48) | ((u64)SEL_KCODE << 32);
+    u64 lstar = (u64)(unsigned long)linux_syscall_entry;
+    u64 sfmask = 0x200 | 0x100 | 0x400;   /* IF | TF | DF */
+    __asm__ volatile("wrmsr"::"a"((u32)star),"d"((u32)(star >> 32)),"c"(0xC0000081u):"memory");
+    __asm__ volatile("wrmsr"::"a"((u32)lstar),"d"((u32)(lstar >> 32)),"c"(0xC0000082u):"memory");
+    __asm__ volatile("wrmsr"::"a"((u32)sfmask),"d"((u32)(sfmask >> 32)),"c"(0xC0000084u):"memory");
+    u64 efer = 0;
+    __asm__ volatile("rdmsr":"=a"(*(u32*)&efer),"=d"(*(u32*)((char*)&efer + 4)):"c"(0xC0000080u));
+    efer |= 1;   /* SCE */
+    __asm__ volatile("wrmsr"::"a"((u32)efer),"d"((u32)(efer >> 32)),"c"(0xC0000080u):"memory");
 }
 
 static inline void outb8(u16 p, u8 v){ __asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p)); }

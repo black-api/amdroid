@@ -13,7 +13,35 @@ int fat32_read_file(const char *name, void *buf, u32 max, u32 *out_size);
 int fat32_write_file(const char *name, const void *data, u32 size); /* 8.3 root file */
 int fat32_read_path(const char *path, void *buf, u32 max, u32 *out_size); /* "DIR/NAME.EXT" */
 int fat32_write_path(const char *path, const void *data, u32 size);   /* any directory */
+/* Streaming writer for a root 8.3 file: open (hint = expected size, 0 if
+ * unknown), write sequential chunks, then close(1) to publish the file or
+ * close(0) to abandon it (a previous file of the same name stays intact).
+ * For downloads bigger than RAM: the data lands on disk as it arrives. */
+typedef struct {
+    u32 first, last, cur;              /* cluster chain being built (cur 0 = allocate next) */
+    u32 written, csize, in_cluster;
+    u32 old_first;
+    u32 dir_lba, dir_off;
+    u8 *cbuf;
+    u8 n83[11];
+    int good;
+} fat32_writer_t;
+int fat32_writer_open(const char *name, u32 hint_bytes, fat32_writer_t *w);
+int fat32_writer_write(fat32_writer_t *w, const void *data, u32 len);
+int fat32_writer_close(fat32_writer_t *w, int keep);   /* 0 ok, -1 failed */
 int fat32_delete_path(const char *path);
+int fat32_rename_path(const char *path, const char *new_name);   /* new_name: the new leaf name, 8.3 */
+u32 fat32_free_bytes(void);                 /* free space on the mounted volume, 0 when unmounted (slow on a big card: scans the FAT) */
+u32 fat32_total_bytes(void);                /* total data-region bytes, 0 when unmounted */
+u32 fat32_cluster_bytes(void);              /* bytes per cluster (statfs block size), 4096 when unknown */
+/* Chunked free-space scan for callers that must not stall (the Files window on a polled SD reader):
+ * begin, then step(n_clusters) per frame until it returns 1; *bytes_so_far tracks the count. */
+void fat32_free_scan_begin(void);
+int  fat32_free_scan_step(u32 n_clusters, u32 *bytes_so_far);
+/* Writes data as /boot/amdroid.elf on the USB stick's AMDROID-UPD volume (the volume GRUB
+ * boots first, see grub.cfg), restoring the previously mounted volume afterwards.
+ * 0 on success, -1 when there is no such volume or the write failed. */
+int fat32_write_upd_kernel(const u8 *data, u32 size);
 int fat32_mkdir(const char *path);
 int fat32_list_path(const char *path, void (*cb)(const char *name, int is_dir, u32 size));
 int fat32_mount_usb(void);     /* use the FAT32 file system on the USB disk */

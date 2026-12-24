@@ -1,0 +1,4 @@
+category=Utilities
+color=3E9BDC
+tagline=Run commands on the host PC
+about=AmRemote connects over UDP to the AmRemote server (tools/remote-server.py) running on the host computer and runs shell commands there, showing the output. Set the host address and access code, press Connect, type a command and Run it. On a home network, use a code - whoever can reach the server port and knows the code can run commands on that machine.

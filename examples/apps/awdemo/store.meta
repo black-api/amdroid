@@ -1,0 +1,4 @@
+category=Developer
+color=FF8BD4
+tagline=Layout first, drawing second
+about=AW (Any Widget) is Am-Droid's declarative GUI for Fuss: build a layout tree with aw_col/aw_row/aw_card and the widgets, set padding, gaps, weights and alignment, then aw_show(root) lays it out, draws it with the mui painters and handles the pointer. This demo is a small music player screen written that way.

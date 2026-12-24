@@ -1,0 +1,8 @@
+Qt_6 {
+  global:
+    _ZN11QMetaObject7connectEPK7QObjectiS2_iiPi;
+    _ZN7QObject7connectEPKS_PKcS1_S3_N2Qt14ConnectionTypeE;
+    _ZN11QMetaObject8activateEP7QObjectPKS_iPPv;
+    _ZN11QMetaObject8activateEP7QObjectiiPPv;
+    _ZN7QObject11connectImplEPKS_PPvS1_S3_PN9QtPrivate15QSlotObjectBaseEN2Qt14ConnectionTypeEPKiPK11QMetaObject;
+};

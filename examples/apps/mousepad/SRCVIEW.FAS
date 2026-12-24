@@ -1,0 +1,1465 @@
+# SRCVIEW.FAS — SrcView: a full source-code text view widget in pure Fuss.
+#
+# This is Fuss's own answer to GtkSourceView (the widget editors like
+# Mousepad are built on). It is part of the Fuss distribution: Porter
+# copies this file into any converted app that uses GtkSourceView /
+# GtkTextView and emits `import "SRCVIEW.FAS"`, so converted editors
+# get the real widget behaviour instead of a canvas recreation.
+#
+# Contents:
+#   * text buffer model (lines, offsets as [line, col] pairs)
+#   * caret + selection (with shift-extend), word motions, smart home
+#   * undo/redo stacks (snapshot based, capped)
+#   * search: find-next, find-all, replace-next, replace-all (ci aware)
+#   * named marks (bookmarks)
+#   * display: line numbers, tabs, current-line and selection highlight,
+#     horizontal scrolling, word wrap, scrollbar
+#   * syntax highlighting (c / python / fuss keyword sets, strings,
+#     comments, numbers) — tokenised per line, spans via sv_highlights
+#   * keyboard input incl. Ctrl combos (a/c/x/v/z/y/s/f/w/u/k/e/b/p/n/d),
+#     clipboard (app-internal), auto-indent, smart backspace over indent
+#   * mouse: click-to-place caret (sv_click / sv_hit_test)
+#   * file load/save via read_file/write_file (app perms apply)
+#   * gtk_source_* / gtk_text_* compatibility shims so Porter output
+#     converted from C keeps calling those names unchanged.
+#
+# Drawing uses only fb_rect / fb_text (kernel builtins; host tests stub
+# them). Colours are 0xRRGGBB numbers built by sv_rgb — no rgb() needed.
+#
+# Key codes for sv_handle_key (kernel poll_key codes):
+#   129 up  130 down  131 left  132 right  133 home  134 end
+#   135 del 136 pgup  137 pgdn  8 backspace 127 backspace
+#   13/10 enter 9 tab 27 esc, 32..126 printable, search for ctrl+letter
+#   handled by sv_handle_key_ex(v, code, ctrl, shift) where ctrl+letter
+#   arrives as codes 1..26.
+# Return values: 0 = not handled, 1 = handled, 2 = Ctrl+S (save please),
+# 3 = Ctrl+F (find please). The app decides what 2/3 mean.
+#
+# Positions are [line, col] with 0-based line and byte-ish column
+# (Fuss strings are indexed per character; this is exact for ASCII).
+
+struct SrcView {
+  lines, caret_line, caret_col, goal_col, anchor_line, anchor_col, has_sel,
+  scroll_row, scroll_col, view_rows, view_cols,
+  last_x, last_y, last_w, last_h, gutter_w,
+  show_lines, tab_width, auto_indent, wrap, highlight, focused, modified,
+  undo_stack, redo_stack, clip,
+  mark_names, mark_lines, mark_cols,
+  cell_w, cell_h,
+  fg, bg, sel_bg, cur_bg, gut_fg, gut_bg, kw_col, str_col, com_col, num_col,
+  caret_fg
+}
+
+SV_KEY_UP = 129
+SV_KEY_DOWN = 130
+SV_KEY_LEFT = 131
+SV_KEY_RIGHT = 132
+SV_KEY_HOME = 133
+SV_KEY_END = 134
+SV_KEY_DEL = 135
+SV_KEY_PGUP = 136
+SV_KEY_PGDN = 137
+
+# printable ASCII 32..126 in order; substr(SV_PRINTABLE, code - 32, 1)
+SV_PRINTABLE = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+SV_KW_C = "auto break case char const continue default do double else enum extern float for goto if int long register return short signed sizeof static struct switch typedef union unsigned void volatile while"
+SV_KW_PYTHON = "and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield True False None"
+SV_KW_FUSS = "fn struct ret if else while for in range break continue switch case default true false and or not import"
+
+fn sv_rgb(r, g, b) { ret floor(r) * 65536 + floor(g) * 256 + floor(b) }
+
+fn sv_new() {
+  # fields in declaration order: lines, caret_line, caret_col, goal_col,
+  # anchor_line, anchor_col, has_sel, scroll_row, scroll_col, view_rows,
+  # view_cols, last_x, last_y, last_w, last_h, gutter_w, show_lines,
+  # tab_width, auto_indent, wrap, highlight, focused, modified,
+  # undo_stack, redo_stack, clip, mark_names, mark_lines, mark_cols,
+  # cell_w, cell_h, fg, bg, sel_bg, cur_bg, gut_fg, gut_bg, kw_col,
+  # str_col, com_col, num_col, caret_fg
+  v = SrcView([""], 0, 0, -1, 0, 0, false,
+              0, 0, 0, 0,
+              0, 0, 0, 0, 0,
+              true, 8, true, false, "none", false, false,
+              [], [], "",
+              [], [], [],
+              8, 16,
+              sv_rgb(24, 24, 28), sv_rgb(253, 253, 250),
+              sv_rgb(184, 209, 238), sv_rgb(242, 245, 250),
+              sv_rgb(140, 140, 150), sv_rgb(238, 238, 242),
+              sv_rgb(160, 60, 10), sv_rgb(20, 110, 20),
+              sv_rgb(130, 130, 130), sv_rgb(30, 60, 180),
+              sv_rgb(10, 10, 10))
+  ret v
+}
+
+fn sv_new_with_buffer(buf) {
+  if type(buf) == "struct" { ret buf }
+  ret sv_new()
+}
+
+# ------------------------------------------------------------ small helpers
+
+fn svx_clampi(x, lo, hi) {
+  if x < lo { ret lo }
+  if x > hi { ret hi }
+  ret x
+}
+
+fn svx_is_digit_ch(ch) { c = char_code_at(ch, 0) ret c >= 48 and c <= 57 }
+fn svx_is_alpha_ch(ch) {
+  c = char_code_at(ch, 0)
+  ret (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+}
+fn svx_is_word_ch(ch) { ret svx_is_alpha_ch(ch) or svx_is_digit_ch(ch) }
+fn svx_is_space_ch(ch) { ret ch == " " or ch == "\t" }
+
+fn svx_copy_lines(lines) {
+  out = []
+  for s in lines { push(out, s) }
+  ret out
+}
+
+fn svx_split_lines(text) {
+  out = []
+  cur = ""
+  i = 0
+  while i < len(text) {
+    ch = text[i]
+    if ch == "\n" {
+      if len(cur) > 0 and char_code_at(cur, len(cur) - 1) == 13 { cur = substr(cur, 0, len(cur) - 1) }
+      push(out, cur)
+      cur = ""
+    } else if char_code_at(ch, 0) != 13 {
+      cur = cur + ch
+    }
+    i++
+  }
+  push(out, cur)
+  ret out
+}
+
+fn svx_join_lines(lines) {
+  out = ""
+  i = 0
+  while i < len(lines) {
+    if i > 0 { out = out + "\n" }
+    out = out + lines[i]
+    i++
+  }
+  ret out
+}
+
+fn svx_leading_ws(s) {
+  i = 0
+  while i < len(s) and svx_is_space_ch(s[i]) { i++ }
+  ret substr(s, 0, i)
+}
+
+fn svx_first_nonspace(s) {
+  i = 0
+  while i < len(s) and svx_is_space_ch(s[i]) { i++ }
+  ret i
+}
+
+fn svx_clamp_pos(v, line, col) {
+  line = svx_clampi(line, 0, len(v.lines) - 1)
+  col = svx_clampi(col, 0, len(v.lines[line]))
+  ret [line, col]
+}
+
+fn svx_sel_range(v) {
+  # normalised [l1, c1, l2, c2]; equals caret..caret when no selection
+  l1 = v.anchor_line
+  c1 = v.anchor_col
+  l2 = v.caret_line
+  c2 = v.caret_col
+  if l1 > l2 or (l1 == l2 and c1 > c2) {
+    ret [l2, c2, l1, c1]
+  }
+  ret [l1, c1, l2, c2]
+}
+
+fn svx_set_caret(v, line, col, extend) {
+  p = svx_clamp_pos(v, line, col)
+  v.caret_line = p[0]
+  v.caret_col = p[1]
+  if extend == 0 {
+    v.anchor_line = p[0]
+    v.anchor_col = p[1]
+  }
+  r = svx_sel_range(v)
+  v.has_sel = (r[0] != r[2] or r[1] != r[3])
+  v.goal_col = -1
+}
+
+# display column (tab-expanded) of character column `col` on `line`
+fn svx_dcol(v, line, col) {
+  s = v.lines[line]
+  acc = 0
+  i = 0
+  tw = v.tab_width
+  if tw < 1 { tw = 1 }
+  while i < col and i < len(s) {
+    if s[i] == "\t" { acc = acc + (tw - (acc % tw)) } else { acc = acc + 1 }
+    i++
+  }
+  ret acc
+}
+
+fn svx_char_w(v, acc, ch) {
+  if ch == "\t" {
+    tw = v.tab_width
+    if tw < 1 { tw = 1 }
+    ret tw - (acc % tw)
+  }
+  ret 1
+}
+
+# character column whose display span covers display column dcol
+fn svx_col_for_dcol(v, line, dcol) {
+  s = v.lines[line]
+  if dcol <= 0 { ret 0 }
+  acc = 0
+  i = 0
+  while i < len(s) {
+    w = svx_char_w(v, acc, s[i])
+    if acc + w > dcol { ret i }
+    acc = acc + w
+    i++
+  }
+  ret len(s)
+}
+
+# display rows: array of [line, c0, c1] (c1 exclusive). maxd <= 0: no wrap.
+# Tab widths always use line-absolute display columns; overflow checks
+# use segment-relative widths (seg_acc).
+fn svx_display_rows(v, maxd) {
+  rows = []
+  li = 0
+  while li < len(v.lines) {
+    s = v.lines[li]
+    if maxd <= 0 or v.wrap == false {
+      push(rows, [li, 0, len(s)])
+    } else {
+      seg = 0
+      seg_acc = 0
+      abs_acc = 0
+      last_break = -1
+      i = 0
+      while i < len(s) {
+        w = svx_char_w(v, abs_acc, s[i])
+        if seg_acc + w > maxd and i > seg and s[i] == " " {
+          # the space itself overflows: break before it and consume it
+          push(rows, [li, seg, i])
+          seg = i + 1
+          seg_acc = 0
+          abs_acc = abs_acc + w
+          last_break = -1
+          i++
+          continue
+        }
+        if seg_acc + w > maxd and i > seg {
+          if last_break >= seg {
+            push(rows, [li, seg, last_break + 1])
+            seg = last_break + 1
+          } else {
+            push(rows, [li, seg, i])
+            seg = i
+          }
+          seg_acc = svx_dcol(v, li, i) - svx_dcol(v, li, seg)
+          last_break = -1
+        }
+        if s[i] == " " { last_break = i }
+        seg_acc = seg_acc + w
+        abs_acc = abs_acc + w
+        i++
+      }
+      push(rows, [li, seg, len(s)])
+    }
+    li++
+  }
+  ret rows
+}
+
+# ------------------------------------------------------------ text access
+
+fn sv_set_text(v, text) {
+  v.lines = svx_split_lines(text)
+  v.caret_line = 0
+  v.caret_col = 0
+  v.anchor_line = 0
+  v.anchor_col = 0
+  v.goal_col = -1
+  v.has_sel = false
+  v.scroll_row = 0
+  v.scroll_col = 0
+  v.undo_stack = []
+  v.redo_stack = []
+  v.modified = false
+}
+
+fn sv_text(v) { ret svx_join_lines(v.lines) }
+fn sv_line_count(v) { ret len(v.lines) }
+
+fn sv_line_text(v, i) {
+  if i < 0 { ret "" }
+  if i >= len(v.lines) { ret "" }
+  ret v.lines[i]
+}
+
+fn sv_is_modified(v) { ret v.modified }
+
+fn sv_load_file(v, path) {
+  if file_exists(path) == 0 { ret 0 }
+  sv_set_text(v, read_file(path))
+  ret 1
+}
+
+fn sv_save_file(v, path) {
+  write_file(path, sv_text(v))
+  v.modified = false
+  ret 1
+}
+
+# ------------------------------------------------------------ undo / redo
+
+fn svx_snapshot(v) {
+  ret [svx_copy_lines(v.lines), v.caret_line, v.caret_col,
+       v.anchor_line, v.anchor_col, v.has_sel, v.modified]
+}
+
+fn svx_restore(v, snap) {
+  v.lines = snap[0]
+  v.caret_line = snap[1]
+  v.caret_col = snap[2]
+  v.anchor_line = snap[3]
+  v.anchor_col = snap[4]
+  v.has_sel = snap[5]
+  v.modified = snap[6]
+  v.goal_col = -1
+}
+
+fn svx_push_undo(v) {
+  push(v.undo_stack, svx_snapshot(v))
+  if len(v.undo_stack) > 200 {
+    kept = []
+    i = 50
+    while i < len(v.undo_stack) { push(kept, v.undo_stack[i]) i++ }
+    v.undo_stack = kept
+  }
+  v.redo_stack = []
+}
+
+fn sv_undo(v) {
+  if len(v.undo_stack) == 0 { ret 0 }
+  push(v.redo_stack, svx_snapshot(v))
+  snap = pop(v.undo_stack)
+  svx_restore(v, snap)
+  sv_ensure_visible(v)
+  ret 1
+}
+
+fn sv_redo(v) {
+  if len(v.redo_stack) == 0 { ret 0 }
+  push(v.undo_stack, svx_snapshot(v))
+  snap = pop(v.redo_stack)
+  svx_restore(v, snap)
+  sv_ensure_visible(v)
+  ret 1
+}
+
+fn sv_can_undo(v) { ret len(v.undo_stack) > 0 }
+fn sv_can_redo(v) { ret len(v.redo_stack) > 0 }
+
+# ------------------------------------------------------------ raw editing
+# (no undo bookkeeping in here; public ops push undo first)
+
+fn svx_insert_raw(v, text) {
+  if v.has_sel {
+    r = svx_sel_range(v)
+    svx_delete_range_raw(v, r[0], r[1], r[2], r[3])
+    v.caret_line = r[0]
+    v.caret_col = r[1]
+    v.anchor_line = r[0]
+    v.anchor_col = r[1]
+    v.has_sel = false
+  }
+  parts = svx_split_lines(text)
+  l = v.caret_line
+  c = v.caret_col
+  line = v.lines[l]
+  left = substr(line, 0, c)
+  right = substr(line, c)
+  np = len(parts)
+  if np == 1 {
+    v.lines[l] = left + parts[0] + right
+    v.caret_col = c + len(parts[0])
+  } else {
+    repl = []
+    push(repl, left + parts[0])
+    k = 1
+    while k < np - 1 { push(repl, parts[k]) k++ }
+    push(repl, parts[np - 1] + right)
+    out = []
+    i = 0
+    while i < l { push(out, v.lines[i]) i++ }
+    for s in repl { push(out, s) }
+    i = l + 1
+    while i < len(v.lines) { push(out, v.lines[i]) i++ }
+    v.lines = out
+    v.caret_line = l + np - 1
+    v.caret_col = len(parts[np - 1])
+  }
+  v.anchor_line = v.caret_line
+  v.anchor_col = v.caret_col
+  v.has_sel = false
+  v.goal_col = -1
+}
+
+fn svx_delete_range_raw(v, l1, c1, l2, c2) {
+  if l1 == l2 {
+    s = v.lines[l1]
+    v.lines[l1] = substr(s, 0, c1) + substr(s, c2)
+  } else {
+    merged = substr(v.lines[l1], 0, c1) + substr(v.lines[l2], c2)
+    out = []
+    i = 0
+    while i < l1 { push(out, v.lines[i]) i++ }
+    push(out, merged)
+    i = l2 + 1
+    while i < len(v.lines) { push(out, v.lines[i]) i++ }
+    v.lines = out
+  }
+  v.caret_line = l1
+  v.caret_col = c1
+  v.anchor_line = l1
+  v.anchor_col = c1
+  v.has_sel = false
+  v.goal_col = -1
+}
+
+fn sv_delete_range(v, l1, c1, l2, c2) {
+  a = svx_clamp_pos(v, l1, c1)
+  b = svx_clamp_pos(v, l2, c2)
+  if a[0] > b[0] or (a[0] == b[0] and a[1] > b[1]) {
+    tmp = a
+    a = b
+    b = tmp
+  }
+  if a[0] == b[0] and a[1] == b[1] { ret 0 }
+  svx_push_undo(v)
+  svx_delete_range_raw(v, a[0], a[1], b[0], b[1])
+  v.modified = true
+  sv_ensure_visible(v)
+  ret 1
+}
+
+fn sv_insert_at(v, line, col, text) {
+  p = svx_clamp_pos(v, line, col)
+  v.caret_line = p[0]
+  v.caret_col = p[1]
+  v.anchor_line = p[0]
+  v.anchor_col = p[1]
+  v.has_sel = false
+  ret sv_insert_text(v, text)
+}
+
+fn sv_insert_text(v, text) {
+  if len(text) == 0 and v.has_sel == false { ret 0 }
+  svx_push_undo(v)
+  svx_insert_raw(v, text)
+  v.modified = true
+  sv_ensure_visible(v)
+  ret 1
+}
+
+fn sv_delete_selection(v) {
+  if v.has_sel == false { ret 0 }
+  r = svx_sel_range(v)
+  ret sv_delete_range(v, r[0], r[1], r[2], r[3])
+}
+
+fn sv_selection_text(v) {
+  if v.has_sel == false { ret "" }
+  r = svx_sel_range(v)
+  if r[0] == r[2] { ret substr(v.lines[r[0]], r[1], r[3] - r[1]) }
+  out = substr(v.lines[r[0]], r[1]) + "\n"
+  l = r[0] + 1
+  while l < r[2] { out = out + v.lines[l] + "\n" l++ }
+  out = out + substr(v.lines[r[2]], 0, r[3])
+  ret out
+}
+
+fn sv_backspace(v) {
+  if v.has_sel { ret sv_delete_selection(v) }
+  if v.caret_col > 0 {
+    svx_push_undo(v)
+    l = v.caret_line
+    c = v.caret_col
+    s = v.lines[l]
+    # smart backspace: if only whitespace before the caret, eat the
+    # whole indent one tab-stop at a time (GtkSourceView behaviour)
+    pre = substr(s, 0, c)
+    if len(pre) > 0 and svx_first_nonspace(pre) == len(pre) and len(pre) > 1 {
+      tw = v.tab_width
+      if tw < 1 { tw = 1 }
+      nuke = c % tw
+      if nuke == 0 { nuke = tw }
+      if nuke > c { nuke = c }
+      v.lines[l] = substr(s, 0, c - nuke) + substr(s, c)
+      v.caret_col = c - nuke
+    } else {
+      v.lines[l] = substr(s, 0, c - 1) + substr(s, c)
+      v.caret_col = c - 1
+    }
+    v.anchor_line = v.caret_line
+    v.anchor_col = v.caret_col
+    v.modified = true
+    sv_ensure_visible(v)
+    ret 1
+  }
+  if v.caret_line > 0 {
+    svx_push_undo(v)
+    l = v.caret_line
+    prev_len = len(v.lines[l - 1])
+    svx_delete_range_raw(v, l - 1, prev_len, l, 0)
+    v.modified = true
+    sv_ensure_visible(v)
+    ret 1
+  }
+  ret 0
+}
+
+fn sv_delete_forward(v) {
+  if v.has_sel { ret sv_delete_selection(v) }
+  l = v.caret_line
+  c = v.caret_col
+  if c < len(v.lines[l]) {
+    svx_push_undo(v)
+    s = v.lines[l]
+    v.lines[l] = substr(s, 0, c) + substr(s, c + 1)
+    v.modified = true
+    sv_ensure_visible(v)
+    ret 1
+  }
+  if l + 1 < len(v.lines) {
+    svx_push_undo(v)
+    svx_delete_range_raw(v, l, c, l + 1, 0)
+    v.modified = true
+    sv_ensure_visible(v)
+    ret 1
+  }
+  ret 0
+}
+
+fn sv_newline(v) {
+  ind = ""
+  if v.auto_indent { ind = svx_leading_ws(v.lines[v.caret_line]) }
+  ret sv_insert_text(v, "\n" + ind)
+}
+
+fn sv_replace_range(v, l1, c1, l2, c2, text) {
+  sv_delete_range(v, l1, c1, l2, c2)
+  p = svx_clamp_pos(v, l1, c1)
+  v.caret_line = p[0]
+  v.caret_col = p[1]
+  v.anchor_line = p[0]
+  v.anchor_col = p[1]
+  v.has_sel = false
+  ret sv_insert_text(v, text)
+}
+
+# ------------------------------------------------------------ caret & motion
+
+fn sv_set_caret(v, line, col) {
+  svx_set_caret(v, line, col, 0)
+  sv_ensure_visible(v)
+}
+
+fn sv_select_all(v) {
+  last = len(v.lines) - 1
+  v.anchor_line = 0
+  v.anchor_col = 0
+  v.caret_line = last
+  v.caret_col = len(v.lines[last])
+  v.has_sel = true
+  v.goal_col = -1
+  sv_ensure_visible(v)
+}
+
+fn sv_clear_selection(v) {
+  v.anchor_line = v.caret_line
+  v.anchor_col = v.caret_col
+  v.has_sel = false
+}
+
+fn sv_move_left(v, extend) {
+  if v.has_sel and extend == 0 {
+    r = svx_sel_range(v)
+    svx_set_caret(v, r[0], r[1], 0)
+    sv_ensure_visible(v)
+    ret 1
+  }
+  if v.caret_col > 0 {
+    svx_set_caret(v, v.caret_line, v.caret_col - 1, extend)
+  } else if v.caret_line > 0 {
+    pl = v.caret_line - 1
+    svx_set_caret(v, pl, len(v.lines[pl]), extend)
+  }
+  sv_ensure_visible(v)
+  ret 1
+}
+
+fn sv_move_right(v, extend) {
+  if v.has_sel and extend == 0 {
+    r = svx_sel_range(v)
+    svx_set_caret(v, r[2], r[3], 0)
+    sv_ensure_visible(v)
+    ret 1
+  }
+  if v.caret_col < len(v.lines[v.caret_line]) {
+    svx_set_caret(v, v.caret_line, v.caret_col + 1, extend)
+  } else if v.caret_line + 1 < len(v.lines) {
+    svx_set_caret(v, v.caret_line + 1, 0, extend)
+  }
+  sv_ensure_visible(v)
+  ret 1
+}
+
+fn svx_caret_row(v, rows) {
+  r = 0
+  found = -1
+  last_of_line = -1
+  while r < len(rows) {
+    if rows[r][0] == v.caret_line {
+      last_of_line = r
+      if v.caret_col >= rows[r][1] and v.caret_col < rows[r][2] { found = r }
+    }
+    r++
+  }
+  if found >= 0 { ret found }
+  ret last_of_line
+}
+
+fn sv_move_up(v, extend) {
+  ret svx_move_vertical(v, -1, extend)
+}
+
+fn sv_move_down(v, extend) {
+  ret svx_move_vertical(v, 1, extend)
+}
+
+fn svx_move_vertical(v, dir, extend) {
+  if v.wrap and v.view_cols > 0 {
+    rows = svx_display_rows(v, v.view_cols)
+    cr = svx_caret_row(v, rows)
+    if cr < 0 { ret 1 }
+    tr = cr + dir
+    if tr < 0 or tr >= len(rows) { ret 1 }
+    # display offset of caret inside its row
+    base = svx_dcol(v, v.caret_line, rows[cr][1])
+    off = svx_dcol(v, v.caret_line, v.caret_col) - base
+    tline = rows[tr][0]
+    tbase = svx_dcol(v, tline, rows[tr][1])
+    ncol = svx_col_for_dcol(v, tline, tbase + off)
+    if ncol > rows[tr][2] { ncol = rows[tr][2] }
+    if ncol < rows[tr][1] { ncol = rows[tr][1] }
+    svx_set_caret(v, tline, ncol, extend)
+  } else {
+    goal = v.goal_col
+    if goal < 0 { goal = svx_dcol(v, v.caret_line, v.caret_col) }
+    tl = svx_clampi(v.caret_line + dir, 0, len(v.lines) - 1)
+    ncol = svx_col_for_dcol(v, tl, goal)
+    svx_set_caret(v, tl, ncol, extend)
+    v.goal_col = goal
+  }
+  sv_ensure_visible(v)
+  ret 1
+}
+
+fn sv_page_up(v, extend) { ret svx_page(v, -1, extend) }
+fn sv_page_down(v, extend) { ret svx_page(v, 1, extend) }
+
+fn svx_page(v, dir, extend) {
+  n = v.view_rows
+  if n < 1 { n = 10 }
+  n = n - 1
+  if n < 1 { n = 1 }
+  goal = v.goal_col
+  if goal < 0 { goal = svx_dcol(v, v.caret_line, v.caret_col) }
+  tl = svx_clampi(v.caret_line + dir * n, 0, len(v.lines) - 1)
+  ncol = svx_col_for_dcol(v, tl, goal)
+  svx_set_caret(v, tl, ncol, extend)
+  v.goal_col = goal
+  sv_ensure_visible(v)
+  ret 1
+}
+
+fn svx_word_left_pos(s, col) {
+  i = col
+  while i > 0 and svx_is_word_ch(s[i - 1]) == false { i-- }
+  while i > 0 and svx_is_word_ch(s[i - 1]) { i-- }
+  ret i
+}
+
+fn svx_word_right_pos(s, col) {
+  n = len(s)
+  i = col
+  while i < n and svx_is_word_ch(s[i]) == false { i++ }
+  while i < n and svx_is_word_ch(s[i]) { i++ }
+  ret i
+}
+
+fn sv_move_word_left(v, extend) {
+  l = v.caret_line
+  c = v.caret_col
+  if c == 0 and l > 0 {
+    l = l - 1
+    c = len(v.lines[l])
+  }
+  svx_set_caret(v, l, svx_word_left_pos(v.lines[l], c), extend)
+  sv_ensure_visible(v)
+  ret 1
+}
+
+fn sv_move_word_right(v, extend) {
+  l = v.caret_line
+  c = v.caret_col
+  s = v.lines[l]
+  if c >= len(s) and l + 1 < len(v.lines) {
+    svx_set_caret(v, l + 1, 0, extend)
+    sv_ensure_visible(v)
+    ret 1
+  }
+  svx_set_caret(v, l, svx_word_right_pos(s, c), extend)
+  sv_ensure_visible(v)
+  ret 1
+}
+
+fn sv_move_line_start(v, extend) {
+  svx_set_caret(v, v.caret_line, 0, extend)
+  sv_ensure_visible(v)
+  ret 1
+}
+
+fn sv_move_home(v, extend) {
+  # smart home: first press goes to first non-space, second to column 0
+  fns = svx_first_nonspace(v.lines[v.caret_line])
+  if v.caret_col > fns { svx_set_caret(v, v.caret_line, fns, extend) }
+  else { svx_set_caret(v, v.caret_line, 0, extend) }
+  sv_ensure_visible(v)
+  ret 1
+}
+
+fn sv_move_line_end(v, extend) {
+  svx_set_caret(v, v.caret_line, len(v.lines[v.caret_line]), extend)
+  sv_ensure_visible(v)
+  ret 1
+}
+
+fn sv_move_doc_start(v, extend) {
+  svx_set_caret(v, 0, 0, extend)
+  sv_ensure_visible(v)
+  ret 1
+}
+
+fn sv_move_doc_end(v, extend) {
+  last = len(v.lines) - 1
+  svx_set_caret(v, last, len(v.lines[last]), extend)
+  sv_ensure_visible(v)
+  ret 1
+}
+
+fn sv_delete_word_left(v) {
+  if v.has_sel { ret sv_delete_selection(v) }
+  l = v.caret_line
+  c = v.caret_col
+  tcol = 0
+  tl = l
+  if c == 0 {
+    if l == 0 { ret 0 }
+    tl = l - 1
+    tcol = len(v.lines[tl])
+  } else {
+    tcol = svx_word_left_pos(v.lines[l], c)
+  }
+  ret sv_delete_range(v, tl, tcol, l, c)
+}
+
+fn sv_delete_word_right(v) {
+  if v.has_sel { ret sv_delete_selection(v) }
+  l = v.caret_line
+  c = v.caret_col
+  s = v.lines[l]
+  if c >= len(s) {
+    if l + 1 >= len(v.lines) { ret 0 }
+    ret sv_delete_range(v, l, c, l + 1, 0)
+  }
+  tcol = svx_word_right_pos(s, c)
+  ret sv_delete_range(v, l, c, l, tcol)
+}
+
+# ------------------------------------------------------------ scrolling
+
+fn sv_ensure_visible(v) {
+  if v.view_rows <= 0 { ret }
+  rows = svx_display_rows(v, 0)
+  if v.wrap and v.view_cols > 0 { rows = svx_display_rows(v, v.view_cols) }
+  cr = svx_caret_row(v, rows)
+  if cr < 0 { ret }
+  if cr < v.scroll_row { v.scroll_row = cr }
+  if cr >= v.scroll_row + v.view_rows { v.scroll_row = cr - v.view_rows + 1 }
+  max_scroll = len(rows) - v.view_rows
+  if max_scroll < 0 { max_scroll = 0 }
+  if v.scroll_row > max_scroll { v.scroll_row = max_scroll }
+  if v.scroll_row < 0 { v.scroll_row = 0 }
+  if v.wrap == false and v.view_cols > 0 {
+    dc = svx_dcol(v, v.caret_line, v.caret_col)
+    if dc < v.scroll_col { v.scroll_col = dc }
+    if dc >= v.scroll_col + v.view_cols { v.scroll_col = dc - v.view_cols + 1 }
+    if v.scroll_col < 0 { v.scroll_col = 0 }
+  } else {
+    v.scroll_col = 0
+  }
+}
+
+# ------------------------------------------------------------ search
+
+fn svx_find_in_line(s, needle, from, ci) {
+  hay = s
+  ndl = needle
+  if ci {
+    hay = lower(s)
+    ndl = lower(needle)
+  }
+  nl = len(ndl)
+  if nl == 0 { ret -1 }
+  i = from
+  while i + nl <= len(hay) {
+    if substr(hay, i, nl) == ndl { ret i }
+    i++
+  }
+  ret -1
+}
+
+# scan lines l_from..l_to for needle starting at (l_from, c_from);
+# if c_to >= 0, hits on l_to must start before c_to. Returns [l, c] or [-1, -1].
+fn svx_scan(v, needle, ci, l_from, c_from, l_to, c_to) {
+  l = l_from
+  while l <= l_to {
+    from = 0
+    if l == l_from { from = c_from }
+    hit = svx_find_in_line(v.lines[l], needle, from, ci)
+    if hit >= 0 {
+      if l == l_to and c_to >= 0 and hit >= c_to { ret [-1, -1] }
+      ret [l, hit]
+    }
+    l++
+  }
+  ret [-1, -1]
+}
+
+fn svx_select_found(v, l, c, needle) {
+  v.anchor_line = l
+  v.anchor_col = c
+  v.caret_line = l
+  v.caret_col = c + len(needle)
+  v.has_sel = true
+  v.goal_col = -1
+  sv_ensure_visible(v)
+}
+
+fn sv_find_next(v, needle, ci, wrap) {
+  if len(needle) == 0 { ret 0 }
+  sl = v.caret_line
+  sc = v.caret_col
+  if v.has_sel {
+    r = svx_sel_range(v)
+    sl = r[2]
+    sc = r[3]
+  }
+  total = len(v.lines)
+  hit = svx_scan(v, needle, ci, sl, sc, total - 1, -1)
+  if hit[0] >= 0 {
+    svx_select_found(v, hit[0], hit[1], needle)
+    ret 1
+  }
+  if wrap == false { ret 0 }
+  hit = svx_scan(v, needle, ci, 0, 0, sl, sc)
+  if hit[0] >= 0 {
+    svx_select_found(v, hit[0], hit[1], needle)
+    ret 1
+  }
+  ret 0
+}
+
+fn sv_find_all(v, needle, ci) {
+  out = []
+  if len(needle) == 0 { ret out }
+  l = 0
+  while l < len(v.lines) {
+    from = 0
+    while true {
+      hit = svx_find_in_line(v.lines[l], needle, from, ci)
+      if hit < 0 { break }
+      push(out, [l, hit])
+      from = hit + len(needle)
+    }
+    l++
+  }
+  ret out
+}
+
+fn sv_replace_next(v, needle, repl, ci) {
+  if v.has_sel {
+    sel = sv_selection_text(v)
+    hit_ok = false
+    if ci { hit_ok = lower(sel) == lower(needle) } else { hit_ok = sel == needle }
+    if hit_ok {
+      r = svx_sel_range(v)
+      sv_replace_range(v, r[0], r[1], r[2], r[3], repl)
+      ret 1
+    }
+  }
+  if sv_find_next(v, needle, ci, true) {
+    r = svx_sel_range(v)
+    sv_replace_range(v, r[0], r[1], r[2], r[3], repl)
+    ret 1
+  }
+  ret 0
+}
+
+fn sv_replace_all(v, needle, repl, ci) {
+  if len(needle) == 0 { ret 0 }
+  count = 0
+  svx_push_undo(v)
+  pos_line = 0
+  pos_col = 0
+  while pos_line < len(v.lines) {
+    hit = svx_find_in_line(v.lines[pos_line], needle, pos_col, ci)
+    if hit >= 0 {
+      svx_delete_range_raw(v, pos_line, hit, pos_line, hit + len(needle))
+      v.caret_line = pos_line
+      v.caret_col = hit
+      v.anchor_line = pos_line
+      v.anchor_col = hit
+      v.has_sel = false
+      svx_insert_raw(v, repl)
+      count++
+      pos_col = hit + len(repl)
+    } else {
+      pos_line++
+      pos_col = 0
+    }
+  }
+  if count > 0 { v.modified = true }
+  sv_ensure_visible(v)
+  ret count
+}
+
+# ------------------------------------------------------------ marks
+
+fn sv_add_mark(v, name, line, col) {
+  p = svx_clamp_pos(v, line, col)
+  i = 0
+  while i < len(v.mark_names) {
+    if v.mark_names[i] == name {
+      v.mark_lines[i] = p[0]
+      v.mark_cols[i] = p[1]
+      ret 1
+    }
+    i++
+  }
+  push(v.mark_names, name)
+  push(v.mark_lines, p[0])
+  push(v.mark_cols, p[1])
+  ret 1
+}
+
+fn sv_goto_mark(v, name) {
+  i = 0
+  while i < len(v.mark_names) {
+    if v.mark_names[i] == name {
+      # marks track the buffer loosely: clamp against current text
+      sv_set_caret(v, v.mark_lines[i], v.mark_cols[i])
+      ret 1
+    }
+    i++
+  }
+  ret 0
+}
+
+fn sv_del_mark(v, name) {
+  i = 0
+  while i < len(v.mark_names) {
+    if v.mark_names[i] == name {
+      nn = []
+      nl = []
+      nc = []
+      j = 0
+      while j < len(v.mark_names) {
+        if j != i {
+          push(nn, v.mark_names[j])
+          push(nl, v.mark_lines[j])
+          push(nc, v.mark_cols[j])
+        }
+        j++
+      }
+      v.mark_names = nn
+      v.mark_lines = nl
+      v.mark_cols = nc
+      ret 1
+    }
+    i++
+  }
+  ret 0
+}
+
+# ------------------------------------------------------------ highlighting
+# spans: [start, end, kind]  kind: 1 keyword 2 string 3 comment 4 number
+
+fn svx_keywords_for(lang) {
+  if lang == "c" { ret SV_KW_C }
+  if lang == "python" { ret SV_KW_PYTHON }
+  if lang == "fuss" { ret SV_KW_FUSS }
+  ret ""
+}
+
+fn svx_is_keyword(word, lang) {
+  kw = svx_keywords_for(lang)
+  if kw == "" { ret false }
+  ret contains(" " + kw + " ", " " + word + " ")
+}
+
+fn sv_highlights(v, line) {
+  spans = []
+  lang = v.highlight
+  if lang == "none" or lang == "" { ret spans }
+  if line < 0 or line >= len(v.lines) { ret spans }
+  s = v.lines[line]
+  n = len(s)
+  i = 0
+  while i < n {
+    ch = s[i]
+    # comments
+    if lang == "python" and ch == "#" {
+      push(spans, [i, n, 3])
+      i = n
+    } else if lang != "python" and ch == "/" and i + 1 < n and s[i + 1] == "/" {
+      push(spans, [i, n, 3])
+      i = n
+    } else if lang != "python" and ch == "/" and i + 1 < n and s[i + 1] == "*" {
+      j = i + 2
+      end = n
+      while j + 1 < n {
+        if s[j] == "*" and s[j + 1] == "/" { end = j + 2 break }
+        j++
+      }
+      push(spans, [i, end, 3])
+      i = end
+    } else if ch == "\"" or ch == "'" {
+      q = ch
+      j = i + 1
+      end = n
+      while j < n {
+        if s[j] == "\\" { j = j + 2 } else if s[j] == q { end = j + 1 break } else { j++ }
+      }
+      push(spans, [i, end, 2])
+      i = end
+    } else if svx_is_digit_ch(ch) {
+      j = i
+      while j < n and (svx_is_digit_ch(s[j]) or s[j] == "." or s[j] == "x" or s[j] == "X") { j++ }
+      push(spans, [i, j, 4])
+      i = j
+    } else if svx_is_alpha_ch(ch) {
+      j = i
+      while j < n and svx_is_word_ch(s[j]) { j++ }
+      word = substr(s, i, j - i)
+      if svx_is_keyword(word, lang) { push(spans, [i, j, 1]) }
+      i = j
+    } else {
+      i++
+    }
+  }
+  ret spans
+}
+
+fn sv_set_language(v, lang) {
+  v.highlight = lang
+}
+
+# ------------------------------------------------------------ drawing
+
+fn svx_digits(n) { ret len(str(n)) }
+
+fn svx_gutter_width(v) {
+  if v.show_lines == false { ret 0 }
+  ret (svx_digits(len(v.lines)) + 1) * v.cell_w + 8
+}
+
+fn svx_in_sel(v, sel, line, i) {
+  if v.has_sel == false { ret false }
+  if line > sel[0] and line < sel[2] { ret true }
+  if line == sel[0] and line == sel[2] { ret i >= sel[1] and i < sel[3] }
+  if line == sel[0] { ret i >= sel[1] }
+  if line == sel[2] { ret i < sel[3] }
+  ret false
+}
+
+fn sv_draw(v, x, y, w, h) {
+  v.last_x = x
+  v.last_y = y
+  v.last_w = w
+  v.last_h = h
+  cw = v.cell_w
+  chh = v.cell_h
+  if cw < 1 { cw = 8 }
+  if chh < 1 { chh = 16 }
+  gut = svx_gutter_width(v)
+  v.gutter_w = gut
+  text_x = x + gut
+  text_w = w - gut
+  if text_w < cw { text_w = cw }
+  v.view_rows = floor((h - 4) / chh)
+  if v.view_rows < 1 { v.view_rows = 1 }
+  v.view_cols = floor(text_w / cw)
+  if v.view_cols < 1 { v.view_cols = 1 }
+  maxd = 0
+  if v.wrap { maxd = v.view_cols }
+  rows = svx_display_rows(v, maxd)
+  sv_ensure_visible(v)
+  fb_rect(x, y, w, h, v.bg)
+  if gut > 0 { fb_rect(x, y, gut, h, v.gut_bg) }
+  sel = svx_sel_range(v)
+  r = v.scroll_row
+  screen_row = 0
+  caret_px_x = -1
+  caret_px_y = -1
+  while r < len(rows) and screen_row < v.view_rows {
+    row = rows[r]
+    line = row[0]
+    c0 = row[1]
+    c1 = row[2]
+    s = v.lines[line]
+    yy = y + 2 + screen_row * chh
+    if c0 == 0 and gut > 0 {
+      label = str(line + 1)
+      fb_text(x + gut - 6 - len(label) * cw, yy, label, v.gut_fg, v.gut_bg)
+    }
+    row_bg = v.bg
+    if line == v.caret_line { row_bg = v.cur_bg }
+    if row_bg != v.bg { fb_rect(text_x, yy, text_w, chh, row_bg) }
+    kinds = []
+    k = 0
+    while k < len(s) { push(kinds, 0) k++ }
+    spans = sv_highlights(v, line)
+    for sp in spans {
+      k = sp[0]
+      while k < sp[1] and k < len(s) { kinds[k] = sp[2] k++ }
+    }
+    # first drawn column in this row (horizontal scroll, nowrap only)
+    ds = c0
+    if v.wrap == false {
+      sc = svx_col_for_dcol(v, line, v.scroll_col)
+      if sc > ds { ds = sc }
+    }
+    xx = text_x
+    acc = svx_dcol(v, line, ds)
+    run_start = ds
+    run_kind = -1
+    run_sel = false
+    run_x = xx
+    if ds < c1 {
+      run_kind = kinds[ds]
+      run_sel = svx_in_sel(v, sel, line, ds)
+    }
+    i = ds
+    while i < c1 {
+      ch = s[i]
+      if ch == "\t" {
+        if run_kind >= 0 and i > run_start {
+          bgc = row_bg
+          if run_sel { bgc = v.sel_bg }
+          fb_text(run_x, yy, substr(s, run_start, i - run_start), svx_kind_color(v, run_kind), bgc)
+        }
+        tw = svx_char_w(v, acc, ch)
+        tbg = row_bg
+        if svx_in_sel(v, sel, line, i) { tbg = v.sel_bg }
+        fb_rect(xx, yy, tw * cw, chh, tbg)
+        xx = xx + tw * cw
+        acc = acc + tw
+        i++
+        run_start = i
+        run_x = xx
+        run_kind = -1
+        run_sel = false
+        if i < c1 {
+          run_kind = kinds[i]
+          run_sel = svx_in_sel(v, sel, line, i)
+        }
+      } else if kinds[i] != run_kind or svx_in_sel(v, sel, line, i) != run_sel {
+        if i > run_start {
+          bgc = row_bg
+          if run_sel { bgc = v.sel_bg }
+          fb_text(run_x, yy, substr(s, run_start, i - run_start), svx_kind_color(v, run_kind), bgc)
+        }
+        run_start = i
+        run_x = xx
+        run_kind = kinds[i]
+        run_sel = svx_in_sel(v, sel, line, i)
+        acc = acc + 1
+        xx = xx + cw
+        i++
+      } else {
+        acc = acc + 1
+        xx = xx + cw
+        i++
+      }
+    }
+    if run_kind >= 0 and c1 > run_start {
+      bgc = row_bg
+      if run_sel { bgc = v.sel_bg }
+      fb_text(run_x, yy, substr(s, run_start, c1 - run_start), svx_kind_color(v, run_kind), bgc)
+    }
+    if line == v.caret_line and v.caret_col >= c0 and v.caret_col <= c1 {
+      dc = svx_dcol(v, line, v.caret_col)
+      base = svx_dcol(v, line, ds)
+      if v.caret_col >= ds {
+        caret_px_x = text_x + (dc - base) * cw
+        caret_px_y = yy
+      }
+    }
+    r++
+    screen_row++
+  }
+  if v.focused and caret_px_x >= 0 {
+    fb_rect(caret_px_x, caret_px_y, 2, chh, v.caret_fg)
+  }
+  total_rows = len(rows)
+  if total_rows > v.view_rows {
+    track_x = x + w - 8
+    fb_rect(track_x, y, 8, h, v.gut_bg)
+    thumb_h = floor(h * v.view_rows / total_rows)
+    if thumb_h < 12 { thumb_h = 12 }
+    max_extra = total_rows - v.view_rows
+    thumb_y = y
+    if max_extra > 0 { thumb_y = y + floor((h - thumb_h) * v.scroll_row / max_extra) }
+    fb_rect(track_x, thumb_y, 8, thumb_h, v.gut_fg)
+  }
+  ret 1
+}
+
+fn svx_kind_color(v, kind) {
+  if kind == 1 { ret v.kw_col }
+  if kind == 2 { ret v.str_col }
+  if kind == 3 { ret v.com_col }
+  if kind == 4 { ret v.num_col }
+  ret v.fg
+}
+
+# ------------------------------------------------------------ mouse
+
+fn sv_hit_test(v, px, py) {
+  cw = v.cell_w
+  chh = v.cell_h
+  if cw < 1 { cw = 8 }
+  if chh < 1 { chh = 16 }
+  maxd = 0
+  if v.wrap { maxd = v.view_cols }
+  if maxd <= 0 and v.wrap { maxd = 80 }
+  rows = svx_display_rows(v, maxd)
+  sr = floor((py - v.last_y - 2) / chh)
+  r = v.scroll_row + sr
+  if r < 0 { r = 0 }
+  if r >= len(rows) {
+    last = len(v.lines) - 1
+    ret [last, len(v.lines[last])]
+  }
+  row = rows[r]
+  line = row[0]
+  c0 = row[1]
+  s = v.lines[line]
+  dcol = floor((px - (v.last_x + v.gutter_w)) / cw)
+  if v.wrap == false { dcol = dcol + v.scroll_col }
+  base = svx_dcol(v, line, c0)
+  # walk chars in this row to the display column
+  acc = base
+  col = c0
+  while col < row[2] {
+    wch = svx_char_w(v, acc, s[col])
+    if acc + wch > dcol { ret [line, col] }
+    acc = acc + wch
+    col++
+  }
+  ret [line, row[2]]
+}
+
+fn sv_click(v, px, py) {
+  p = sv_hit_test(v, px, py)
+  v.focused = true
+  svx_set_caret(v, p[0], p[1], 0)
+  sv_ensure_visible(v)
+  ret 1
+}
+
+# ------------------------------------------------------------ clipboard
+
+fn sv_copy(v) {
+  if v.has_sel == false { ret "" }
+  v.clip = sv_selection_text(v)
+  ret v.clip
+}
+
+fn sv_cut(v) {
+  if v.has_sel == false { ret "" }
+  t = sv_copy(v)
+  sv_delete_selection(v)
+  ret t
+}
+
+fn sv_paste(v) {
+  if len(v.clip) == 0 { ret 0 }
+  ret sv_insert_text(v, v.clip)
+}
+
+# ------------------------------------------------------------ keyboard
+
+fn sv_handle_key(v, code) { ret sv_handle_key_ex(v, code, 0, 0) }
+
+fn sv_handle_key_ex(v, code, ctrl, shift) {
+  v.focused = true
+  extend = shift
+  if code == SV_KEY_UP { sv_move_up(v, extend) ret 1 }
+  if code == SV_KEY_DOWN { sv_move_down(v, extend) ret 1 }
+  if code == SV_KEY_LEFT {
+    if ctrl { sv_move_word_left(v, extend) } else { sv_move_left(v, extend) }
+    ret 1
+  }
+  if code == SV_KEY_RIGHT {
+    if ctrl { sv_move_word_right(v, extend) } else { sv_move_right(v, extend) }
+    ret 1
+  }
+  if code == SV_KEY_HOME { sv_move_home(v, extend) ret 1 }
+  if code == SV_KEY_END { sv_move_line_end(v, extend) ret 1 }
+  if code == SV_KEY_DEL { sv_delete_forward(v) ret 1 }
+  if code == SV_KEY_PGUP { sv_page_up(v, extend) ret 1 }
+  if code == SV_KEY_PGDN { sv_page_down(v, extend) ret 1 }
+  if code == 27 { sv_clear_selection(v) ret 1 }
+  if code == 13 or code == 10 { sv_newline(v) ret 1 }
+  if code == 9 {
+    # insert spaces to the next tab stop
+    s = v.lines[v.caret_line]
+    dc = svx_dcol(v, v.caret_line, v.caret_col)
+    tw = v.tab_width
+    if tw < 1 { tw = 1 }
+    nsp = tw - (dc % tw)
+    ins = ""
+    k = 0
+    while k < nsp { ins = ins + " " k++ }
+    sv_insert_text(v, ins)
+    ret 1
+  }
+  if code == 8 or code == 127 { sv_backspace(v) ret 1 }
+  if ctrl and code >= 1 and code <= 26 {
+    letter = substr("abcdefghijklmnopqrstuvwxyz", code - 1, 1)
+    if letter == "a" { sv_select_all(v) ret 1 }
+    if letter == "c" { sv_copy(v) ret 1 }
+    if letter == "x" { sv_cut(v) ret 1 }
+    if letter == "v" { sv_paste(v) ret 1 }
+    if letter == "z" {
+      if shift { sv_redo(v) } else { sv_undo(v) }
+      ret 1
+    }
+    if letter == "y" { sv_redo(v) ret 1 }
+    if letter == "s" { ret 2 }
+    if letter == "f" { ret 3 }
+    if letter == "w" { sv_delete_word_left(v) ret 1 }
+    if letter == "u" {
+      sv_delete_range(v, v.caret_line, 0, v.caret_line, v.caret_col)
+      ret 1
+    }
+    if letter == "k" {
+      sv_delete_range(v, v.caret_line, v.caret_col, v.caret_line, len(v.lines[v.caret_line]))
+      ret 1
+    }
+    if letter == "e" { sv_move_line_end(v, extend) ret 1 }
+    if letter == "b" { sv_move_left(v, extend) ret 1 }
+    if letter == "p" { sv_move_up(v, extend) ret 1 }
+    if letter == "n" { sv_move_down(v, extend) ret 1 }
+    if letter == "d" { sv_delete_forward(v) ret 1 }
+    if letter == "h" { sv_backspace(v) ret 1 }
+    ret 0
+  }
+  if code >= 32 and code <= 126 and ctrl == 0 {
+    sv_insert_text(v, substr(SV_PRINTABLE, code - 32, 1))
+    ret 1
+  }
+  ret 0
+}
+
+# ------------------------------------------------------------ config setters
+
+fn sv_set_show_line_numbers(v, on) { v.show_lines = on }
+fn sv_set_tab_width(v, n) {
+  if n < 1 { n = 1 }
+  v.tab_width = n
+}
+fn sv_set_wrap(v, on) {
+  v.wrap = on
+  v.scroll_row = 0
+  v.scroll_col = 0
+  sv_ensure_visible(v)
+}
+fn sv_set_auto_indent(v, on) { v.auto_indent = on }
+fn sv_set_focused(v, on) { v.focused = on }
+
+# ------------------------------------------------------------ Gtk compat shims
+# Exact-arity mirrors of the GtkSourceView/GtkTextBuffer entry points
+# Porter output calls. In this widget buffer and view are one object,
+# so get_buffer returns the view itself.
+
+fn gtk_source_view_new() { ret sv_new() }
+
+fn gtk_source_view_new_with_buffer(buf) { ret sv_new_with_buffer(buf) }
+
+fn gtk_source_buffer_new() { ret sv_new() }
+
+fn gtk_source_buffer_new_with_language(lang) { ret sv_new() }
+
+fn gtk_source_buffer_set_text(buf, text, length) {
+  sv_set_text(buf, text)
+}
+
+fn gtk_text_buffer_set_text(buf, text, length) {
+  sv_set_text(buf, text)
+}
+
+fn gtk_source_buffer_get_text(buf, start, end, inclusive) {
+  ret sv_text(buf)
+}
+
+fn gtk_text_buffer_get_text(buf, start, end, inclusive) {
+  ret sv_text(buf)
+}
+
+fn gtk_text_view_set_buffer(view, buf) {
+  if type(view) == "struct" { ret view }
+  ret buf
+}
+
+fn gtk_text_view_get_buffer(view) { ret view }
+
+fn gtk_source_view_set_show_line_numbers(view, on) {
+  sv_set_show_line_numbers(view, on)
+}
+
+fn gtk_source_view_set_tab_width(view, width) {
+  sv_set_tab_width(view, width)
+}
+
+fn gtk_source_buffer_set_highlight_syntax(buf, on) {
+  if on == 0 or on == false { buf.highlight = "none" }
+}
+
+fn gtk_source_buffer_get_language(buf) { ret "" }

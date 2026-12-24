@@ -1,0 +1,128 @@
+# TREEVIEW.FAS — GuiTree/GuiTreeNode: an expandable tree list (part of
+# the Fuss GUI parts; see THEME.FAS — the GtkTreeView equivalent).
+# click returns the node id (select), -2 (expand/collapse toggled),
+# -1 (nothing). Build with gui_tree_add(parent, name, id).
+
+import "THEME.FAS"
+
+struct GuiTreeNode { name, id, open, kids }
+struct GuiTree { root, sel, sel_id, scroll, lx, ly, lw, lh, rows }
+
+fn gui_tree_node(name, id) { ret GuiTreeNode(name, id, false, []) }
+
+fn gui_tree_new() {
+  root = gui_tree_node("", -1)
+  root.open = true
+  dummy = gui_tree_node("", -1)
+  ret GuiTree(root, dummy, -1, 0, 0, 0, 0, 0, [])
+}
+
+fn gui_tree_add(parent, name, id) {
+  n = gui_tree_node(name, id)
+  push(parent.kids, n)
+  ret n
+}
+
+fn gui_tree_walk(node, depth, out) {
+  for kid in node.kids {
+    push(out, [kid, depth])
+    if kid.open { gui_tree_walk(kid, depth + 1, out) }
+  }
+}
+
+fn gui_tree_rows(t) {
+  out = []
+  gui_tree_walk(t.root, 0, out)
+  ret out
+}
+
+fn gui_tree_find(node, id) {
+  if node.id == id { ret node }
+  for kid in node.kids {
+    r = gui_tree_find(kid, id)
+    if type(r) == "struct" { ret r }
+  }
+  ret ""
+}
+
+fn gui_tree_select(t, id) {
+  n = gui_tree_find(t.root, id)
+  if type(n) == "struct" {
+    t.sel = n
+    t.sel_id = id
+    ret 1
+  }
+  ret 0
+}
+
+fn gui_tree_selected(t) { ret t.sel_id }
+
+fn gui_tree_draw(t, x, y, w, h, mx, my) {
+  t.lx = x
+  t.ly = y
+  t.lw = w
+  t.lh = h
+  fb_rrect(x, y, w, h, 6, GK_BORDER)
+  fb_rrect(x + 1, y + 1, w - 2, h - 2, 5, GK_INPUT_BG)
+  t.rows = gui_tree_rows(t)
+  vis = floor((h - 6) / 20)
+  if vis < 1 { vis = 1 }
+  # keep the selection visible
+  si = 0
+  while si < len(t.rows) {
+    if t.rows[si][0] == t.sel {
+      if si < t.scroll { t.scroll = si }
+      if si >= t.scroll + vis { t.scroll = si - vis + 1 }
+    }
+    si++
+  }
+  max_extra = len(t.rows) - vis
+  if max_extra < 0 { max_extra = 0 }
+  if t.scroll > max_extra { t.scroll = max_extra }
+  if t.scroll < 0 { t.scroll = 0 }
+  i = t.scroll
+  srow = 0
+  while i < len(t.rows) and srow < vis {
+    node = t.rows[i][0]
+    depth = t.rows[i][1]
+    ry = y + 3 + srow * 20
+    bgc = GK_INPUT_BG
+    fg = GK_INPUT_FG
+    if node == t.sel { bgc = GK_SEL_BG }
+    if gui_hit(x + 3, ry, w - 6, 18, mx, my) and node != t.sel { bgc = GK_HOVER fg = GK_FG }
+    if bgc != GK_INPUT_BG { fb_rrect(x + 3, ry, w - 6, 18, 4, bgc) }
+    ix = x + 8 + depth * 16
+    if len(node.kids) > 0 {
+      mark = "+"
+      if node.open { mark = "-" }
+      fb_text(ix, ry + 2, mark, fg, bgc)
+    } else {
+      fb_rect(ix + 3, ry + 8, 4, 4, fg)
+    }
+    fb_text(ix + 16, ry + 2, node.name, fg, bgc)
+    i++
+    srow++
+  }
+}
+
+fn gui_tree_click(t, px, py) {
+  if gui_hit(t.lx, t.ly, t.lw, t.lh, px, py) == false { ret -1 }
+  rows = t.rows
+  if len(rows) == 0 { rows = gui_tree_rows(t) }
+  srow = floor((py - t.ly - 3) / 20)
+  idx = t.scroll + srow
+  if idx < 0 or idx >= len(rows) { ret -1 }
+  node = rows[idx][0]
+  depth = rows[idx][1]
+  marker_x = t.lx + 8 + depth * 16
+  if len(node.kids) > 0 and px < marker_x + 14 {
+    node.open = node.open == false
+    ret -2
+  }
+  t.sel = node
+  t.sel_id = node.id
+  ret node.id
+}
+
+# ---- Gtk compat shims ----
+fn gtk_tree_view_new() { ret gui_tree_new() }

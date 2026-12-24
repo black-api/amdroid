@@ -1,0 +1,272 @@
+{
+ "call_map": {
+  "atan2": "atan2",
+  "atan2f": "atan2",
+  "ceil": "ceil",
+  "ceilf": "ceil",
+  "cos": "cos",
+  "cosf": "cos",
+  "fabs": "abs",
+  "fabsf": "abs",
+  "floor": "floor",
+  "floorf": "floor",
+  "fmod": "modf",
+  "fmodf": "modf",
+  "pow": "pow",
+  "powf": "pow",
+  "printf": "print",
+  "puts": "print",
+  "sin": "sin",
+  "sinf": "sin",
+  "sqrt": "sqrt",
+  "sqrtf": "sqrt",
+  "tan": "tan",
+  "tanf": "tan",
+  "tolower": "lower",
+  "toupper": "upper"
+ },
+ "comment": "Hardcoded conversion instructions for cpp_frontend.py. Edit this file to teach Porter new C/C++ -> FUSS mappings without touching code. Unknown constructs become gap-registry entries, never silent mistranslations.",
+ "constructs": {
+  "cpp.arrow": {
+   "fuss_feature": "pointer field access -> struct field access",
+   "status": "converter-desugars"
+  },
+  "cpp.ast_too_large": {
+   "fuss_feature": "filtered/streamed clang AST for STL-heavy TUs (RAM guard)",
+   "status": "planned"
+  },
+  "cpp.byte_buffer": {
+   "fuss_feature": "bytes(n) + pack_*/unpack_* incl. pack_bytes/pack_str/pack_data/unpack_bytes/unpack_str (Fuss 2.4)",
+   "status": "done"
+  },
+  "cpp.clang_failed": {
+   "fuss_feature": "n/a - file does not parse standalone (needs build flags/includes)",
+   "status": "planned"
+  },
+  "cpp.class": {
+   "fuss_feature": "class -> struct + <Class>_<method>(self,...) fns; ctor/inheritance/virtual still gaps",
+   "status": "planned"
+  },
+  "cpp.compound_assign": {
+   "fuss_feature": "+= -= *= /= %= operators (Fuss 2.4, native statements)",
+   "status": "done"
+  },
+  "cpp.enum": {
+   "fuss_feature": "enum -> int globals (Fuss has no enum type)",
+   "status": "converter-desugars"
+  },
+  "cpp.exception": {
+   "fuss_feature": "try/catch or error returns",
+   "status": "planned"
+  },
+  "cpp.increment": {
+   "fuss_feature": "++/-- operators (Fuss 2.4, native statements; postfix-in-expression still desugars)",
+   "status": "done"
+  },
+  "cpp.method_call": {
+   "fuss_feature": "obj.method() sugar dispatching to <Type>_method (Fuss 2.4)",
+   "status": "done"
+  },
+  "cpp.pointer": {
+   "fuss_feature": "byte buffers DONE (Fuss 2.4); raw C pointers/aliasing remain",
+   "status": "planned"
+  },
+  "cpp.push_back": {
+   "fuss_feature": "push() exists",
+   "status": "converter-desugars"
+  },
+  "cpp.std_map": {
+   "fuss_feature": "dict type {\"k\": v}, d[k], keys/values/has_key (Fuss 2.4)",
+   "status": "done"
+  },
+  "cpp.std_string": {
+   "fuss_feature": "string builtins (substr/upper/lower exist); mutable strings",
+   "status": "converter-desugars"
+  },
+  "cpp.std_vector": {
+   "fuss_feature": "array push/len already exist; container method sugar",
+   "status": "converter-desugars"
+  },
+  "cpp.switch": {
+   "fuss_feature": "switch/case statement (Fuss 2.4)",
+   "status": "done"
+  },
+  "cpp.template": {
+   "fuss_feature": "generics -> FUSS arrays/dicts",
+   "status": "planned"
+  },
+  "cpp.ternary": {
+   "fuss_feature": "ternary ?: expression (Fuss 2.4)",
+   "status": "done"
+  },
+  "web.asset_too_large": {
+   "fuss_feature": "larger webview assets (4 MiB stage cap) ride in the .adp as-is",
+   "status": "planned"
+  },
+  "web.audio": {
+   "fuss_feature": "Husser media elements in aw_webview (audio via reel)",
+   "status": "planned"
+  },
+  "web.canvas": {
+   "fuss_feature": "canvas 2d in Husser for aw_webview; lite converter cannot map canvas drawing",
+   "status": "planned"
+  },
+  "web.external_css": {
+   "fuss_feature": "linked stylesheet missing next to the page (lite converter reads existing ones)",
+   "status": "planned"
+  },
+  "web.form": {
+   "fuss_feature": "form submit semantics: lite converter emits the fields, submit handling is hand-written Fuss",
+   "status": "converter-desugars"
+  },
+  "web.iframe": {
+   "fuss_feature": "iframes in Husser (nested pages in aw_webview)",
+   "status": "planned"
+  },
+  "web.inline_handler": {
+   "fuss_feature": "onclick handlers beyond the lite subset (args, calls the subset translator cannot map) stay as comments",
+   "status": "planned"
+  },
+  "web.js_untranslated": {
+   "fuss_feature": "JS statements outside the lite subset (control flow, DOM APIs, member calls) — counted per statement; the webview route runs them unchanged",
+   "status": "planned"
+  },
+  "web.node_main": {
+   "fuss_feature": "Electron main-process APIs (ipcMain/BrowserWindow/dialog) — rewrite main in Fuss, renderer packaged as-is",
+   "status": "planned"
+  },
+  "web.script": {
+   "fuss_feature": "scripts run unchanged on the package-webview route (Husser+QuickJS); lite converter skips them",
+   "status": "converter-desugars"
+  },
+  "web.svg": {
+   "fuss_feature": "inline SVG -> aw_image placeholder in lite converter; Husser paints SVG on the webview route",
+   "status": "planned"
+  },
+  "web.table": {
+   "fuss_feature": "table layout -> aw_list/rows mapping in the lite converter",
+   "status": "planned"
+  },
+  "web.unknown_element": {
+   "fuss_feature": "unmapped HTML elements (lite converter degrades them to columns)",
+   "status": "planned"
+  },
+  "web.video": {
+   "fuss_feature": "Husser media elements in aw_webview (video via reel)",
+   "status": "planned"
+  },
+  "cpp.unsupported_call": {
+   "fuss_feature": "host API bindings (SDL/OpenGL/m3d/fb_*) per call",
+   "status": "planned"
+  },
+  "gtk.guikit": {
+   "fuss_feature": "GUI parts shipped one per file in Fuss lib/parts/ (THEME, FIELD, MENUBAR, TOOLBAR, STATUS, DIALOG, FIND, FILEDLG, TREEVIEW, SPINBOX, COMBOBOX): Porter copies only the used parts (+deps) flat into the app and emits imports; gtk_* constructor shims in each part resolve converted C calls.",
+   "status": "done"
+  },
+  "gtk.sourceview": {
+   "fuss_feature": "SrcView widget shipped in Fuss lib/SRCVIEW.FAS (Fuss 2.5.0): buffer, caret/selection, undo/redo, search/replace, marks, wrap, syntax highlighting, gtk_source_* shims. Porter copies it into the app and emits import SRCVIEW.FAS.",
+   "status": "done"
+  }
+ },
+ "host_global_names": {
+  "shotBrightness": {
+   "global": "BZDBCache_shotBrightness",
+   "value": 0
+  }
+ },
+ "host_objects": {
+  "BZDB": {
+   "get": "bzdb_get"
+  }
+ },
+ "host_stub_fns": {
+  "__arr_clear": "fn __arr_clear(a) {\n  while len(a) > 0 { pop(a) }\n  ret a\n}",
+  "__arr_erase": "fn __arr_erase(a, idx) {\n  out = []\n  j = 0\n  while j < len(a) {\n    if j != idx { push(out, a[j]) }\n    j++\n  }\n  ret out\n}",
+  "__assert": "fn __assert(c) { ret 0 }",
+  "__find_first_of": "fn __find_first_of(s, ch, start) {\n  i = start\n  while i < len(s) {\n    if s[i] == ch { ret i }\n    i++\n  }\n  ret -1\n}",
+  "__new_array": "fn __new_array(n) {\n  a = []\n  i = 0\n  while i < n { push(a, [])\n    i++ }\n  ret a\n}",
+  "bzdb_get": "fn bzdb_get(k) { ret \"\" }",
+  "format": "fn format(fmt, a, b) {\n  out = \"\"\n  argi = 0\n  i = 0\n  while i < len(fmt) {\n    if fmt[i] == \"%\" and i + 1 < len(fmt) {\n      i++\n      if argi == 0 { out += a } else { out += b }\n      argi++\n    } else {\n      out += fmt[i]\n    }\n    i++\n  }\n  ret out\n}",
+  "rgbToAnsi": "fn rgbToAnsi(c) { ret \"\" }"
+ },
+ "method_map": {
+  "c_str": "str",
+  "length": "len",
+  "push_back": "push",
+  "size": "len",
+  "to_string": "str"
+ },
+ "nbo_pack_map": {
+  "nboPackFloat": "pack_f32",
+  "nboPackInt": "pack_i32",
+  "nboPackShort": "pack_i16",
+  "nboPackUByte": "pack_u8",
+  "nboPackUInt": "pack_u32",
+  "nboPackUShort": "pack_u16"
+ },
+ "nbo_skip": [],
+ "nbo_unpack_map": {
+  "nboUnpackFloat": "unpack_f32",
+  "nboUnpackInt": "unpack_i32",
+  "nboUnpackShort": "unpack_i16",
+  "nboUnpackUByte": "unpack_u8",
+  "nboUnpackUInt": "unpack_u32",
+  "nboUnpackUShort": "unpack_u16"
+ },
+ "pilot_allowlist": [
+  "src/common/mathRoutine.cxx",
+  "src/net/Pack.cxx"
+ ],
+ "type_map": {
+  "GtkComboBox": "GuiCombo",
+  "GtkDialog": "GuiDialog",
+  "GtkEntry": "GuiField",
+  "GtkFileChooserDialog": "GuiFileDlg",
+  "GtkMenuBar": "GuiMenuBar",
+  "GtkMessageDialog": "GuiMsgBox",
+  "GtkSourceBuffer": "SrcView",
+  "GtkSourceView": "SrcView",
+  "GtkSpinButton": "GuiSpin",
+  "GtkStatusbar": "GuiStatus",
+  "GtkTextBuffer": "SrcView",
+  "GtkTextView": "SrcView",
+  "GtkToolbar": "GuiToolbar",
+  "GtkTreeView": "GuiTree",
+  "bool": "bool",
+  "double": "num",
+  "float": "num",
+  "int": "num",
+  "int16_t": "num",
+  "int32_t": "num",
+  "int64_t": "num",
+  "int8_t": "num",
+  "long": "num",
+  "short": "num",
+  "std::string": "str",
+  "string": "str",
+  "uint16_t": "num",
+  "uint32_t": "num",
+  "uint64_t": "num",
+  "uint8_t": "num",
+  "unsigned": "num",
+  "unsigned int": "num",
+  "void": "nil"
+ },
+ "widget_map": {
+  "GtkComboBox": "COMBOBOX.FAS",
+  "GtkDialog": "DIALOG.FAS",
+  "GtkEntry": "FIELD.FAS",
+  "GtkFileChooser": "FILEDLG.FAS",
+  "GtkMenu": "MENUBAR.FAS",
+  "GtkMenuBar": "MENUBAR.FAS",
+  "GtkMessageDialog": "DIALOG.FAS",
+  "GtkSourceView": "SRCVIEW.FAS",
+  "GtkSpinButton": "SPINBOX.FAS",
+  "GtkStatusbar": "STATUS.FAS",
+  "GtkTextView": "SRCVIEW.FAS",
+  "GtkToolButton": "TOOLBAR.FAS",
+  "GtkToolbar": "TOOLBAR.FAS",
+  "GtkTreeView": "TREEVIEW.FAS",
+  "gtksourceview": "SRCVIEW.FAS"
+ }
+}

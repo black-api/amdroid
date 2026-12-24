@@ -1,0 +1,69 @@
+# TOOLBAR.FAS — GuiToolbar: a row of labelled buttons under the menu bar
+# (part of the Fuss GUI parts; see THEME.FAS — the GtkToolbar equivalent).
+# Checked state is app-managed via gui_toolbar_set_checked.
+
+import "THEME.FAS"
+
+struct GuiToolbar { labels, enabled, checked, lx, ly, lw }
+
+fn gui_toolbar_new() { ret GuiToolbar([], [], [], 0, 0, 0) }
+
+fn gui_toolbar_add(t, label, enabled) {
+  push(t.labels, label)
+  push(t.enabled, enabled)
+  push(t.checked, false)
+  ret len(t.labels) - 1
+}
+
+fn gui_toolbar_set_checked(t, i, on) {
+  if i >= 0 and i < len(t.checked) { t.checked[i] = on }
+}
+
+fn gui_toolbar_rects(t) {
+  rects = []
+  cx = t.lx + 6
+  for label in t.labels {
+    bw = len(label) * GK_CELL_W + 18
+    if bw < 54 { bw = 54 }
+    push(rects, [cx, bw])
+    cx = cx + bw + 4
+  }
+  ret rects
+}
+
+# bar of height 34 at (x, y); mx/my = mouse position for hover
+fn gui_toolbar_draw(t, x, y, w, mx, my) {
+  t.lx = x
+  t.ly = y
+  t.lw = w
+  fb_rect(x, y, w, 34, GK_BG)
+  fb_rect(x, y + 33, w, 1, GK_BORDER)
+  rects = gui_toolbar_rects(t)
+  i = 0
+  while i < len(t.labels) {
+    state = 0
+    if t.enabled[i] == false { state = 3 }
+    if t.checked[i] { state = 2 }
+    if gui_hit(rects[i][0], y + 5, rects[i][1], 24, mx, my) and t.enabled[i] and state == 0 { state = 1 }
+    gui_button(rects[i][0], y + 5, rects[i][1], 24, t.labels[i], state)
+    i++
+  }
+}
+
+# returns the clicked enabled button index, or -1
+fn gui_toolbar_click(t, px, py) {
+  if gui_hit(t.lx, t.ly + 5, t.lw, 24, px, py) == false { ret -1 }
+  rects = gui_toolbar_rects(t)
+  i = 0
+  while i < len(t.labels) {
+    if gui_hit(rects[i][0], t.ly + 5, rects[i][1], 24, px, py) {
+      if t.enabled[i] { ret i }
+      ret -1
+    }
+    i++
+  }
+  ret -1
+}
+
+# ---- Gtk compat shims ----
+fn gtk_toolbar_new() { ret gui_toolbar_new() }

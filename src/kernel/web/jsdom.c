@@ -23,6 +23,7 @@ void dom_mark_dirty(void){ dirty = 1; }
 int web_take_prevented(void){ return js_take_prevented(); }
 int web_tick(void){
     int ran = js_timers_tick(timer_ticks());
+    if(anim_tick()) ran = 1;
     if(ran) dirty = 1;
     return ran;
 }

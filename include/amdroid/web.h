@@ -9,6 +9,7 @@
 #define WEB_CMD_IMAGE 2       /* an <img>, decoded; at (x, y), scaled to (w, h) */
 #define WEB_CMD_VIDEO 3       /* a <video>'s box: painted black; the browser draws the picture there */
 #define WEB_CMD_BGIMG 4       /* a CSS background picture: clipped to (x, y, w, h), drawn scale x bold px big, repeated (italic bits: 1 across, 2 down), its corner at (ox, oy) from the clip's corner */
+#define WEB_CMD_CANVAS 5      /* a <canvas>: its backing store (web_canvas_pixels(dom)), scaled to (w, h) */
 
 typedef struct web_cmd {
     int kind;
@@ -22,6 +23,13 @@ typedef struct web_cmd {
     const void *dom;          /* the element this text belongs to (for clicks) */
     int img;                  /* WEB_CMD_IMAGE / BGIMG: index into the image table (web_image_pixels) */
     int ox, oy;               /* WEB_CMD_BGIMG: where the first copy starts, relative to (x, y) */
+    int rad, rady;            /* RECT/IMAGE: corner radii in px (0 = square) */
+    int sh_dx, sh_dy, sh_blur, sh_spread;  /* RECT: box-shadow offset/blur/spread (all 0 = none) */
+    u32 sh_color; int sh_alpha;            /* RECT: shadow colour + alpha 0..255 */
+    int fit;                  /* IMAGE: object-fit: 0 fill, 1 cover, 2 contain, 3 none */
+    int z;                    /* stacking key: the z-index layout stamped on this command */
+    int alpha;                /* RECT: fill alpha 0..255 (255 or unset = solid) */
+    int sh_inset;             /* RECT: the box-shadow is inset */
 } web_cmd_t;
 
 /* Linked stylesheets (<link rel=stylesheet href=...>): how many, and each href as written.
@@ -57,6 +65,9 @@ int web_image_natural(int i, u32 *w, u32 *h);
 /* The page's canvas colour (<html> or else <body> background): 1 and *color, or 0. Browsers
    paint it over the whole viewport, not just behind the content. */
 int web_canvas_bg(u32 *color);
+/* A <canvas> element's backing store (0xTTRRGGBB, top byte transparency: 0 opaque):
+   the pixels, or NULL when the script never drew (still sized by its attributes). */
+const u32 *web_canvas_pixels(const void *node, u32 *w, u32 *h);
 /* The page title (from <title>), or "". */
 const char *web_title(void);
 /* The href of a link (as written in the page; relative links are not resolved), or NULL. */

@@ -107,7 +107,7 @@ enum { P_NONE, P_SCAN, P_JOIN };
 static int pend_kind;                          /* a Wi-Fi step in progress */
 
 static int denied(const char *w){              /* commands that need the whole screen or the keyboard to themselves */
-    static const char *const no[] = { "gui", "listen", "login", "passwd", "adduser", "screen", "dictate", "record",
+    static const char *const no[] = { "gui", "listen", "login", "passwd", "adduser", "screen", "record",
                                       "userdemo", "memtest", "run", "fuss", "hussertest", 0 };
     for(int i = 0; no[i]; i++) if(ui_streq(w, no[i])) return 1;
     return 0;

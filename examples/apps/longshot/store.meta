@@ -1,0 +1,6 @@
+id=LONGSHOT
+name=Longshot
+category=Games
+color=3A6BD8
+tagline=First to six. One bolt-action rifle.
+about=Needs Am-Droid 1.1+ (OS 0.1.4, kernel build 71b54695858ffb474c9758b4d07a54e6): the m3d 3D subsystem those kernels carry is what the game runs on; older kernels refuse the install cleanly instead of failing to launch. A 1v1 sniper duel inspired by Roblox Sniper Duels, played in real 3D: a bolt-action rifle (5 rounds), a knife, scope zoom, sprint/jump/crouch movement, round timers and a first-to-six match against VIPER the bot. Engine and game are written in Fuss on the m3d subsystem. WASD + mouse drag to look, tap to fire, hold right mouse to scope, R reload, 1/2 weapons.

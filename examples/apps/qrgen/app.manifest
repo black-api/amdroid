@@ -1,0 +1,9 @@
+id=QRGEN
+name=QR Generator
+version=1.0.0
+author=Porter
+icon=4
+desc=Creates QR codes from text, URLs and Wi-Fi logins; saves QRCODE.PPM
+perms=framebuffer,input,storage
+requires=amdroid1+
+entry=MAIN.FAS

@@ -69,6 +69,8 @@
 #define M_CMD_SEEK      8    /* media_t0 */
 #define M_CMD_CLOSE     9    /* the element went away */
 #define M_CMD_VOLUME    10   /* media_a = percent */
+#define M_CMD_BLOBBEGIN 11   /* a Blob download: media bytes at HUSSER_MEDIA_OFF are "mime\0name\0", media_t0 = total payload bytes */
+#define M_CMD_BLOBDATA  12   /* a Blob download chunk: media_a = payload bytes in this chunk */
 
 /* keys above 255 use these */
 #define H_KEY_UP            0x100

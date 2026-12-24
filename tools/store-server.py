@@ -63,7 +63,7 @@ def catalog(appsdir, outdir):
     lines = ["STORE1"]
     for e in apps:
         lines.append("@" + e["id"])
-        for k in ("name", "version", "author", "icon", "desc", "perms", "requires", "category",
+        for k in ("name", "version", "author", "icon", "desc", "perms", "requires", "device", "devices", "category",
                   "color", "tagline", "about", "featured", "size", "art"):
             if k in e:
                 lines.append("%s=%s" % (k, e[k].replace("\n", " ")))
